@@ -498,3 +498,10 @@ def test_brief_is_one_compact_snapshot(repo, capsys):
     text = capsys.readouterr().out
     assert "one git worktree per task" in text and "ready now (conflict-free batch)" in text
     assert len(text.splitlines()) <= 8
+
+
+def test_brief_says_when_the_project_is_not_initialised(tmp_path, capsys):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert run("brief", "--project-dir", plain) == 1
+    assert "not initialised" in capsys.readouterr().out

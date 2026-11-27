@@ -356,9 +356,18 @@ def cmd_status(args: argparse.Namespace) -> int:
             counts = ", ".join(f"{k}={v}" for k, v in mem["task_counts"].items() if v) or "none"
             print(f"  tasks: {counts}")
         else:
-            print(f"  tasks.md: {mem['open_tasks']} open, {mem['done_tasks']} done (no tasks.json yet)")
+            print(f"  tasks.md: {mem['open_tasks']} open, {mem['done_tasks']} done (no task state yet)")
         if mem["interrupted"]:
             print(f"  interrupted: {', '.join(mem['interrupted'])} (run 'agentnexus task recover')")
+        st, ws = mem.get("state") or {}, mem.get("workspace") or {}
+        if st.get("state_dir"):
+            print(f"  task state: {st['state_dir']} ({st['location']} location)")
+        if ws.get("mode") == "worktree":
+            print("  workspaces: one git worktree per task"
+                  + (f"; {ws['pending']} integrated commit(s) waiting ('agentnexus integrate --apply')"
+                     if ws.get("pending") else ""))
+        elif ws.get("mode"):
+            print(f"  workspaces: shared project directory ({ws.get('reason')})")
     else:
         print("Project memory: not initialized (run 'agentnexus init')")
     return EXIT_OK

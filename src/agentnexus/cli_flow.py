@@ -705,6 +705,11 @@ def cmd_brief(args: argparse.Namespace) -> int:
     ws = workspace_summary(project, settings)
     cmd = settings["quality_gates"].get("test_command")
     kind = detect(project).get("kind")
+    if kind != "initialized":
+        message = (f"project: {project} ({kind}) — AgentNexus is not initialised here. Use /nexus (it asks before "
+                   "creating project memory) or run 'agentnexus init'")
+        print(json_text({"project": str(project), "kind": kind, "initialized": False}) if args.json else message)
+        return EXIT_ERROR
     data = {"project": str(project), "kind": kind, "test_command": cmd, "workspace": ws, "counts": counts,
             "interrupted": [_summary(t) for t in interrupted], "active_elsewhere": [_summary(t) for t in elsewhere],
             "active": [_summary(t) for t in active], "ready": [_summary(t) for t in ready],
