@@ -208,3 +208,14 @@ def test_sandbox_settings_are_printed_not_written(proj, capsys, isolated_home):
     assert str(proj.resolve() / ".claude") in deny and str(proj.resolve() / ".git" / "hooks") in deny
     assert not any(".agentnexus/tasks.json" in d for d in deny)                  # CLI'yi kırardı
     assert sorted(p for p in isolated_home.rglob("*")) == before                 # hiçbir ayar dosyasına yazılmadı
+
+
+def test_guard_mark_is_fresh_for_a_task_started_right_after_another(proj, capsys):
+    """Canlı doğrulamada bulundu: iz 30 sn'de bir tazeleniyordu; ardışık görevde hook
+    çalıştığı hâlde "gözlenmedi" deniyordu (kritik görevde yanlış ret olurdu)."""
+    import time
+    mark_guards(proj)                                   # önceki görevin sırasında
+    start(proj, "critical")
+    time.sleep(1.2)
+    mark_guards(proj)                                   # bu görevin sırasında, birkaç saniye sonra
+    assert gate(capsys, proj, "enforcement")["status"] == "pass"

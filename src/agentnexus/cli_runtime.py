@@ -409,7 +409,10 @@ def cmd_hook(args: argparse.Namespace) -> int:
 
 _KEEP_ALIVE_EVERY = 300  # saniye
 GUARD_STATE_RELPATH = ".agentnexus/guard-state.json"
-_GUARD_MARK_EVERY = 30  # saniye
+# İz her koruyucu çağrısında (saniyede en fazla bir kez) tazelenir. Daha seyrek
+# tazelemek, önceki görevin izinden hemen sonra başlayan görevde "hook gözlenmedi"
+# yanlış sonucunu veriyordu (canlı doğrulamada görüldü).
+_GUARD_MARK_EVERY = 1  # saniye
 
 
 def mark_guard(root: Path | None, session_id, kind: str, agent_type=None) -> None:
