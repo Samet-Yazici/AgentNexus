@@ -110,7 +110,7 @@ def record_run(entry: dict) -> None:
         except ValueError:
             rows = []
     rows.append(entry)
-    REPORT_PATH.write_text(json.dumps(rows, indent=2, ensure_ascii=False))
+    REPORT_PATH.write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def agents_flag(*overrides: str) -> list[str]:

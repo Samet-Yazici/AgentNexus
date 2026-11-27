@@ -4,6 +4,7 @@ Claude Code ajan hook'larını her kipte çalıştırmaz. AgentNexus bunu hook'u
 bıraktığı izden bilir; iz yoksa bu SESSİZCE geçilmez.
 """
 
+from conftest import state_file
 import json
 import os
 
@@ -105,7 +106,7 @@ def test_enforcement_priorities_are_configurable(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"enforce_guards_for": ["normal", "high", "critical"]}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     start(proj, "normal")
     assert gate(capsys, proj, "enforcement")["status"] == "fail"
     assert run("task", "complete", "T-0001", "--project-dir", proj) == 3
@@ -121,7 +122,7 @@ def test_gate_is_not_evaluated_without_runtime_information():
 def test_guard_state_records_which_agents_were_guarded(proj):
     mark_guards(proj, agent_type="nexus-developer")
     mark_guards(proj, agent_type="nexus-debugger")
-    state = json.loads((proj / ".agentnexus" / "guard-state.json").read_text(encoding="utf-8"))
+    state = json.loads(state_file(proj, "guard-state.json").read_text(encoding="utf-8"))
     assert state["sessions"][SESSION]["seen"] == ["write:nexus-developer", "write:nexus-debugger"]
 
 
@@ -136,7 +137,7 @@ def test_passphrase_is_never_stored_and_verifies(proj, tmp_path):
         assert oct(path.stat().st_mode & 0o777) == "0o600"
     with pytest.raises(ValueError):
         userauth.set_passphrase("short")
-    path.write_text("{corrupt")
+    path.write_text("{corrupt", encoding="utf-8")
     assert userauth.verify("correct horse battery") is False       # bozuk dosya: reddet, tahmin etme
 
 
@@ -173,7 +174,7 @@ def test_project_can_require_the_passphrase(proj, capsys, monkeypatch):
     cfg = proj / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"require_approval_passphrase": True}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     start(proj, "critical")
     monkeypatch.setattr("agentnexus.cli_tasks._is_interactive", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": "T-0001")

@@ -4,6 +4,7 @@ Her test, incelemede gerçekten çalıştırılıp gösterilmiş bir atlatmayı 
 Bulgu numaraları AGENTNEXUS_TECHNICAL_HANDOVER.md'deki tabloyla eşleşir (S = güvenlik, A = mimari).
 """
 
+from conftest import state_file
 import io
 import json
 import os
@@ -59,7 +60,7 @@ def proj(project, monkeypatch, isolated_home):
     run("init", "--project-dir", project)
     assert run("install", "--scope", "project", "--project-dir", project) == 0
     (project / "src").mkdir()
-    (project / "src" / "app.py").write_text("VALUE = 1\n")
+    (project / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
     return project
 
 
@@ -76,7 +77,7 @@ def test_a1_evidence_is_void_when_files_change_afterwards(proj, capsys):
     run("task", "start", "T-0001", "--project-dir", p)
     assert run("task", "verify", "T-0001", "--project-dir", p, "--", *PASS_CMD) == 0
     run("task", "review", "T-0001", "--reviewer", "nexus-reviewer", "--verdict", "approve", "--project-dir", p)
-    (proj / "src" / "app.py").write_text("VALUE = 2  # changed after the test and the review\n")
+    (proj / "src" / "app.py").write_text("VALUE = 2  # changed after the test and the review\n", encoding="utf-8")
     assert run("task", "complete", "T-0001", "--project-dir", p) == 3
     assert "changed after the last passing test run" in gate(capsys, proj, "tests")["detail"]
     assert "changed after the last review" in gate(capsys, proj, "review")["detail"]
@@ -94,7 +95,7 @@ def test_a1_reviewer_scenario_r1_finding_fix_resolve_without_retest(proj, capsys
     run("task", "verify", "T-0001", "--project-dir", p, "--", *PASS_CMD)
     run("task", "review", "T-0001", "--reviewer", "reviewer", "--verdict", "changes-requested", "--project-dir", p)
     run("task", "finding", "T-0001", "--severity", "critical", "--summary", "broken", "--project-dir", p)
-    (proj / "src" / "app.py").write_text("VALUE = 'rewritten'\n")
+    (proj / "src" / "app.py").write_text("VALUE = 'rewritten'\n", encoding="utf-8")
     run("task", "resolve", "T-0001", "F-1", "--note", "rewritten", "--project-dir", p)
     run("task", "review", "T-0001", "--reviewer", "reviewer", "--verdict", "approve", "--project-dir", p)
     assert run("task", "complete", "T-0001", "--project-dir", p) == 3      # test yeni tur için koşulmadı
@@ -122,19 +123,19 @@ def test_a1_old_evidence_does_not_survive_a_new_round(proj, capsys, via):
 
 def test_fingerprint_covers_scope_and_ignores_noise(tmp_path):
     (tmp_path / "src" / "__pycache__").mkdir(parents=True)
-    (tmp_path / "src" / "a.py").write_text("a")
-    (tmp_path / "other.py").write_text("o")
+    (tmp_path / "src" / "a.py").write_text("a", encoding="utf-8")
+    (tmp_path / "other.py").write_text("o", encoding="utf-8")
     base = scope_fingerprint(tmp_path, ["src"])
-    (tmp_path / "src" / "__pycache__" / "a.pyc").write_text("cache")       # gürültü: etkilemez
-    (tmp_path / "other.py").write_text("changed")                          # kapsam dışı: etkilemez
+    (tmp_path / "src" / "__pycache__" / "a.pyc").write_text("cache", encoding="utf-8")       # gürültü: etkilemez
+    (tmp_path / "other.py").write_text("changed", encoding="utf-8")                          # kapsam dışı: etkilemez
     (tmp_path / ".agentnexus").mkdir()
     assert scope_fingerprint(tmp_path, ["src"]) == base
-    (tmp_path / "src" / "new.py").write_text("n")                          # yeni dosya: etkiler
+    (tmp_path / "src" / "new.py").write_text("n", encoding="utf-8")                          # yeni dosya: etkiler
     changed = scope_fingerprint(tmp_path, ["src"])
     assert changed != base
     (tmp_path / "src" / "new.py").unlink()
     assert scope_fingerprint(tmp_path, ["src"]) == base
-    (tmp_path / "src" / "a.py").write_text("A")                            # içerik: etkiler
+    (tmp_path / "src" / "a.py").write_text("A", encoding="utf-8")                            # içerik: etkiler
     assert scope_fingerprint(tmp_path, ["src"]) != base
     assert scope_fingerprint(tmp_path, []) is None                         # yazmayan görev
     assert scope_fingerprint(tmp_path, ["missing"]) is not None            # yokluk da bir durumdur
@@ -144,7 +145,7 @@ def test_fingerprint_covers_scope_and_ignores_noise(tmp_path):
 def test_fingerprint_gives_up_on_huge_scopes_instead_of_guessing(tmp_path, monkeypatch):
     monkeypatch.setattr("agentnexus.fingerprint.MAX_FILES", 3)
     for i in range(5):
-        (tmp_path / f"f{i}.txt").write_text("x")
+        (tmp_path / f"f{i}.txt").write_text("x", encoding="utf-8")
     assert scope_fingerprint(tmp_path, [""]) is None
 
 
@@ -334,7 +335,7 @@ def test_a4_test_command_can_be_pinned_and_is_then_exclusive(proj, capsys):
     _, settings = out_json(capsys, "config", "show", "--project-dir", p, "--json")
     assert settings["quality_gates"]["test_command"] is None
     assert run("config", "test-command", "--project-dir", p) == 1            # komut verilmedi
-    events = [json.loads(line) for line in (proj / ".agentnexus" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    events = [json.loads(line) for line in state_file(proj, "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     assert sum(e["event"] == "config_changed" for e in events) == 2          # değişiklik iz bırakır
 
 
@@ -413,17 +414,17 @@ def test_a7_guard_hooks_keep_the_sessions_tasks_alive(proj):
     p = str(proj)
     run("task", "add", "x", "--agent", "developer", "--files", "src", "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p, "--session", "live-session")
-    path = proj / ".agentnexus" / "tasks.json"
+    path = state_file(proj, "tasks.json")
     data = json.loads(path.read_text(encoding="utf-8"))
     data["tasks"][0]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     payload = json.dumps({"cwd": p, "session_id": "live-session", "tool_input": {"file_path": "src/a.py"}}).encode()
     assert subprocess.run([PY, "-m", "agentnexus", "hook", "guard-write"], input=payload, cwd=proj).returncode == 0
     assert not json.loads(path.read_text(encoding="utf-8"))["tasks"][0]["heartbeat_at"].startswith("2020")
     # Başka oturumun araç çağrısı bu görevin nabzını tazelemez.
     data = json.loads(path.read_text(encoding="utf-8"))
     data["tasks"][0]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     payload = json.dumps({"cwd": p, "session_id": "someone-else", "tool_input": {"file_path": "src/a.py"}}).encode()
     subprocess.run([PY, "-m", "agentnexus", "hook", "guard-write"], input=payload, cwd=proj)
     assert json.loads(path.read_text(encoding="utf-8"))["tasks"][0]["heartbeat_at"].startswith("2020")
@@ -433,10 +434,10 @@ def test_a7_verify_refreshes_the_heartbeat_before_a_long_run(proj, capsys):
     p = str(proj)
     run("task", "add", "x", "--agent", "developer", "--files", "src", "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p)
-    path = proj / ".agentnexus" / "tasks.json"
+    path = state_file(proj, "tasks.json")
     data = json.loads(path.read_text(encoding="utf-8"))
     data["tasks"][0]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     probe = f"import json; print(json.load(open(r'{path}'))['tasks'][0]['heartbeat_at'])"
     run("task", "verify", "T-0001", "--project-dir", p, "--", PY, "-c", probe)
     _, task = out_json(capsys, "task", "show", "T-0001", "--project-dir", p, "--json")
@@ -483,7 +484,7 @@ def test_a9_exhausted_task_cannot_be_reopened_by_an_agent(proj, capsys, monkeypa
     cfg = proj / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["self_healing"] = {"max_attempts": 1}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     run("task", "add", "x", "--agent", "developer", "--files", "src", "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p)
     run("task", "attempt", "T-0001", "--project-dir", p)
@@ -627,8 +628,8 @@ def test_review_packet_for_read_only_reviewers(proj, capsys):
     run("task", "add", "feature", "--agent", "developer", "--files", "src", "--description", "must return 2",
         "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p)
-    (proj / "src" / "app.py").write_text("VALUE = 2\n")
-    (proj / "src" / "new.py").write_text("NEW = True\n")
+    (proj / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (proj / "src" / "new.py").write_text("NEW = True\n", encoding="utf-8")
     run("task", "verify", "T-0001", "--project-dir", p, "--", *PASS_CMD)
     _, data = out_json(capsys, "task", "packet", "T-0001", "--project-dir", p, "--json")
     packet = (proj / ".agentnexus" / "reviews" / "T-0001.md").read_text(encoding="utf-8")

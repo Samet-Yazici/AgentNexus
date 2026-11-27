@@ -408,7 +408,13 @@ def cmd_hook(args: argparse.Namespace) -> int:
 
 
 _KEEP_ALIVE_EVERY = 300  # saniye
-GUARD_STATE_RELPATH = ".agentnexus/guard-state.json"
+GUARD_STATE_NAME = "guard-state.json"
+
+
+def guard_state_path(root: Path) -> Path:
+    from agentnexus import state
+    return state.state_dir(root) / GUARD_STATE_NAME
+
 # İz her koruyucu çağrısında (saniyede en fazla bir kez) tazelenir. Daha seyrek
 # tazelemek, önceki görevin izinden hemen sonra başlayan görevde "hook gözlenmedi"
 # yanlış sonucunu veriyordu (canlı doğrulamada görüldü).
@@ -427,7 +433,8 @@ def mark_guard(root: Path | None, session_id, kind: str, agent_type=None) -> Non
         return
     try:
         from agentnexus.tasks import iso, now_utc, parse_iso
-        path = safe_join(root, GUARD_STATE_RELPATH)
+        path = guard_state_path(root)
+        path.parent.mkdir(parents=True, exist_ok=True)
         now = now_utc()
         state: dict = {}
         if path.is_file():
@@ -439,7 +446,7 @@ def mark_guard(root: Path | None, session_id, kind: str, agent_type=None) -> Non
         if entry and label in entry.get("seen", []) and \
                 (now - parse_iso(entry["last"])).total_seconds() < _GUARD_MARK_EVERY:
             return
-        with file_lock(safe_join(root, MEMORY_LOCK_RELPATH), timeout=1.0):
+        with file_lock(path.parent / "guard.lock", timeout=1.0):
             if path.is_file():
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 state = loaded if isinstance(loaded, dict) else {}
@@ -462,7 +469,7 @@ def guards_observed(root: Path, session: str | None, since: str | None) -> bool:
     if not session:
         return False
     try:
-        state = json.loads(safe_join(root, GUARD_STATE_RELPATH).read_text(encoding="utf-8"))
+        state = json.loads(guard_state_path(root).read_text(encoding="utf-8"))
         entry = state["sessions"][session]
         return bool(entry.get("last")) and (since is None or entry["last"] >= since)
     except (OSError, ValueError, KeyError, TypeError):

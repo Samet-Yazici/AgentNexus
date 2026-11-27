@@ -1,5 +1,6 @@
 """Gözlemlenebilirlik: hiçbir metrik uydurulmaz; transcript yalnız sayılar için okunur."""
 
+from conftest import state_file
 import json
 
 import pytest
@@ -35,14 +36,14 @@ def make_session(root, cwd, session_id="11111111-2222-3333-4444-555555555555"):
     ]
     for x in lines:
         x["cwd"] = cwd
-    (sub / "agent-aaa.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\nnot json\n")
-    (sub / "agent-aaa.meta.json").write_text(json.dumps({"agentType": "nexus-developer"}))
+    (sub / "agent-aaa.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\nnot json\n", encoding="utf-8")
+    (sub / "agent-aaa.meta.json").write_text(json.dumps({"agentType": "nexus-developer"}), encoding="utf-8")
     (sub / "agent-bbb.jsonl").write_text(json.dumps(_assistant("x", "claude-haiku-5-5", 1, 1,
-                                                                "2026-11-27T10:01:00.000Z") | {"cwd": cwd}) + "\n")
-    (sub / "agent-bbb.meta.json").write_text(json.dumps({"agentType": "general-purpose"}))
+                                                                "2026-11-27T10:01:00.000Z") | {"cwd": cwd}) + "\n", encoding="utf-8")
+    (sub / "agent-bbb.meta.json").write_text(json.dumps({"agentType": "general-purpose"}), encoding="utf-8")
     # Kullanımsız transcript: token bilgisi "yok" olarak kalmalı, sıfır sayılmamalı.
-    (sub / "agent-ccc.jsonl").write_text(json.dumps({"type": "assistant", "cwd": cwd, "message": {"id": "z"}}) + "\n")
-    (sub / "agent-ccc.meta.json").write_text(json.dumps({"agentType": "nexus-reviewer"}))
+    (sub / "agent-ccc.jsonl").write_text(json.dumps({"type": "assistant", "cwd": cwd, "message": {"id": "z"}}) + "\n", encoding="utf-8")
+    (sub / "agent-ccc.meta.json").write_text(json.dumps({"agentType": "nexus-reviewer"}), encoding="utf-8")
     return sub.parent
 
 
@@ -75,7 +76,7 @@ def test_import_session_only_nexus_agents_and_idempotent(project, tmp_path):
     assert len(import_session(project, session, include_all=True)) == 1  # yalnız general-purpose kaldı
     events, bad = load_events(project)
     assert bad == 0 and len(events) == 3
-    assert "SECRET-CONTENT" not in (project / ".agentnexus" / "metrics.jsonl").read_text(encoding="utf-8")
+    assert "SECRET-CONTENT" not in state_file(project, "metrics.jsonl").read_text(encoding="utf-8")
 
 
 def test_import_dry_run_writes_nothing(project, tmp_path):

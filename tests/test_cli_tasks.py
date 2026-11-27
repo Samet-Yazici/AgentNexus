@@ -1,5 +1,6 @@
 """`agentnexus task` CLI ve gerçek doğrulama komutu (uçtan uca, alt süreçle)."""
 
+from conftest import state_file
 import json
 import sys
 
@@ -103,7 +104,7 @@ def test_self_healing_limit_via_cli(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["self_healing"] = {"max_attempts": 2}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     task(proj, "add", "a", "--files", "src")
     task(proj, "add", "b", "--depends", "T-0001")
     task(proj, "start", "T-0001")
@@ -130,12 +131,12 @@ def test_verify_refuses_inactive_task_and_missing_command(proj, capsys):
 
 
 def _age_heartbeat(proj, task_id, iso="2020-01-01T00:00:00+00:00"):
-    path = proj / ".agentnexus" / "tasks.json"
+    path = state_file(proj, "tasks.json")
     data = json.loads(path.read_text(encoding="utf-8"))
     for t in data["tasks"]:
         if t["id"] == task_id:
             t["heartbeat_at"] = iso
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
 
 
 def test_interruption_and_recovery_via_cli(proj, capsys):
@@ -178,7 +179,7 @@ def test_attempt_limit_updates_board_and_metrics(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["self_healing"] = {"max_attempts": 0}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     task(proj, "add", "a")
     task(proj, "start", "T-0001")
     assert task(proj, "attempt", "T-0001") == EXIT_LIMIT
@@ -192,7 +193,7 @@ def test_verify_uses_configured_test_command(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"test_command": PASS_CMD}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     task(proj, "add", "a")
     task(proj, "start", "T-0001")
     assert task(proj, "verify", "T-0001") == EXIT_OK
@@ -201,7 +202,7 @@ def test_verify_uses_configured_test_command(proj, capsys):
 
 def test_verify_resolves_relative_script_against_project(proj, tmp_path, monkeypatch):
     script = proj / "run-tests.py"
-    script.write_text("print('ok')\n")
+    script.write_text("print('ok')\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)  # sürecin cwd'si proje değil
     task(proj, "add", "a")
     task(proj, "start", "T-0001")
@@ -221,7 +222,7 @@ def test_invalid_config_section_is_an_error(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"require_tests": "no"}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     task(proj, "add", "a")
     assert task(proj, "start", "T-0001") == 1
     assert "require_tests" in capsys.readouterr().err
@@ -250,7 +251,7 @@ def test_verify_accepts_options_after_task_id(proj, capsys):
     code = main(["task", "verify", "T-0001", "--project-dir", str(proj), "--timeout", "60",
                  "--", *PASS_CMD, "--project-dir", "is-part-of-the-command"])
     assert code == EXIT_OK
-    data = json.loads((proj / ".agentnexus" / "tasks.json").read_text(encoding="utf-8"))
+    data = json.loads(state_file(proj, "tasks.json").read_text(encoding="utf-8"))
     assert data["tasks"][0]["evidence"][0]["command"][-2:] == ["--project-dir", "is-part-of-the-command"]
 
 

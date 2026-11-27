@@ -5,6 +5,7 @@ oturum transcript'inde onay komutunu veren mesajın modeli doğrulanırsa kapıy
 geçer; doğrulanamayan onay "doğrulanmış" gibi gösterilmez.
 """
 
+from conftest import state_file
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -52,7 +53,7 @@ def write_transcript(home, project, *, model="claude-fable-5-2", agent_type="nex
         sub = base / session / "subagents"
         sub.mkdir(parents=True, exist_ok=True)
         path = sub / f"agent-{agent_id}.jsonl"
-        (sub / f"agent-{agent_id}.meta.json").write_text(json.dumps({"agentType": agent_type, "finished": True}))
+        (sub / f"agent-{agent_id}.meta.json").write_text(json.dumps({"agentType": agent_type, "finished": True}), encoding="utf-8")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(line) + "\n")
     return path
@@ -166,16 +167,16 @@ def test_verify_approval_command_reports_state(proj, capsys, isolated_home):
 def test_gates_command_verifies_only_in_memory(proj, capsys, isolated_home):
     approve_as_orchestrator(proj)
     write_transcript(isolated_home, proj)
-    before = (proj / ".agentnexus" / "tasks.json").read_bytes()
+    before = state_file(proj, "tasks.json").read_bytes()
     assert approval_gate(capsys, proj)["status"] == "pass"
-    assert (proj / ".agentnexus" / "tasks.json").read_bytes() == before  # salt-okunur komut yazmaz
+    assert state_file(proj, "tasks.json").read_bytes() == before  # salt-okunur komut yazmaz
 
 
 def test_explicit_opt_out_is_visible_not_silent(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"require_verified_approval": False}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     approve_as_orchestrator(proj)
     gate = approval_gate(capsys, proj)
     assert gate["status"] == "pass" and "NOT verified" in gate["detail"]

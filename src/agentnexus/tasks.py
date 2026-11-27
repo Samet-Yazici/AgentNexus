@@ -1,6 +1,7 @@
 """Kalıcı görev deposu: kimlik, bağımlılık, öncelik, durum makinesi.
 
-`.agentnexus/tasks.json` dosyasında tutulur. Bu modül AgentNexus'un
+Durum dizininde (`agentnexus.state`: varsayılan olarak proje dışında) anlık
+görüntü + yalnız eklenen günlük olarak tutulur. Bu modül AgentNexus'un
 **deterministik** katmanıdır: durum geçişleri, bağımlılık grafiği, dosya kapsamı
 çakışması, kalite kapısı ve düzeltme sınırı burada kodla zorlanır. Hangi ajanın
 seçileceği ve işin nasıl bölüneceği ise skill'lerdeki (prompt) katmanda kalır;
@@ -19,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
-from agentnexus import gates
+from agentnexus import gates, state
 from agentnexus.fsutil import LockTimeout, atomic_write_text, file_lock, safe_join
 from agentnexus.memory import MEMORY_DIRNAME
 from agentnexus.profiles import READ_ONLY_ROLES, ROLES
@@ -27,7 +28,8 @@ from agentnexus.settings import PRIORITIES, SEVERITIES
 
 TASKS_RELPATH = f"{MEMORY_DIRNAME}/tasks.json"
 LOCK_RELPATH = f"{MEMORY_DIRNAME}/tasks.lock"
-TASKS_SCHEMA = 1
+TASKS_SCHEMA = 2          # 1: v0.2.x (tasks.json proje içinde, günlük yok)
+KINDS: tuple[str, ...] = ("change", "fix")
 
 PENDING, RUNNING, BLOCKED, REVIEWING, TESTING, COMPLETED, FAILED = (
     "pending", "running", "blocked", "reviewing", "testing", "completed", "failed",
@@ -160,6 +162,13 @@ class Task:
     epoch: int = 0
     blocked_reason: str = ""
     auto_blocked: bool = False
+    # "fix": hata düzeltmesi — tamamlanması için önce başarısız, sonra geçen koşu gerekir.
+    kind: str = "change"
+    # Bu turda görevi üstlenen YAZAN ajan örneği: {agent_id, agent_type, at, epoch}.
+    # Aynı oturumdaki ajanlar oturum kimliğini paylaşır; ajan kimliği onları ayırır.
+    claim: dict | None = None
+    # Görev çalışma alanı: {mode: "worktree"|"shared", path, branch, base, reason, ...}.
+    workspace: dict | None = None
     created_at: str = ""
     updated_at: str = ""
     attempts: list[dict] = field(default_factory=list)
@@ -204,6 +213,11 @@ class Task:
             raise TaskError(f"{task.id}: invalid state {task.state!r}")
         if task.priority not in PRIORITIES:
             raise TaskError(f"{task.id}: invalid priority {task.priority!r}")
+        if task.kind not in KINDS:
+            raise TaskError(f"{task.id}: invalid kind {task.kind!r}")
+        for name in ("claim", "workspace"):
+            if getattr(task, name) is not None and not isinstance(getattr(task, name), dict):
+                raise TaskError(f"{task.id}: field {name!r} must be an object or null")
         normalize_role(task.agent)
         _check_types(task)
         return task
@@ -266,12 +280,14 @@ class Board:
         self.next_id = next_id
 
     # --- serileştirme -------------------------------------------------------
-    def to_json(self) -> str:
-        data = {
-            "schema": TASKS_SCHEMA,
-            "next_id": self.next_id,
-            "tasks": [t.to_dict() for t in self.tasks.values()],
-        }
+    def to_data(self) -> dict:
+        return {"next_id": self.next_id, "tasks": [t.to_dict() for t in self.tasks.values()]}
+
+    def to_json(self, journal: dict | None = None) -> str:
+        data = {"schema": TASKS_SCHEMA, **self.to_data()}
+        if journal:
+            # Bu anlık görüntünün günlükteki karşılığı; uyuşmazsa günlük esas alınır.
+            data["journal"] = {"seq": journal["seq"], "sha": journal["sha"]}
         return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
     @classmethod
@@ -280,7 +296,11 @@ class Board:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
             raise TaskError(f"tasks.json is not valid JSON: {exc}") from exc
-        if not isinstance(data, dict) or data.get("schema") != TASKS_SCHEMA:
+        return cls.from_data(data)
+
+    @classmethod
+    def from_data(cls, data) -> "Board":
+        if not isinstance(data, dict) or data.get("schema", TASKS_SCHEMA) not in (1, TASKS_SCHEMA):
             raise TaskError("tasks.json: unsupported schema")
         raw = data.get("tasks")
         if not isinstance(raw, list):
@@ -879,12 +899,15 @@ class Board:
 
 
 class TaskStore:
-    """`tasks.json` için kilitli, atomik okuma-yazma.
+    """Görev durumu için kilitli, günlüklü, atomik okuma-yazma.
+
+    Her işlem: kilit al → (gerekirse v0.2.x durumunu taşı) → oku → değiştir →
+    günlüğe ekle (fsync) → anlık görüntüyü atomik yaz. Çökme hangi adımda
+    olursa olsun günlük esastır: anlık görüntü geride ya da bozuksa günlükten
+    yeniden üretilir; günlüğün yarım kalmış son satırı yok sayılır.
 
     Kilit işletim sistemi düzeyindedir (POSIX `fcntl.flock`, Windows
-    `msvcrt.locking`): süreç ölürse kilit kendiliğinden bırakılır, bu yüzden
-    "bayat kilidi sil" mantığına — ve onun yarış koşullarına — gerek yoktur.
-    Kilit dosyası kalıcıdır; silinmez.
+    `msvcrt.locking`): süreç ölürse kendiliğinden bırakılır.
     """
 
     def __init__(self, project_dir: Path, lock_timeout: float = 10.0):
@@ -892,38 +915,175 @@ class TaskStore:
         self.lock_timeout = lock_timeout
 
     @property
+    def dir(self) -> Path:
+        return state.state_dir(self.project_dir)
+
+    @property
     def path(self) -> Path:
-        return safe_join(self.project_dir, TASKS_RELPATH)
+        return self.dir / state.SNAPSHOT_NAME
+
+    @property
+    def journal_path(self) -> Path:
+        return self.dir / state.JOURNAL_NAME
+
+    @property
+    def legacy_path(self) -> Path:
+        return state.legacy_dir(self.project_dir) / "tasks.json"
+
+    def _has_legacy(self) -> bool:
+        legacy = self.legacy_path
+        return legacy != self.path and legacy.is_file()
 
     def exists(self) -> bool:
-        return self.path.is_file()
+        return self.path.is_file() or self.journal_path.is_file() or self._has_legacy()
 
     def load(self) -> Board:
-        path = self.path
-        if not path.is_file():
-            return Board()
-        return Board.from_json(path.read_text(encoding="utf-8"))
+        return self._load()[0]
+
+    def _load(self) -> tuple[Board, dict | None, bool]:
+        """(pano, günlüğün son kaydı, yeniden-tohumla).
+
+        `yeniden-tohumla`: anlık görüntü günlükten ilerideyse (günlük kaybolmuş ya
+        da kesilmiş) sonraki yazım günlüğe TAM bir denetim noktası ekler; aksi
+        hâlde günlükten yeniden üretim eksik kalırdı.
+        """
+        journal = self.journal_path
+        last = state.last_record(journal)
+        records: list[dict] | None = None
+        if last is None and journal.is_file() and journal.stat().st_size:
+            records, _ = state.read_journal(journal)  # yarım/bozuk kuyruk: tam zincir denetimi
+            last = records[-1] if records else None
+        board: Board | None = None
+        ref: dict = {}
+        snapshot_error: TaskError | None = None
+        if self.path.is_file():
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                board = Board.from_data(data)
+                ref = data.get("journal") if isinstance(data.get("journal"), dict) else {}
+            except json.JSONDecodeError as exc:
+                snapshot_error = TaskError(f"tasks.json is not valid JSON: {exc}")
+            except (OSError, UnicodeDecodeError) as exc:
+                snapshot_error = TaskError(f"tasks.json could not be read: {exc}")
+            except TaskError as exc:
+                snapshot_error = exc
+        if board is not None and last is not None and ref.get("seq") == last["seq"] \
+                and ref.get("sha") == last["sha"]:
+            return board, last, False
+        if board is not None and last is None:
+            return board, None, True  # günlük yok: ilk yazımda tohumlanır
+        if last is not None and (board is None or last["seq"] > ref.get("seq", 0)):
+            if records is None:
+                records, _ = state.read_journal(journal)
+            rebuilt = state.replay(records)
+            if rebuilt is not None:
+                data = {"schema": TASKS_SCHEMA, "next_id": rebuilt["next_id"],
+                        "tasks": list(rebuilt["tasks"].values())}
+                return Board.from_data(data), records[-1], False
+        if board is not None:
+            return board, last, True  # anlık görüntü günlükten ileride
+        if snapshot_error is not None:
+            raise snapshot_error
+        if self._has_legacy():
+            return Board.from_json(self.legacy_path.read_text(encoding="utf-8")), None, True
+        return Board(), None, True
 
     @contextmanager
     def _lock(self) -> Iterator[None]:
-        lock = safe_join(self.project_dir, LOCK_RELPATH)
-        if not lock.parent.is_dir():
-            raise TaskError(f"{lock.parent} not found (run 'agentnexus init')")
+        root = state.legacy_dir(self.project_dir)
+        if not root.is_dir():
+            raise TaskError(f"{root} not found (run 'agentnexus init')")
+        try:
+            lock = state.ensure_state_dir(self.project_dir) / state.LOCK_NAME
+        except state.StateError as exc:
+            raise TaskError(str(exc)) from exc
         try:
             with file_lock(lock, self.lock_timeout):
                 yield
         except LockTimeout as exc:
             raise TaskError(str(exc)) from exc
 
+    def migrate_legacy(self) -> Path | None:
+        """v0.2.x durumunu (proje içindeki tasks.json) durum dizinine taşır. Kilit altında çağrılır.
+
+        Önce doğrulanır ve yedeklenir; eski dosyalar SİLİNMEZ, `.agentnexus/legacy/`
+        altına alınır. Döndürür: yedek dizini (taşıma yapılmadıysa None).
+        """
+        if not self._has_legacy() or self.path.is_file() or self.journal_path.is_file():
+            return None
+        legacy_root = state.legacy_dir(self.project_dir)
+        text = self.legacy_path.read_text(encoding="utf-8")
+        board = Board.from_json(text)  # bozuksa taşıma yapılmaz; hata olduğu gibi yükselir
+        stamp = now_utc().strftime("%Y%m%dT%H%M%S%fZ")
+        backup = self.dir / "backups" / f"{stamp}-legacy-v0.2"
+        backup.mkdir(parents=True, exist_ok=True)
+        moved = []
+        for name in ("tasks.json", "guard-state.json", "metrics.jsonl"):
+            src = legacy_root / name
+            if not src.is_file() or src.is_symlink():
+                continue
+            data = src.read_bytes()
+            (backup / name).write_bytes(data)
+            if name != "tasks.json" and not (self.dir / name).exists():
+                (self.dir / name).write_bytes(data)
+            moved.append(name)
+        record = state.append_record(self.journal_path, {
+            "op": "migrate", "note": f"imported from {self.legacy_path}", "actor": state.actor(),
+            "board": board.to_data()}, None)
+        atomic_write_text(self.path, board.to_json(record))
+        archive = legacy_root / "legacy"
+        try:
+            archive.mkdir(exist_ok=True)
+            for name in moved:
+                os.replace(legacy_root / name, archive / name)
+            pointer = legacy_root / "STATE.md"
+            if not pointer.exists():
+                pointer.write_text(
+                    "# AgentNexus state\n\nSince v0.3.0 the task state of this project is kept outside the "
+                    f"project directory:\n\n    {self.dir}\n\nThe files of the previous layout were moved to "
+                    "`.agentnexus/legacy/` (kept, not deleted). Use `agentnexus state show` to inspect, "
+                    "`agentnexus state export` for a copy.\n", encoding="utf-8")
+        except OSError:
+            pass  # eski dosyalar yerinde kalır; durum dizini artık esastır
+        return backup
+
+    def _commit(self, board: Board, before: dict[str, str], before_next: int, last: dict | None,
+                reseed: bool, op: str) -> None:
+        after = {t.id: json.dumps(t.to_dict(), sort_keys=True, ensure_ascii=False) for t in board.tasks.values()}
+        changed = [tid for tid, text in after.items() if before.get(tid) != text]
+        removed = [tid for tid in before if tid not in after]
+        if not (changed or removed or reseed or board.next_id != before_next) and self.path.is_file():
+            return
+        record: dict = {"op": op or "update", "actor": state.actor()}
+        if reseed or last is None:
+            record["board"] = board.to_data()
+        else:
+            record["tasks"] = [board.tasks[tid].to_dict() for tid in changed]
+            record["next_id"] = board.next_id
+            if removed:
+                record["removed"] = removed
+        try:
+            last = state.append_record(self.journal_path, record, last)
+            if self.journal_path.stat().st_size > state.JOURNAL_ROTATE_BYTES:
+                last = state.rotate_journal(self.journal_path, board.to_data(), last)
+            atomic_write_text(self.path, board.to_json(last))
+        except state.StateError as exc:
+            raise TaskError(str(exc)) from exc
+
     @contextmanager
-    def transaction(self) -> Iterator[Board]:
-        """Kilit al, oku, değiştir, atomik yaz. İstisna olursa hiçbir şey yazılmaz."""
+    def transaction(self, op: str = "") -> Iterator[Board]:
+        """Kilit al, oku, değiştir, günlüğe ekle, atomik yaz. İstisna olursa hiçbir şey yazılmaz."""
         with self._lock():
-            board = self.load()
+            self.migrate_legacy()
+            state.repair_journal(self.journal_path)  # yarım kalmış son satır varsa ayır (silinmez)
+            board, last, reseed = self._load()
+            before = {t.id: json.dumps(t.to_dict(), sort_keys=True, ensure_ascii=False)
+                      for t in board.tasks.values()}
+            before_next = board.next_id
             try:
                 yield board
             except Exception as exc:
                 if getattr(exc, "commit", False):
-                    atomic_write_text(self.path, board.to_json())
+                    self._commit(board, before, before_next, last, reseed, op)
                 raise
-            atomic_write_text(self.path, board.to_json())
+            self._commit(board, before, before_next, last, reseed, op)

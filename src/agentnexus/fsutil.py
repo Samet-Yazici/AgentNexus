@@ -73,12 +73,29 @@ def atomic_write_text(path: Path, text: str) -> None:
                 if os.name != "nt" or attempt == 19:
                     raise
                 time.sleep(0.05)
+        _fsync_dir(path.parent)
     except BaseException:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
         raise
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Yeniden adlandırmanın kendisini diske indir (POSIX). Windows'ta dizin açılamaz: atlanır."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 class LockTimeout(TimeoutError):

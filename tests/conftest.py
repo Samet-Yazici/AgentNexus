@@ -40,3 +40,11 @@ def parse_frontmatter(text: str) -> dict[str, str]:
             value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
         out[key.strip()] = value
     return out
+
+
+def state_file(project, name: str):
+    """Projenin durum dizinindeki dosya (v0.3.0: varsayılan olarak proje dışında)."""
+    from agentnexus import state
+    directory = state.state_dir(project)
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / name

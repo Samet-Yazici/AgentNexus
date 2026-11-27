@@ -38,12 +38,12 @@ def test_init_rejects_bad_profile(project):
 def test_load_config_validates(project):
     init_project(project)
     cfg = project / ".agentnexus" / "config.json"
-    cfg.write_text(json.dumps({"profile": "balanced", "model_overrides": {"developer": "opus"}}))
+    cfg.write_text(json.dumps({"profile": "balanced", "model_overrides": {"developer": "opus"}}), encoding="utf-8")
     assert load_config(project)["model_overrides"] == {"developer": "opus"}
-    cfg.write_text(json.dumps({"profile": "balanced", "model_overrides": {"developer": "x\ny"}}))
+    cfg.write_text(json.dumps({"profile": "balanced", "model_overrides": {"developer": "x\ny"}}), encoding="utf-8")
     with pytest.raises(ConfigError):
         load_config(project)
-    cfg.write_text("{not json")
+    cfg.write_text("{not json", encoding="utf-8")
     with pytest.raises(ConfigError):
         load_config(project)
 

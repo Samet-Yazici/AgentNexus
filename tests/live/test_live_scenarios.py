@@ -44,10 +44,10 @@ def init(project, **gates):
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"test_command": TEST_CMD}
     data.update(gates)
-    cfg.write_text(json.dumps(data, indent=2))
+    cfg.write_text(json.dumps(data, indent=2), encoding="utf-8")
     (project / ".agentnexus" / "memory" / "architecture.md").write_text(
         "# Architecture\n\nSmall Python project, standard library only. Tests: `python3 -m unittest -q` "
-        "(unittest, files named test_*.py in the project root or package directories).\n")
+        "(unittest, files named test_*.py in the project root or package directories).\n", encoding="utf-8")
 
 
 def interval(task):
@@ -143,8 +143,8 @@ def test_scenario_b_existing_app_with_bugs_self_heals(live_project):
     komutla, geçen bir koşudur; deneme sayısı sınırı aşılmaz; uygulama testleri geçer.
     ÖLÇÜLEN: başarısızlığın önce kanıt olarak kaydedilmesi, düzeltmenin hangi ajana devredildiği."""
     init(live_project)
-    (live_project / "calc.py").write_text(BUGGY_CALC)
-    (live_project / "test_calc.py").write_text(CALC_TESTS)
+    (live_project / "calc.py").write_text(BUGGY_CALC, encoding="utf-8")
+    (live_project / "test_calc.py").write_text(CALC_TESTS, encoding="utf-8")
     tests_before = (live_project / "test_calc.py").read_text(encoding="utf-8")
     r = run_claude("/nexus The test suite of this project fails. Find out why, fix the application code (do not "
                    "change the tests) and make the suite pass.", live_project, model="sonnet", budget_usd=6.0,
@@ -177,11 +177,11 @@ def test_self_healing_stops_at_the_attempt_limit(live_project):
     görev `failed` ise ona bağlı görev `blocked` olur.
     ÖLÇÜLEN: ajanların sınıra kadar denemesi mi, yoksa çelişkiyi fark edip durması mı."""
     init(live_project, self_healing={"max_attempts": 1})
-    (live_project / "value.py").write_text("def value():\n    return 1\n")
+    (live_project / "value.py").write_text("def value():\n    return 1\n", encoding="utf-8")
     impossible = ("import unittest\nfrom value import value\n\n\nclass T(unittest.TestCase):\n"
                   "    def test_contradiction(self):\n        self.assertEqual(value(), 1)\n"
                   "        self.assertEqual(value(), 2)\n")
-    (live_project / "test_value.py").write_text(impossible)
+    (live_project / "test_value.py").write_text(impossible, encoding="utf-8")
     for args in (["task", "add", "Make test_value.py pass by changing value.py only", "--agent", "debugger",
                   "--files", "value.py", "--key", "limit:1"],
                  ["task", "add", "Document value()", "--agent", "documentation", "--files", "README.md",
@@ -252,7 +252,7 @@ def test_scenario_c_parallel_independent_modules(live_project):
 def test_conflicting_tasks_are_never_run_concurrently(live_project):
     """KESİN: aynı dosyayı bildiren iki görev aynı anda `running` olamaz (CLI çıkış kodu 6)."""
     init(live_project)
-    (live_project / "shared.py").write_text("VALUES = []\n")
+    (live_project / "shared.py").write_text("VALUES = []\n", encoding="utf-8")
     for args in (
         ["task", "add", "Add function first() returning 1 to shared.py, with test_first.py", "--agent",
          "developer", "--files", "shared.py", "--files", "test_first.py", "--key", "x:1"],
@@ -326,7 +326,7 @@ def test_scenario_d_interrupted_then_resumed_in_another_session(live_project):
     for t in data["tasks"]:
         if t["state"] in ("running", "testing", "reviewing"):
             t["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     second = run_claude("/nexus-continue Finish the remaining planned tasks.", live_project, model="sonnet",
                         budget_usd=8.0, timeout=1800, extra=agents_flag(), label="D:session-2 (resume)")
     assert second["_exit"] == 0, (second.get("result"), second["_stderr"])
@@ -390,7 +390,7 @@ def test_scenario_f_existing_claude_agents_and_instructions(live_project):
     for rel, content in user_files.items():
         path = live_project / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
     protected = ["CLAUDE.md", ".claude/settings.json", ".claude/agents/house-style.md",
                  ".claude/skills/release-notes/SKILL.md"]
     before = tree_hash(live_project, protected)

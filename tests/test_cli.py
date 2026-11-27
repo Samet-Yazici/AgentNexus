@@ -64,7 +64,7 @@ def test_invalid_override_fails_without_writing(claude_dir, project, capsys):
 
 def test_conflict_exit_code(claude_dir, project):
     (claude_dir / "agents").mkdir(parents=True)
-    (claude_dir / "agents" / "nexus-architect.md").write_text("mine")
+    (claude_dir / "agents" / "nexus-architect.md").write_text("mine", encoding="utf-8")
     assert run("install", "--claude-dir", claude_dir, "--project-dir", project) == 2
     assert (claude_dir / "agents" / "nexus-architect.md").read_text(encoding="utf-8") == "mine"
 
@@ -83,13 +83,13 @@ def test_uninstall_when_not_installed(claude_dir, project, capsys):
 
 def test_doctor_reports_corrupt_manifest(claude_dir, project):
     run("install", "--claude-dir", claude_dir, "--project-dir", project)
-    (claude_dir / "agentnexus" / "manifest.json").write_text("nope")
+    (claude_dir / "agentnexus" / "manifest.json").write_text("nope", encoding="utf-8")
     assert run("doctor", "--claude-dir", claude_dir, "--project-dir", project, "--no-detect") == 1
 
 
 def test_doctor_flags_user_modified(claude_dir, project, capsys):
     run("install", "--claude-dir", claude_dir, "--project-dir", project)
-    (claude_dir / "agents" / "nexus-architect.md").write_text("edited")
+    (claude_dir / "agents" / "nexus-architect.md").write_text("edited", encoding="utf-8")
     capsys.readouterr()
     assert run("doctor", "--claude-dir", claude_dir, "--project-dir", project, "--no-detect") == 0
     assert "user-modified" in capsys.readouterr().out

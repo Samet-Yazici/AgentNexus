@@ -1,5 +1,6 @@
 """status / doctor: kullanıcı ve proje kapsamı ayrı tespit, JSON çıktı, bellek sağlığı."""
 
+from conftest import state_file
 import json
 
 import pytest
@@ -96,10 +97,10 @@ def test_memory_health_reports_tasks_and_interruptions(isolated_home, project, c
     run("init", "--project-dir", project)
     run("task", "add", "a", "--project-dir", project)
     run("task", "start", "T-0001", "--project-dir", project)
-    tasks_path = project / ".agentnexus" / "tasks.json"
+    tasks_path = state_file(project, "tasks.json")
     data = json.loads(tasks_path.read_text(encoding="utf-8"))
     data["tasks"][0]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
-    tasks_path.write_text(json.dumps(data))
+    tasks_path.write_text(json.dumps(data), encoding="utf-8")
     status = status_json(capsys, "--project-dir", project)
     mem = status["project_memory"]
     assert mem["task_counts"]["running"] == 1 and mem["interrupted"] == ["T-0001"]
@@ -109,7 +110,7 @@ def test_memory_health_reports_tasks_and_interruptions(isolated_home, project, c
 
 def test_doctor_fails_on_corrupt_task_store(project, capsys):
     run("init", "--project-dir", project)
-    (project / ".agentnexus" / "tasks.json").write_text("{broken")
+    (project / ".agentnexus" / "tasks.json").write_text("{broken", encoding="utf-8")
     code, doc = doctor_json(capsys, "--project-dir", project)
     assert code == 1
     assert any(c["name"] == "task-store" and c["status"] == "fail" for c in doc["checks"])
@@ -122,7 +123,7 @@ def test_doctor_fails_on_invalid_runtime_settings(project, capsys):
     cfg = project / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["self_healing"] = {"max_attempts": -1}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     code, doc = doctor_json(capsys, "--project-dir", project)
     assert code == 1
     assert any(c["name"] == "runtime-settings" for c in doc["checks"])

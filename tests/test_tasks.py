@@ -1,5 +1,6 @@
 """Görev deposu: durum makinesi, bağımlılık grafiği, çakışma, kapı, onarım, kurtarma."""
 
+from conftest import state_file
 import copy
 import json
 import os
@@ -533,7 +534,7 @@ def test_concurrent_writers_do_not_lose_updates(project):
 def test_leftover_lock_file_does_not_block(project):
     """Kilit dosyası kalıcıdır; kilidi tutan süreç yoksa içerik önemsizdir."""
     init_project(project)
-    (project / ".agentnexus" / "tasks.lock").write_text("999999\n")
+    state_file(project, "tasks.lock").write_text("999999\n", encoding="utf-8")
     with TaskStore(project, lock_timeout=1).transaction() as b:
         b.add("a", now=at())
 
@@ -542,7 +543,7 @@ def test_leftover_lock_file_does_not_block(project):
 def test_held_lock_times_out(project):
     import fcntl
     init_project(project)
-    lock = project / ".agentnexus" / "tasks.lock"
+    lock = state_file(project, "tasks.lock")
     fd = os.open(str(lock), os.O_RDWR | os.O_CREAT)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -559,7 +560,7 @@ def test_held_lock_times_out(project):
 def test_symlinked_task_file_is_refused(project, tmp_path):
     init_project(project)
     outside = tmp_path / "outside.json"
-    outside.write_text("{}")
+    outside.write_text("{}", encoding="utf-8")
     os.symlink(outside, project / ".agentnexus" / "tasks.json")
     with pytest.raises(Exception):
         with TaskStore(project).transaction() as b:

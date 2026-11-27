@@ -157,7 +157,7 @@ def test_stale_manifest_entries_removed_only_if_unmodified(claude_dir):
     edited = claude_dir / "agents" / "nexus-older.md"
     edited.write_text("edited", encoding="utf-8")
     data["files"]["agents/nexus-older.md"] = sha256_text("original")
-    mpath.write_text(json.dumps(data))
+    mpath.write_text(json.dumps(data), encoding="utf-8")
 
     plan = install(claude_dir)
     assert [a.relpath for a in plan.by_kind(REMOVE_STALE)] == ["agents/nexus-old.md"]
@@ -177,7 +177,7 @@ def test_tampered_manifest_cannot_delete_foreign_files(claude_dir, tmp_path):
     data["files"]["settings.json"] = sha256_text("{}")
     data["files"]["../outside.txt"] = sha256_text("x")
     data["files"]["skills/nexus-x/../../settings.json"] = sha256_text("{}")
-    mpath.write_text(json.dumps(data))
+    mpath.write_text(json.dumps(data), encoding="utf-8")
 
     uninstall(claude_dir)
     assert victim.read_text(encoding="utf-8") == "{}"
@@ -208,7 +208,7 @@ def test_symlinked_skills_dir_is_refused(claude_dir, tmp_path):
 
 def test_corrupt_manifest_is_an_error(claude_dir):
     install(claude_dir)
-    manifest_path(claude_dir).write_text("garbage")
+    manifest_path(claude_dir).write_text("garbage", encoding="utf-8")
     with pytest.raises(ManifestError):
         plan_uninstall(ADAPTER, claude_dir)
 
@@ -218,7 +218,7 @@ def test_foreign_provider_manifest_rejected(claude_dir):
     mpath = manifest_path(claude_dir)
     data = json.loads(mpath.read_text(encoding="utf-8"))
     data["provider"] = "codex"
-    mpath.write_text(json.dumps(data))
+    mpath.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(InstallError):
         plan_install(ADAPTER, claude_dir, "balanced", resolve_models("balanced"))
 

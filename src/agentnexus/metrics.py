@@ -26,8 +26,14 @@ from agentnexus.fsutil import LockTimeout, file_lock, safe_join
 from agentnexus.manifest import ManifestError, load_manifest
 from agentnexus.memory import MEMORY_DIRNAME, memory_root
 
-METRICS_RELPATH = f"{MEMORY_DIRNAME}/metrics.jsonl"
-METRICS_LOCK_RELPATH = f"{MEMORY_DIRNAME}/metrics.lock"
+METRICS_NAME = "metrics.jsonl"
+METRICS_LOCK_NAME = "metrics.lock"
+
+
+def metrics_path(project_dir: Path) -> Path:
+    """Ölçümler durum dizinindedir (varsayılan: proje dışı); bkz. `agentnexus.state`."""
+    from agentnexus import state
+    return state.state_dir(project_dir) / METRICS_NAME
 MAX_MODELS = 8            # bir transcript'ten kaydedilecek en fazla farklı model
 MAX_TOKEN_VALUE = 10**12  # bundan büyük sayaç bozuk veri sayılır
 TRANSCRIPT_SOURCE = "claude-code-transcript"
@@ -47,12 +53,16 @@ def record(project_dir: Path, event: str, **fields) -> bool:
     """Bir olay ekler. Proje belleği yoksa hiçbir şey yazmaz (False)."""
     if not memory_root(project_dir).is_dir():
         return False
-    path = safe_join(project_dir, METRICS_RELPATH)
+    path = metrics_path(project_dir)
     entry = {"at": _now(), "event": event}
     entry.update({k: v for k, v in fields.items() if v is not None})
     line = json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n"
-    # O_APPEND ile tek write: kısa satırlar süreçler arasında bölünmeden eklenir.
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # O_APPEND ile tek write: kısa satırlar süreçler arasında bölünmeden eklenir.
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    except OSError:
+        return False  # ölçüm en iyi çabadır: yazılamayan durum dizini işi durdurmaz
     try:
         os.write(fd, line.encode("utf-8"))
     finally:
@@ -62,7 +72,7 @@ def record(project_dir: Path, event: str, **fields) -> bool:
 
 def load_events(project_dir: Path) -> tuple[list[dict], int]:
     """Olayları ve okunamayan satır sayısını döndürür."""
-    path = safe_join(project_dir, METRICS_RELPATH)
+    path = metrics_path(project_dir)
     if not path.is_file():
         return [], 0
     events, bad = [], 0
@@ -245,7 +255,8 @@ def import_session(
         return _import_session_locked(project_dir, sub, session_dir.name, include_all, configured or {},
                                       True, only_finished, include_unfinished)
     try:
-        with file_lock(safe_join(project_dir, METRICS_LOCK_RELPATH)):
+        metrics_path(project_dir).parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(metrics_path(project_dir).parent / METRICS_LOCK_NAME):
             return _import_session_locked(project_dir, sub, session_dir.name, include_all, configured or {},
                                           dry_run, only_finished, include_unfinished)
     except LockTimeout as exc:

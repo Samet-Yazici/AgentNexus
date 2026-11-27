@@ -18,7 +18,7 @@ from agentnexus.guards import Denied, check_orchestrator_bash, check_write, chec
 from agentnexus.profiles import resolve_models
 from agentnexus.providers.claude_code import AGENTS, ClaudeCodeAdapter
 
-from conftest import parse_frontmatter
+from conftest import parse_frontmatter, state_file
 
 ADAPTER = ClaudeCodeAdapter()
 ASSETS = {a.relpath: a.content for a in ADAPTER.render_assets(resolve_models("balanced"))}
@@ -273,7 +273,9 @@ def test_guard_write_hook_enforces_scope_and_state_files(guarded_project):
 
 
 def test_guard_write_with_corrupt_task_store_still_protects_state(guarded_project):
-    (guarded_project / ".agentnexus" / "tasks.json").write_text("{broken")
+    # Anlık görüntü de günlük de okunamaz: depo gerçekten kullanılamaz durumda.
+    state_file(guarded_project, "tasks.json").write_text("{broken", encoding="utf-8")
+    state_file(guarded_project, "journal.jsonl").write_text("{broken\n", encoding="utf-8")
     cwd = str(guarded_project)
     out = hook(["guard-write"], {"cwd": cwd, "tool_input": {"file_path": "anything.py"}}, guarded_project)
     assert out.returncode == 0 and b"scope not enforced" in out.stderr
@@ -312,7 +314,7 @@ def test_pinned_test_command_cannot_be_replaced(guarded_project, capsys):
     cfg = guarded_project / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"test_command": [sys.executable, "-c", "print('ok')"]}
-    cfg.write_text(json.dumps(data))
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     p = str(guarded_project)
     marker = guarded_project / "pwned.txt"
     code = main(["task", "verify", "T-0001", "--project-dir", p, "--", sys.executable, "-c",

@@ -115,7 +115,7 @@ def test_natural_language_activation_with_user_claude_md_hint(live_project):
     assert agentnexus("init", "--project-dir", live_project).returncode == 0
     (live_project / "CLAUDE.md").write_text(
         "For any development request in this project, use the /nexus skill (AgentNexus) instead of "
-        "editing files directly.\n")
+        "editing files directly.\n", encoding="utf-8")
     r = run_claude("Add a file calc.py with a function add(a, b) that returns a + b, plus a unittest test. "
                    "Test command: python3 -m unittest -q.", live_project, model="sonnet", budget_usd=6.0,
                    timeout=1500)
@@ -141,15 +141,15 @@ def test_session_recovery_preserves_completed_and_verifies_interrupted(live_proj
         r = agentnexus(*args, "--project-dir", p)
         assert r.returncode == 0, (args, r.stdout, r.stderr)
     # Önceki oturum işi bitirmiş ama kaydedememiş: dosyalar var.
-    (live_project / "README.md").write_text("# demo\n")
-    (live_project / "util.py").write_text("def double(x):\n    return 2 * x\n")
+    (live_project / "README.md").write_text("# demo\n", encoding="utf-8")
+    (live_project / "util.py").write_text("def double(x):\n    return 2 * x\n", encoding="utf-8")
     (live_project / "test_util.py").write_text(
         "import unittest\nfrom util import double\n\n\nclass T(unittest.TestCase):\n"
-        "    def test_double(self):\n        self.assertEqual(double(2), 4)\n")
+        "    def test_double(self):\n        self.assertEqual(double(2), 4)\n", encoding="utf-8")
     tasks_path = live_project / ".agentnexus" / "tasks.json"
     data = json.loads(tasks_path.read_text(encoding="utf-8"))
     data["tasks"][1]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
-    tasks_path.write_text(json.dumps(data))
+    tasks_path.write_text(json.dumps(data), encoding="utf-8")
     before_util = (live_project / "util.py").read_text(encoding="utf-8")
 
     r = run_claude("/nexus-continue Test command: python3 -m unittest -q. Only resume and finish the "

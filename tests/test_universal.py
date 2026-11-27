@@ -40,16 +40,16 @@ def out_json(capsys, *args):
 
 def test_detect_empty_directory(project):
     (project / ".git").mkdir()
-    (project / ".DS_Store").write_text("")
+    (project / ".DS_Store").write_text("", encoding="utf-8")
     info = detect(project)
     assert info["kind"] == "empty" and not info["initialized"] and info["refuse_reason"] is None
     assert info["project_root"] == str(project.resolve())
 
 
 def test_detect_new_project_with_only_metadata(project):
-    (project / "README.md").write_text("# idea")
-    (project / "LICENSE").write_text("MIT")
-    (project / ".gitignore").write_text("x")
+    (project / "README.md").write_text("# idea", encoding="utf-8")
+    (project / "LICENSE").write_text("MIT", encoding="utf-8")
+    (project / ".gitignore").write_text("x", encoding="utf-8")
     assert detect(project)["kind"] == "new"
 
 
@@ -64,18 +64,18 @@ def test_detect_existing_project_any_stack(project, files):
     for rel, content in files.items():
         path = project / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
     info = detect(project)
     assert info["kind"] == "existing"
 
 
 def test_detect_reports_but_never_touches_user_claude_config(project):
-    (project / "CLAUDE.md").write_text("my rules")
+    (project / "CLAUDE.md").write_text("my rules", encoding="utf-8")
     (project / ".claude" / "agents").mkdir(parents=True)
-    (project / ".claude" / "agents" / "my-agent.md").write_text("x")
+    (project / ".claude" / "agents" / "my-agent.md").write_text("x", encoding="utf-8")
     (project / ".claude" / "skills" / "my-skill").mkdir(parents=True)
-    (project / ".claude" / "settings.json").write_text("{}")
-    (project / "app.py").write_text("print(1)")
+    (project / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+    (project / "app.py").write_text("print(1)", encoding="utf-8")
     before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
     info = detect(project)
     cfg = info["user_claude_config"]
@@ -146,10 +146,10 @@ def test_global_assets_contain_no_project_data(tmp_path):
 def test_install_preserves_existing_user_agents_and_skills(isolated_home, tmp_path):
     claude = isolated_home / ".claude"
     (claude / "agents").mkdir(parents=True)
-    (claude / "agents" / "mine.md").write_text("mine")
+    (claude / "agents" / "mine.md").write_text("mine", encoding="utf-8")
     (claude / "skills" / "nexus").mkdir(parents=True)
-    (claude / "skills" / "nexus" / "SKILL.md").write_text("a user skill that happens to be called nexus")
-    (claude / "settings.json").write_text('{"model": "opus"}')
+    (claude / "skills" / "nexus" / "SKILL.md").write_text("a user skill that happens to be called nexus", encoding="utf-8")
+    (claude / "settings.json").write_text('{"model": "opus"}', encoding="utf-8")
     assert run("install", "--project-dir", tmp_path) == 2  # çakışma raporlanır
     assert (claude / "skills" / "nexus" / "SKILL.md").read_text(encoding="utf-8") == "a user skill that happens to be called nexus"
     assert (claude / "agents" / "mine.md").read_text(encoding="utf-8") == "mine"
@@ -385,7 +385,7 @@ def _transcript(path, cwd):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"type": "assistant", "cwd": str(cwd), "timestamp": "2026-11-27T10:00:00Z",
                                 "message": {"id": "m", "model": "claude-sonnet-5-5",
-                                            "usage": {"input_tokens": 3, "output_tokens": 4}}}) + "\n")
+                                            "usage": {"input_tokens": 3, "output_tokens": 4}}}) + "\n", encoding="utf-8")
     return path
 
 
@@ -423,9 +423,9 @@ def _session_with_subagents(base, cwd, finished=True, agent_type="nexus-orchestr
     sub = session / "subagents"
     sub.mkdir(parents=True, exist_ok=True)
     _transcript(sub / f"agent-{agent_id}.jsonl", cwd)
-    (sub / f"agent-{agent_id}.meta.json").write_text(json.dumps({"agentType": agent_type, "finished": finished}))
+    (sub / f"agent-{agent_id}.meta.json").write_text(json.dumps({"agentType": agent_type, "finished": finished}), encoding="utf-8")
     transcript_path = session.with_suffix(".jsonl")
-    transcript_path.write_text("")
+    transcript_path.write_text("", encoding="utf-8")
     return transcript_path
 
 
@@ -470,7 +470,7 @@ def test_stop_event_also_imports(installed, tmp_path, monkeypatch):
     assert _post_agent(monkeypatch, payload) == 0
     assert not any(e["event"] == "agent_invocation" for e in load_events(installed)[0])
     meta = tp.with_suffix("") / "subagents" / "agent-o1.meta.json"
-    meta.write_text(json.dumps({"agentType": "nexus-orchestrator", "finished": True}))
+    meta.write_text(json.dumps({"agentType": "nexus-orchestrator", "finished": True}), encoding="utf-8")
     assert _post_agent(monkeypatch, {"hook_event_name": "Stop", "transcript_path": str(tp),
                                      "cwd": str(installed)}) == 0
     assert [e["agent"] for e in load_events(installed)[0] if e["event"] == "agent_invocation"] == [

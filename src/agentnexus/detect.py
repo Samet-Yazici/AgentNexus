@@ -41,7 +41,10 @@ def _is_meta(name: str) -> bool:
 
 def find_project_root(start: Path) -> Path | None:
     """`start` ya da bir üst dizinde AgentNexus kökü arar (ev dizinine/köke çıkmadan)."""
-    start = start.resolve()
+    # Görev worktree'sinin içinden çağrıldıysa asıl projeye çık: worktree, izlenen
+    # `.agentnexus/` dosyalarının kopyasını taşıyabilir ve yanlış kök gibi görünür.
+    from agentnexus.state import canonical_root
+    start = canonical_root(start)
     home = Path.home().resolve()
     for candidate in (start, *start.parents):
         if candidate == home or candidate.parent == candidate:

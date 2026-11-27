@@ -94,7 +94,7 @@ def test_upgrade_updates_managed_files_and_removes_stale_ones(user_config, tmp_p
     retired.write_text("old skill", encoding="utf-8")
     from agentnexus.fsutil import sha256_text
     data["files"]["skills/nexus-retired/SKILL.md"] = sha256_text("old skill")
-    manifest_path.write_text(json.dumps(data))
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
     assert load_manifest(claude).version == "0.1.0"
     edited = claude / "agents" / "nexus-reviewer.md"
     edited.write_text(edited.read_text(encoding="utf-8") + "\nmy extra rule\n", encoding="utf-8")
@@ -270,7 +270,7 @@ def test_uninitialized_subdirectory_of_git_repo_uses_git_root(tmp_path):
     sub = repo / "a" / "b"
     sub.mkdir(parents=True)
     (repo / ".git").mkdir()
-    (repo / "main.py").write_text("print(1)")
+    (repo / "main.py").write_text("print(1)", encoding="utf-8")
     info = detect(sub)
     assert info["project_root"] == str(repo.resolve()) and info["kind"] == "existing" and info["git"]
 

@@ -25,6 +25,7 @@ from agentnexus.cli_runtime import (
     cmd_models,
     cmd_orchestrator,
 )
+from agentnexus.cli_state import add_state_parser, cmd_state
 from agentnexus.cli_tasks import add_task_parser, cmd_task
 from agentnexus.doctor import FAIL, inspect_target, memory_health, run_checks
 from agentnexus.installer import (
@@ -134,6 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true", help="machine-readable output")
 
     add_task_parser(sub)
+    add_state_parser(sub)
     add_runtime_parsers(sub)
     add_project_parsers(sub)
     add_user_parsers(sub)
@@ -404,6 +406,7 @@ _COMMANDS = {
     "doctor": cmd_doctor,
     "status": cmd_status,
     "task": cmd_task,
+    "state": cmd_state,
     "metrics": cmd_metrics,
     "detect": cmd_detect,
     "models": cmd_models,

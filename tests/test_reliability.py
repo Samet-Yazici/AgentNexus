@@ -18,7 +18,7 @@ from agentnexus.memory import init_project
 from agentnexus.metrics import import_session, load_events, parse_transcript, summarize
 from agentnexus.verify import VerifyError, redact, run_verification
 
-from conftest import parse_frontmatter
+from conftest import parse_frontmatter, state_file
 
 PY = sys.executable
 
@@ -43,9 +43,9 @@ def make_agent(session_dir, agent_id, cwd, *, agent_type="nexus-developer", fini
     body = "\n".join(x if isinstance(x, str) else json.dumps(x) for x in (lines if lines is not None else default))
     (sub / f"agent-{agent_id}.jsonl").write_text(body + "\n", encoding="utf-8")
     if meta_raw is not None:
-        (sub / f"agent-{agent_id}.meta.json").write_text(meta_raw)
+        (sub / f"agent-{agent_id}.meta.json").write_text(meta_raw, encoding="utf-8")
     elif finished is not None:
-        (sub / f"agent-{agent_id}.meta.json").write_text(json.dumps({"agentType": agent_type, "finished": finished}))
+        (sub / f"agent-{agent_id}.meta.json").write_text(json.dumps({"agentType": agent_type, "finished": finished}), encoding="utf-8")
     return sub / f"agent-{agent_id}.jsonl"
 
 
@@ -149,7 +149,7 @@ def test_concurrent_hooks_do_not_duplicate_invocations(proj, tmp_path):
     for i in range(6):
         make_agent(session, f"a{i}", proj)
     transcript = session.with_suffix(".jsonl")
-    transcript.write_text("")
+    transcript.write_text("", encoding="utf-8")
     payload = json.dumps({"hook_event_name": "Stop", "cwd": str(proj), "transcript_path": str(transcript)})
     procs = [subprocess.Popen([PY, "-m", "agentnexus", "hook", "post-agent"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(8)]
@@ -162,7 +162,7 @@ def test_concurrent_hooks_do_not_duplicate_invocations(proj, tmp_path):
 
 
 def test_summary_tolerates_duplicate_and_unreadable_lines(proj, capsys):
-    path = proj / ".agentnexus" / "metrics.jsonl"
+    path = state_file(proj, "metrics.jsonl")
     row = {"at": "2026-11-27T10:00:00+00:00", "event": "agent_invocation", "source": "claude-code-transcript",
            "agent": "nexus-developer", "agent_id": "dup", "runtime_models": ["claude-sonnet-5-5"],
            "tokens": {"input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": 0,
@@ -235,14 +235,16 @@ def test_fallback_never_loses_memory_or_reruns_completed_tasks(proj, capsys):
     run("task", "start", "T-0001", "--project-dir", p)
     run("task", "complete", "T-0001", "--project-dir", p)
     run("task", "add", "next", "--no-tests", "--depends", "T-0001", "--project-dir", p)
-    (proj / ".agentnexus" / "memory" / "decisions.md").write_text("# Decisions\n\n## 2026-11-27 — keep\n")
+    (proj / ".agentnexus" / "memory" / "decisions.md").write_text("# Decisions\n\n## 2026-11-27 — keep\n", encoding="utf-8")
     keep = {rel: (proj / ".agentnexus" / rel).read_bytes()
-            for rel in ("tasks.json", "config.json", "memory/decisions.md", "memory/progress.md",
-                        "memory/task-board.md")}
+            for rel in ("config.json", "memory/decisions.md", "memory/progress.md", "memory/task-board.md")}
+    state_before = {name: state_file(proj, name).read_bytes() for name in ("tasks.json", "journal.jsonl")}
     assert run("orchestrator", "fallback", "--project-dir", p) == 0
     assert run("orchestrator", "restore", "--project-dir", p) == 0
     for rel, content in keep.items():
         assert (proj / ".agentnexus" / rel).read_bytes() == content, rel
+    for name, content in state_before.items():
+        assert state_file(proj, name).read_bytes() == content, name
     assert run("task", "start", "T-0001", "--project-dir", p) == 1              # tamamlanan tekrar başlamaz
     _, data = out_json(capsys, "task", "next", "--project-dir", p, "--json")
     assert [t["id"] for t in data["tasks"]] == ["T-0002"]                        # kaldığı yerden devam
@@ -308,7 +310,7 @@ def test_verify_evidence_does_not_store_secrets(proj, capsys):
     run("task", "start", "T-0001", "--project-dir", p)
     run("task", "verify", "T-0001", "--project-dir", p, "--", PY, "-c",
         "print('API_KEY=' + 'sk' + '-live-0123456789abcdefghij'); print('1 passed')")
-    stored = (proj / ".agentnexus" / "tasks.json").read_text(encoding="utf-8")
+    stored = state_file(proj, "tasks.json").read_text(encoding="utf-8")
     assert ("sk" + "-live-0123456789abcdefghij") not in stored.split('"tail"')[1]
 
 
@@ -319,7 +321,7 @@ def test_verify_timeout_terminates_the_whole_process_tree(tmp_path):
     script.write_text(
         "import subprocess, sys, time\n"
         f"subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3); open(r\\'{marker}\\', \\'w\\').write(\\'x\\')'])\n"
-        "time.sleep(30)\n")
+        "time.sleep(30)\n", encoding="utf-8")
     started = time.monotonic()
     with pytest.raises(VerifyError, match="timed out"):
         run_verification([PY, str(script)], tmp_path, timeout=1.0)
@@ -368,5 +370,5 @@ def test_concurrent_task_commands_from_parallel_agents(proj):
     for t in threads:
         t.join()
     assert all(sorted(codes) == [0, 1] for codes in results.values()), results   # tam biri kazanır
-    tasks = json.loads((proj / ".agentnexus" / "tasks.json").read_text(encoding="utf-8"))["tasks"]
+    tasks = json.loads(state_file(proj, "tasks.json").read_text(encoding="utf-8"))["tasks"]
     assert [t["state"] for t in tasks] == ["running"] * 6
