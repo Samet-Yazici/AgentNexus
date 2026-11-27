@@ -13,7 +13,7 @@ from conftest import parse_frontmatter
 
 EXPECTED_SKILLS = {
     "nexus-init", "nexus-scan", "nexus-plan", "nexus-dev", "nexus-fix",
-    "nexus-test", "nexus-audit", "nexus-continue", "nexus-status",
+    "nexus-test", "nexus-audit", "nexus-continue", "nexus-status", "nexus-brain",
 }
 
 
@@ -38,7 +38,7 @@ def test_render_assets_agents_and_skills():
     assets = adapter.render_assets(resolve_models("balanced"))
     agents = [a for a in assets if a.kind == "agent"]
     skills = [a for a in assets if a.kind == "skill"]
-    assert len(agents) == 8 and len(skills) == 9
+    assert len(agents) == 8 and len(skills) == 10
 
     for a in agents:
         fm = parse_frontmatter(a.content)

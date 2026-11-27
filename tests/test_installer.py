@@ -13,7 +13,7 @@ from agentnexus.profiles import resolve_models
 from agentnexus.providers.claude_code import ClaudeCodeAdapter
 
 ADAPTER = ClaudeCodeAdapter()
-TOTAL = 17
+TOTAL = 18
 
 
 def install(target, profile="balanced", overrides=None):
@@ -202,7 +202,7 @@ def test_symlinked_skills_dir_is_refused(claude_dir, tmp_path):
     elsewhere.mkdir()
     os.symlink(elsewhere, claude_dir / "skills", target_is_directory=True)
     plan = install(claude_dir)
-    assert len(plan.by_kind(CONFLICT)) == 9
+    assert len(plan.by_kind(CONFLICT)) == 10
     assert list(elsewhere.iterdir()) == []
 
 

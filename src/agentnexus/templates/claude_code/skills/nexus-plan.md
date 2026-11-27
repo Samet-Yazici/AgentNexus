@@ -7,7 +7,7 @@ Turn the user's goal into an ordered, testable plan.
 1. If the goal is missing, ask for it in one question.
 2. Read `.agentnexus/memory/architecture.md`, `decisions.md` and `tasks.md`.
 3. Delegate the design to the `nexus-architect` agent with the goal and the relevant memory.
-4. Ensure `tasks.md` ends up with ordered `- [ ]` tasks. Each task names the files or modules involved and how it will be verified. Keep existing tasks; add a dated `## Plan: <goal>` section for new ones.
+4. Record each task in the task graph: `agentnexus task add "<title>" --agent <role> --files <paths> [--depends T-xxxx] --priority <p> --key plan:<goal-slug>:<n> --description "<how it is verified>"`. The `--key` keeps a re-run from creating duplicates. Show `agentnexus task graph`. Without the `agentnexus` command, write ordered `- [ ]` tasks under a dated `## Plan: <goal>` section in `tasks.md` instead (keep existing tasks).
 5. Record significant decisions in `decisions.md`.
 6. Show the plan to the user and wait for approval before any implementation.
 

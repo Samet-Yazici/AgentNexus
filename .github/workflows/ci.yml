@@ -51,4 +51,4 @@ jobs:
           python -m pip install build
           python -m build
       - name: Wheel contains templates
-        run: python -c "import zipfile,glob; n=zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); t=[x for x in n if 'templates/' in x]; print(len(t)); assert len(t)==17"
+        run: python -c "import zipfile,glob; n=zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); t=[x for x in n if 'templates/' in x]; print(len(t)); assert len(t)==18"

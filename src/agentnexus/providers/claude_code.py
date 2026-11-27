@@ -93,8 +93,12 @@ SKILLS: dict[str, str] = {
     ".agentnexus/memory/test-results.md.",
     "nexus-audit": "Run a security and code-quality audit with the nexus-security and "
     "nexus-reviewer agents and record findings.",
-    "nexus-continue": "Resume work from AgentNexus project memory: read progress and tasks, then "
-    "continue with the next step.",
+    "nexus-brain": "AgentNexus central orchestrator. Use for any non-trivial development request: "
+    "selects the minimal set of specialist agents, builds a dependency-checked task graph, runs "
+    "independent tasks in parallel without file conflicts, validates results with quality gates and "
+    "bounded self-healing.",
+    "nexus-continue": "Resume work from AgentNexus project memory: detect interrupted tasks, verify "
+    "existing work before repeating it, preserve completed tasks, then continue with the next step.",
     "nexus-status": "Summarize the project's AgentNexus memory: tasks, progress, decisions and "
     "latest test results.",
 }
