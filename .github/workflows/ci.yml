@@ -69,6 +69,20 @@ jobs:
           agentnexus orchestrator use opus --project-dir "$tmp/proj"
           grep -q "model: opus" "$tmp/proj/.claude/agents/nexus-orchestrator.md"
           agentnexus orchestrator use fable --project-dir "$tmp/proj"
+          agentnexus orchestrator fallback --project-dir "$tmp/proj"
+          agentnexus orchestrator restore --project-dir "$tmp/proj"
+          agentnexus config test-command --project-dir "$tmp/proj" -- python -c "print('ok')"
+          agentnexus config show --project-dir "$tmp/proj" --json
+          agentnexus memory append progress --project-dir "$tmp/proj" --text "ci smoke"
+          agentnexus task add "pinned" --project-dir "$tmp/proj" --files lib
+          agentnexus task start T-0002 --project-dir "$tmp/proj" --session ci
+          agentnexus task verify T-0002 --project-dir "$tmp/proj" --session ci
+          agentnexus task packet T-0002 --project-dir "$tmp/proj"
+          agentnexus task complete T-0002 --project-dir "$tmp/proj" --session ci
+          agentnexus agents-json --project-dir "$tmp/proj" | python -c "import json,sys; assert len(json.load(sys.stdin)) == 9"
+          agentnexus sandbox-settings --project-dir "$tmp/proj" | python -c "import json,sys; assert json.load(sys.stdin)['sandbox']['enabled']"
+          echo '{"cwd": "'"$tmp/proj"'", "tool_input": {"command": "touch x"}}' | agentnexus hook guard-bash orchestrator && exit 1 || test $? -eq 2   # must be blocked (exit 2)
+          echo '{"cwd": "'"$tmp/proj"'", "tool_input": {"file_path": ".agentnexus/tasks.json"}}' | agentnexus hook guard-write && exit 1 || test $? -eq 2                # must be blocked (exit 2)
           agentnexus uninstall --scope project --project-dir "$tmp/proj"
           agentnexus uninstall --claude-dir "$tmp/claude" --project-dir "$tmp/proj"
           test ! -e "$tmp/claude/agentnexus/manifest.json"

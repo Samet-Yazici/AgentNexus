@@ -292,9 +292,11 @@ def resolve_project_dir(explicit: Path | None) -> Path:
 def _guards_observed(project_dir: Path, task: Task) -> bool:
     """Görevin güncel turu başladığından beri, görevin oturumunda koruyucu hook çalıştı mı?"""
     from agentnexus.cli_runtime import guards_observed
-    started = next((h["at"] for h in reversed(task.history) if h.get("to") == "running" and h.get("from") == "pending"),
-                   None)
-    return guards_observed(Path(project_dir), task.session, started)
+    start = next((h for h in reversed(task.history) if h.get("to") == "running" and h.get("from") == "pending"),
+                 None)
+    # Tamamlanmış görevde oturum alanı temizlenir; o turu başlatan oturuma bakılır.
+    session = task.session or (start or {}).get("session")
+    return guards_observed(Path(project_dir), session, (start or {}).get("at"))
 
 
 def _fingerprint(project_dir: Path, task: Task) -> str | None:
