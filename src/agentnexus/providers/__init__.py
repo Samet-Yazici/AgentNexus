@@ -14,10 +14,6 @@ _IMPLEMENTED: dict[str, type[ProviderAdapter]] = {
     ClaudeCodeAdapter.name: ClaudeCodeAdapter,
 }
 
-# Yol haritasında olan ama henüz uygulanmamış sağlayıcılar. Bunlar için sahte
-# bağdaştırıcı yoktur; istenirse açık bir hata verilir.
-PLANNED: tuple[str, ...] = ("codex", "gemini-cli")
-
 DEFAULT_PROVIDER = ClaudeCodeAdapter.name
 
 
@@ -28,11 +24,6 @@ def available_providers() -> list[str]:
 def get_provider(name: str) -> ProviderAdapter:
     if name in _IMPLEMENTED:
         return _IMPLEMENTED[name]()
-    if name in PLANNED:
-        raise UnsupportedProviderError(
-            f"provider {name!r} is planned but not implemented in this version; "
-            f"available: {', '.join(available_providers())}"
-        )
     raise UnsupportedProviderError(
         f"unknown provider {name!r}; available: {', '.join(available_providers())}"
     )
@@ -43,7 +34,6 @@ __all__ = [
     "DetectResult",
     "ProviderAdapter",
     "UnsupportedProviderError",
-    "PLANNED",
     "DEFAULT_PROVIDER",
     "available_providers",
     "get_provider",

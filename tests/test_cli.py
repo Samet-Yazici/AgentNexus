@@ -70,9 +70,9 @@ def test_conflict_exit_code(claude_dir, project):
 
 
 @pytest.mark.parametrize("provider", ["codex", "gemini-cli"])
-def test_planned_provider_errors(provider, claude_dir, project, capsys):
+def test_unknown_provider_errors(provider, claude_dir, project, capsys):
     assert run("install", "--provider", provider, "--claude-dir", claude_dir, "--project-dir", project) == 1
-    assert "not implemented" in capsys.readouterr().err
+    assert "unknown provider" in capsys.readouterr().err
     assert not claude_dir.exists()
 
 

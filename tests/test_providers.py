@@ -2,7 +2,6 @@ import pytest
 
 from agentnexus.profiles import ALL_ROLES, resolve_models
 from agentnexus.providers import (
-    PLANNED,
     UnsupportedProviderError,
     available_providers,
     get_provider,
@@ -22,9 +21,10 @@ def test_only_claude_code_is_available():
     assert isinstance(get_provider("claude-code"), ClaudeCodeAdapter)
 
 
-@pytest.mark.parametrize("name", PLANNED)
-def test_planned_providers_raise(name):
-    with pytest.raises(UnsupportedProviderError, match="not implemented"):
+@pytest.mark.parametrize("name", ["codex", "gemini-cli", "nope"])
+def test_other_providers_are_simply_unknown(name):
+    """Claude Code tek sağlayıcıdır; başka bir ad için sahte bağdaştırıcı ya da "planlandı" vaadi yoktur."""
+    with pytest.raises(UnsupportedProviderError, match="unknown provider"):
         get_provider(name)
 
 

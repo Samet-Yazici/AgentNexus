@@ -49,7 +49,6 @@ from agentnexus.memory import ConfigError, init_project, load_config
 from agentnexus.profiles import DEFAULT_PROFILE, PROFILE_NAMES, ProfileError, parse_override, resolve_models
 from agentnexus.providers import (
     DEFAULT_PROVIDER,
-    PLANNED,
     UnsupportedProviderError,
     available_providers,
     get_provider,
@@ -73,8 +72,7 @@ def _add_target_args(p: argparse.ArgumentParser, scope_default: str | None = "us
     p.add_argument(
         "--provider",
         default=DEFAULT_PROVIDER,
-        help=f"provider adapter (available: {', '.join(available_providers())}; "
-        f"planned: {', '.join(PLANNED)})",
+        help=f"provider adapter (available: {', '.join(available_providers())})",
     )
     p.add_argument(
         "--scope",
