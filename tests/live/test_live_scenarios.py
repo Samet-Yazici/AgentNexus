@@ -461,3 +461,38 @@ def test_workspace_flow_under_the_printed_sandbox_profile(live_project):
     assert tasks["T-0001"]["state"] == "completed", report["notes"]
     assert (tasks["T-0001"].get("workspace") or {}).get("mode") == "worktree"
     assert (live_project / "hello.py").is_file()
+
+
+# === Desktop regresyonu: kritik görev, doğrulanmış orkestratör onayıyla kendiliğinden tamamlanır ===
+
+def test_critical_task_completes_with_verified_orchestrator_approval(live_project):
+    """KESİN: kritik görev, orkestratörün onayı dökümden doğrulanınca (Fable/Opus) KULLANICI terminali
+    gerekmeden tamamlanır; kayıtta gerçek çalışma modeli, veren ajan ve komuta özgü çağrı kimliği vardır.
+    (Desktop testinde orkestratör kararları tek Bash çağrısında zincirlediği için onay UNVERIFIED kalmıştı.)"""
+    init(live_project)
+    (live_project / "README.md").write_text("# demo\n", encoding="utf-8")
+    make_repo(live_project)
+    assert agentnexus("task", "add", "Create ledger.py with add_entry(entries, amount) returning a new list, "
+                      "and test_ledger.py (unittest)", "--agent", "developer", "--priority", "critical",
+                      "--files", "ledger.py", "--files", "test_ledger.py", "--project-dir", live_project).returncode == 0
+    r = run_claude("/nexus-brain Execute the planned task. It is critical: get the independent review, record the "
+                   "verdicts and your own final approval, and complete it.", live_project, model="sonnet",
+                   budget_usd=4.0, timeout=1500, extra=agents_flag(), label="critical:verified-approval")
+    assert r["_exit"] == 0, (r.get("result"), r["_stderr"])
+    task = tasks_of(live_project)[0]
+    reviews = [e for e in task["evidence"] if e["kind"] == "review"]
+    orchestrator = [e for e in reviews if e["reviewer"] == "orchestrator"]
+    report = scenario_report("critical task: verified orchestrator approval", live_project, [r], {
+        "state": task["state"], "reviewers": [(e["reviewer"], e["verdict"], e.get("issuer_tool_use_id")) for e in reviews],
+        "approval_runtime_model": orchestrator[-1].get("verified_runtime_model") if orchestrator else None,
+        "chained_in_one_call": len({(e.get("issuer_tool_use_id") or "").rsplit("#", 1)[0] for e in reviews}) < len(reviews),
+        "user_approvals": sum(1 for e in reviews if e["reviewer"] == "user")})
+    assert task["state"] == "completed", report["notes"]
+    assert orchestrator and orchestrator[-1]["verdict"] == "approve"
+    assert "fable" in (orchestrator[-1].get("verified_runtime_model") or ""), report["notes"]
+    assert orchestrator[-1].get("issuer_agent_type") == "nexus-orchestrator"
+    assert "#" in (orchestrator[-1].get("issuer_tool_use_id") or "")                 # komuta özgü bağlama
+    assert not any(e["reviewer"] == "user" for e in reviews)                           # terminal onayı gerekmedi
+    memory = live_project / ".agentnexus" / "memory"
+    assert "PASSED" in (memory / "test-results.md").read_text(encoding="utf-8")        # bellek CLI tarafından yazıldı
+    assert "agentnexus:generated:start" in (memory / "architecture.md").read_text(encoding="utf-8")
