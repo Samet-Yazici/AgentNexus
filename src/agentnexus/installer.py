@@ -8,7 +8,7 @@ from typing import Mapping
 
 from agentnexus import __version__
 from agentnexus.fsutil import UnsafePathError, atomic_write_text, safe_join, sha256_file, sha256_text
-from agentnexus.manifest import Manifest, load_manifest, manifest_path, save_manifest
+from agentnexus.manifest import MANIFEST_RELPATH, Manifest, load_manifest, manifest_path, save_manifest
 from agentnexus.providers.base import ProviderAdapter
 
 # Eylem türleri
@@ -32,6 +32,9 @@ class Action:
     reason: str = ""
     content: str | None = None
     digest: str | None = None
+    # Uygulama anında diskte beklenen özet (None = dosya yok olmalı). Plan ile
+    # uygulama arasında dosya değişirse eylem atlanır.
+    expected: str | None = None
 
 
 @dataclass
@@ -112,7 +115,9 @@ def plan_install(
         elif on_disk == new_digest:
             plan.actions.append(Action(UNCHANGED, asset.relpath, digest=new_digest))
         else:
-            plan.actions.append(Action(UPDATE, asset.relpath, "", asset.content, new_digest))
+            plan.actions.append(
+                Action(UPDATE, asset.relpath, "", asset.content, new_digest, expected=on_disk)
+            )
 
     for relpath, digest in sorted(recorded.items()):
         if relpath in rendered_paths:
@@ -137,7 +142,7 @@ def _plan_removal(
         return Action(MISSING, relpath, "already absent")
     if on_disk != digest:
         return Action(PRESERVE, relpath, "modified by user; kept")
-    return Action(kind, relpath)
+    return Action(kind, relpath, expected=on_disk)
 
 
 def plan_uninstall(adapter: ProviderAdapter, target_dir: Path) -> Plan:
@@ -172,12 +177,30 @@ def _prune_empty_parents(path: Path, stop: Path) -> None:
         parent = parent.parent
 
 
+def _still_as_planned(target: Path, action: Action) -> bool:
+    try:
+        path = safe_join(target, action.relpath)
+    except UnsafePathError:
+        return False
+    if path.is_symlink():
+        return False
+    return _current_digest(path) == action.expected
+
+
+def _demote(action: Action, kind: str) -> None:
+    action.kind = kind
+    action.reason = "changed after planning; skipped"
+    action.content = None
+
+
 def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
     target = plan.target_dir
     if plan.operation == "install":
         previous = load_manifest(target)
         files: dict[str, str] = {}
         for action in plan.actions:
+            if action.kind in _WRITES and not _still_as_planned(target, action):
+                _demote(action, CONFLICT if action.kind == CREATE else PRESERVE)
             if action.kind in _WRITES:
                 assert action.content is not None and action.digest is not None
                 atomic_write_text(safe_join(target, action.relpath), action.content)
@@ -190,6 +213,9 @@ def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
                 # özeti tutuyoruz ki kaldırma sırasında yine "düzenlenmiş" olarak korunsun.
                 files[action.relpath] = previous.files[action.relpath]
             elif action.kind == REMOVE_STALE:
+                if not _still_as_planned(target, action):
+                    _demote(action, PRESERVE)
+                    continue
                 path = safe_join(target, action.relpath)
                 path.unlink()
                 _prune_empty_parents(path, target)
@@ -207,11 +233,13 @@ def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
 
     if plan.operation == "uninstall":
         for action in plan.actions:
+            if action.kind == REMOVE and not _still_as_planned(target, action):
+                _demote(action, PRESERVE)
             if action.kind == REMOVE:
                 path = safe_join(target, action.relpath)
                 path.unlink()
                 _prune_empty_parents(path, target)
-        mpath = manifest_path(target)
+        mpath = safe_join(target, MANIFEST_RELPATH)
         if mpath.exists():
             mpath.unlink()
             _prune_empty_parents(mpath, target)

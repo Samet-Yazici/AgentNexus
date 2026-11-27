@@ -52,7 +52,7 @@ def run_checks(
 
     try:
         manifest = load_manifest(target_dir)
-    except ManifestError as exc:
+    except (ManifestError, UnsafePathError) as exc:
         checks.append(Check(FAIL, "manifest", str(exc)))
         manifest = None
     else:

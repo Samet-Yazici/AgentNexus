@@ -230,3 +230,33 @@ def test_uninstall_without_manifest_is_noop(claude_dir):
     plan = uninstall(claude_dir)
     assert plan.actions == []
     assert (claude_dir / "agents" / "nexus-architect.md").read_text(encoding="utf-8") == "user's"
+
+
+def test_file_created_after_planning_is_not_overwritten(claude_dir):
+    plan = plan_install(ADAPTER, claude_dir, "balanced", resolve_models("balanced"))
+    racer = claude_dir / "agents" / "nexus-architect.md"
+    racer.parent.mkdir(parents=True)
+    racer.write_text("appeared meanwhile", encoding="utf-8")
+    apply_plan(plan, ADAPTER)
+    assert racer.read_text(encoding="utf-8") == "appeared meanwhile"
+    assert "agents/nexus-architect.md" not in load_manifest(claude_dir).files
+
+
+def test_file_edited_after_planning_is_not_removed(claude_dir):
+    install(claude_dir)
+    plan = plan_uninstall(ADAPTER, claude_dir)
+    edited = claude_dir / "agents" / "nexus-architect.md"
+    edited.write_text("edited meanwhile", encoding="utf-8")
+    apply_plan(plan, ADAPTER)
+    assert edited.read_text(encoding="utf-8") == "edited meanwhile"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_symlinked_manifest_dir_is_refused(claude_dir, tmp_path):
+    claude_dir.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.symlink(elsewhere, claude_dir / "agentnexus", target_is_directory=True)
+    with pytest.raises(Exception):
+        install(claude_dir)
+    assert list(elsewhere.iterdir()) == []

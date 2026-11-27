@@ -161,6 +161,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     if not args.dry_run:
         apply_plan(plan, adapter)
     _print_plan(plan, args.dry_run)
+    sys.stdout.flush()
     if plan.by_kind(CONFLICT):
         print(
             "Some files were skipped because they already exist and are not managed by "

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agentnexus.fsutil import atomic_write_text
+from agentnexus.fsutil import atomic_write_text, safe_join
 
 MANIFEST_RELPATH = "agentnexus/manifest.json"
 MANIFEST_SCHEMA = 1
@@ -67,11 +67,11 @@ def manifest_path(target_dir: Path) -> Path:
 
 
 def load_manifest(target_dir: Path) -> Manifest | None:
-    path = manifest_path(target_dir)
+    path = safe_join(target_dir, MANIFEST_RELPATH)
     if not path.is_file():
         return None
     return Manifest.from_json(path.read_text(encoding="utf-8"))
 
 
 def save_manifest(target_dir: Path, manifest: Manifest) -> None:
-    atomic_write_text(manifest_path(target_dir), manifest.to_json())
+    atomic_write_text(safe_join(target_dir, MANIFEST_RELPATH), manifest.to_json())

@@ -56,3 +56,15 @@ def test_summary_counts_tasks(project):
     )
     s = memory_summary(project)
     assert s["initialized"] and s["open_tasks"] == 2 and s["done_tasks"] == 2
+
+
+@pytest.mark.skipif(__import__("sys").platform == "win32", reason="symlinks need privileges on Windows")
+def test_init_refuses_symlinked_memory_dir(project, tmp_path):
+    import os
+    (project / ".agentnexus").mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.symlink(elsewhere, project / ".agentnexus" / "memory", target_is_directory=True)
+    with pytest.raises(Exception):
+        init_project(project)
+    assert list(elsewhere.iterdir()) == []

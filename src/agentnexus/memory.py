@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentnexus.fsutil import atomic_write_text
+from agentnexus.fsutil import atomic_write_text, safe_join
 from agentnexus.profiles import DEFAULT_PROFILE, ProfileError, resolve_models, validate_override
 
 MEMORY_DIRNAME = ".agentnexus"
@@ -66,11 +66,15 @@ def init_project(project_dir: Path, profile: str = DEFAULT_PROFILE, dry_run: boo
     root = memory_root(project_dir)
     if root.is_symlink() or (root.exists() and not root.is_dir()):
         raise ConfigError(f"{root} exists and is not a regular directory")
+    # safe_join: .agentnexus/memory bir sembolik bağsa proje dışına yazmayı reddeder.
     wanted: dict[Path, str] = {
-        root / CONFIG_FILENAME: json.dumps(default_config(profile), indent=2) + "\n"
+        safe_join(project_dir, f"{MEMORY_DIRNAME}/{CONFIG_FILENAME}"): json.dumps(
+            default_config(profile), indent=2
+        )
+        + "\n"
     }
     for name, content in MEMORY_FILES.items():
-        wanted[root / "memory" / name] = content
+        wanted[safe_join(project_dir, f"{MEMORY_DIRNAME}/memory/{name}")] = content
     created, existing = [], []
     for path, content in wanted.items():
         if path.exists() or path.is_symlink():
