@@ -11,7 +11,7 @@ def run(binary, args, stdin=b"", cwd=None, env=None):
     return (time.perf_counter() - t) * 1000, p.returncode
 
 def main():
-    binary = sys.argv[1]; n = int(sys.argv[2]) if len(sys.argv) > 2 else 25
+    binary = os.path.abspath(sys.argv[1]); n = int(sys.argv[2]) if len(sys.argv) > 2 else 25
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "home"); proj = os.path.join(tmp, "proj"); os.makedirs(home); os.makedirs(proj)
         env = {**os.environ, "HOME": home, "USERPROFILE": home, "AGENTNEXUS_USER_DIR": os.path.join(home, ".agentnexus"),

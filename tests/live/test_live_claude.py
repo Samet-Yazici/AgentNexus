@@ -13,7 +13,8 @@ import pytest
 
 from agentnexus.models import live_probe
 
-from livehelpers import (  # noqa: F401  (fixture'lar modül düzeyinde içe alınınca kullanılabilir)
+from livehelpers import (  # noqa: F401
+    isolated_state, state_dir, tasks_of,  # noqa: F401  (fixture'lar modül düzeyinde içe alınınca kullanılabilir)
     LIVE, agentnexus, families, guard_global_config, isolated_home, live_project, run_claude, runtime_models,
     session_subagents,
 )
@@ -83,10 +84,10 @@ def test_slash_nexus_in_empty_directory(live_project):
     assert nested and all(x["depth"] == 2 for x in nested), f"no nested specialist delegation: {subs}"
     # Skill'e özel PostToolUse hook'u bitmiş alt ajanların gerçek modellerini içe aldı.
     events = [json.loads(line) for line in
-              (live_project / ".agentnexus" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+              (state_dir(live_project) / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     imported = {e["agent"]: e["runtime_models"] for e in events if e["event"] == "agent_invocation"}
     assert "nexus-orchestrator" in imported and any("fable" in m for m in imported["nexus-orchestrator"]), imported
-    tasks = json.loads((live_project / ".agentnexus" / "tasks.json").read_text(encoding="utf-8"))["tasks"]
+    tasks = tasks_of(live_project)
     assert tasks, "no task recorded"
     assert any(t["state"] == "completed" for t in tasks), [(t["id"], t["state"]) for t in tasks]
     executed = [e for t in tasks for e in t["evidence"] if e.get("source") == "executed"]
@@ -103,8 +104,7 @@ def test_natural_language_activation(live_project):
                    "Test command: python3 -m unittest -q.", live_project, model="sonnet", budget_usd=6.0,
                    timeout=1500)
     assert r["_exit"] == 0, r.get("result")
-    tasks_file = live_project / ".agentnexus" / "tasks.json"
-    used_agentnexus = tasks_file.is_file() and json.loads(tasks_file.read_text(encoding="utf-8"))["tasks"]
+    used_agentnexus = tasks_of(live_project)
     assert used_agentnexus, ("natural-language request did not activate AgentNexus "
                              f"(models used: {runtime_models(r)})")
 
@@ -120,8 +120,7 @@ def test_natural_language_activation_with_user_claude_md_hint(live_project):
                    "Test command: python3 -m unittest -q.", live_project, model="sonnet", budget_usd=6.0,
                    timeout=1500)
     assert r["_exit"] == 0, r.get("result")
-    tasks_file = live_project / ".agentnexus" / "tasks.json"
-    assert tasks_file.is_file() and json.loads(tasks_file.read_text(encoding="utf-8"))["tasks"], runtime_models(r)
+    assert tasks_of(live_project), runtime_models(r)
 
 
 # 5. Oturum kurtarma --------------------------------------------------------------
@@ -146,7 +145,7 @@ def test_session_recovery_preserves_completed_and_verifies_interrupted(live_proj
     (live_project / "test_util.py").write_text(
         "import unittest\nfrom util import double\n\n\nclass T(unittest.TestCase):\n"
         "    def test_double(self):\n        self.assertEqual(double(2), 4)\n", encoding="utf-8")
-    tasks_path = live_project / ".agentnexus" / "tasks.json"
+    tasks_path = state_dir(live_project) / "tasks.json"
     data = json.loads(tasks_path.read_text(encoding="utf-8"))
     data["tasks"][1]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
     tasks_path.write_text(json.dumps(data), encoding="utf-8")
@@ -156,7 +155,7 @@ def test_session_recovery_preserves_completed_and_verifies_interrupted(live_proj
                    "interrupted work; do not start anything new.", live_project, model="sonnet",
                    budget_usd=4.0, timeout=1500)
     assert r["_exit"] == 0, r.get("result")
-    tasks = {t["id"]: t for t in json.loads(tasks_path.read_text(encoding="utf-8"))["tasks"]}
+    tasks = {t["id"]: t for t in tasks_of(live_project)}
     assert tasks["T-0001"]["state"] == "completed"
     assert [h["to"] for h in tasks["T-0001"]["history"]].count("running") == 1  # tamamlanan tekrar edilmedi
     assert tasks["T-0002"]["state"] == "completed", tasks["T-0002"]["history"][-3:]

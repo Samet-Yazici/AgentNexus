@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import re
 import shlex
-import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -381,6 +380,7 @@ def check_write(file_path: str, cwd: Path, project_root: Path | None, active_sco
         return  # AgentNexus projesi değil: kapsam zorlanacak bir şey yok
     root = project_root.resolve()
     if not _inside(target, root):
+        import tempfile
         for tmp_root in {tempfile.gettempdir(), "/tmp", "/var/tmp"}:
             tmp = Path(tmp_root).resolve()
             # Geçici dizine yazmak serbest — proje de geçici dizinin içindeyse değil

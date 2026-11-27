@@ -67,6 +67,92 @@ def agentnexus(*args: str, cwd: Path | None = None) -> subprocess.CompletedProce
                           cwd=cwd, check=False)
 
 
+@pytest.fixture(autouse=True)
+def isolated_state(tmp_path, monkeypatch):
+    """Görev durumu gerçek `~/.agentnexus` yerine testin geçici dizinine yazılır.
+
+    Ortam değişkeni hem bu süreçten çağrılan `agentnexus` komutlarına hem de
+    `claude -p` oturumuna (ve onun hook'larına) geçer.
+    """
+    monkeypatch.setenv("AGENTNEXUS_USER_DIR", str(tmp_path / "agentnexus-user"))
+
+
+def state_dir(project: Path) -> Path:
+    out = agentnexus("state", "show", "--project-dir", project, "--json")
+    return Path(json.loads(out.stdout)["state_dir"])
+
+
+def tasks_of(project: Path) -> list[dict]:
+    """Görev panosu (durum dizininden, CLI üzerinden)."""
+    out = agentnexus("state", "export", "--project-dir", project)
+    try:
+        return json.loads(out.stdout)["tasks"]
+    except (ValueError, KeyError):
+        return []
+
+
+GIT_ENV = {"GIT_AUTHOR_NAME": "Live Test", "GIT_AUTHOR_EMAIL": "live@example.invalid",
+           "GIT_COMMITTER_NAME": "Live Test", "GIT_COMMITTER_EMAIL": "live@example.invalid"}
+
+
+def git(project: Path, *args: str) -> str:
+    out = subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=project, capture_output=True, text=True,
+                         env={**os.environ, **GIT_ENV})
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
+
+
+def make_repo(project: Path) -> None:
+    """Projeyi commit'i olan bir git deposuna çevirir (AgentNexus ve Claude dosyaları yok sayılır)."""
+    ignore = project / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text(".agentnexus/\n.claude/\n__pycache__/\n", encoding="utf-8")
+    git(project, "init", "-q", "-b", "main")
+    git(project, "add", "-A")
+    git(project, "commit", "-q", "--allow-empty", "-m", "base")
+
+
+def agent_profile(project: Path) -> dict:
+    """Projede çalışmış ajanların model çağrısı, token ve araç çağrısı sayıları (dökümlerden, salt okunur)."""
+    out: dict = {}
+    root = str(Path(project).resolve())
+    for sub in (_global_claude_dir() / "projects").glob("*/*/subagents"):
+        for t in sorted(sub.glob("agent-*.jsonl")):
+            meta_path = t.with_suffix(".meta.json")
+            meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+            calls, seen, tools, cwds = 0, set(), {}, set()
+            usage = {"output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+            for line in t.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row.get("cwd"), str):
+                    cwds.add(row["cwd"])
+                if row.get("type") != "assistant":
+                    continue
+                message = row.get("message") or {}
+                if message.get("id") not in seen:
+                    seen.add(message.get("id"))
+                    calls += 1
+                    for key in usage:
+                        usage[key] += (message.get("usage") or {}).get(key, 0) or 0
+                for block in message.get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tools[block["name"]] = tools.get(block["name"], 0) + 1
+            if not cwds or not all(c == root or c.startswith(root + os.sep) for c in cwds):
+                continue
+            entry = out.setdefault(meta.get("agentType") or "unknown",
+                                   {"invocations": 0, "api_calls": 0, "tool_calls": {}, **{k: 0 for k in usage}})
+            entry["invocations"] += 1
+            entry["api_calls"] += calls
+            for key in usage:
+                entry[key] += usage[key]
+            for name, count in tools.items():
+                entry["tool_calls"][name] = entry["tool_calls"].get(name, 0) + count
+    return out
+
+
 @pytest.fixture
 def live_project(tmp_path, guard_global_config):
     """AgentNexus'un proje kapsamında kurulu olduğu boş bir geçici proje."""
@@ -237,8 +323,7 @@ def subagents_of_project(project: Path) -> list[dict]:
 def scenario_report(name: str, project: Path, results: list[dict], notes: dict | None = None) -> dict:
     """Bir senaryonun kanıtını toplar: ajanlar, doğrulanmış modeller, görev grafiği,
     dosyalar, test ve kapı sonuçları, token'lar, süre. Rapor dosyasına da yazılır."""
-    tasks_path = project / ".agentnexus" / "tasks.json"
-    tasks = json.loads(tasks_path.read_text(encoding="utf-8"))["tasks"] if tasks_path.is_file() else []
+    tasks = tasks_of(project)
     gates_out = {}
     for t in tasks:
         r = agentnexus("task", "gates", t["id"], "--project-dir", project, "--json")
@@ -258,11 +343,16 @@ def scenario_report(name: str, project: Path, results: list[dict], notes: dict |
         "task_graph": [{"id": t["id"], "title": t["title"], "agent": t["agent"], "state": t["state"],
                         "depends_on": t["depends_on"], "files": t["files"], "attempts": len(t["attempts"]),
                         "states": [h["to"] for h in t["history"]],
+                        "kind": t.get("kind"), "claim": (t.get("claim") or {}).get("agent_type"),
                         "evidence": [(e["kind"], e.get("source"), e.get("exit_code"), e.get("reviewer"),
                                       e.get("verified_runtime_model")) for e in t["evidence"]]} for t in tasks],
         "files": files,
         "gates": gates_out,
         "tokens": {s["agent"] or "unknown": s["tokens"] for s in subs},
+        "profile": agent_profile(project),
+        "version": agentnexus("--version").stdout.strip(),
+        "workspaces": [(t["id"], (t.get("workspace") or {}).get("mode"), bool((t.get("workspace") or {}).get(
+            "integrated"))) for t in tasks],
         "duration_s": sum(r.get("_duration_s") or 0 for r in results),
         "cost_usd": sum(float(r.get("total_cost_usd") or 0) for r in results),
         "notes": notes or {},

@@ -1,3 +1,3 @@
-from agentnexus.cli import main
+from agentnexus.entry import main
 
 raise SystemExit(main())

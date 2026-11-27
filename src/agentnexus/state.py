@@ -26,11 +26,9 @@ dizinine yazmayı engelliyorsa.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
-import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -72,6 +70,7 @@ def canonical_root(project_dir: Path) -> Path:
 
 def project_id(project_dir: Path) -> str:
     root = canonical_root(project_dir)
+    import hashlib
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", root.name).strip("-.")[:32] or "project"
     digest = hashlib.sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()[:12]
     return f"{slug}-{digest}"
@@ -147,6 +146,7 @@ def actor() -> dict:
 # --- günlük -------------------------------------------------------------------
 
 def _record_sha(record: dict) -> str:
+    import hashlib
     body = {k: v for k, v in record.items() if k != "sha"}
     return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -284,6 +284,7 @@ def rotate_journal(path: Path, board: dict, prev: dict) -> dict:
 
 def backup(project_dir: Path, label: str = "manual") -> Path:
     """Anlık görüntü ve günlüğün zaman damgalı kopyası."""
+    import shutil
     src = state_dir(project_dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     target = src / "backups" / f"{stamp}-{re.sub(r'[^A-Za-z0-9_-]+', '-', label)[:40]}"

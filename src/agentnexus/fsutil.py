@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
-import tempfile
 import time
 from contextlib import contextmanager
 from typing import Iterator
@@ -16,6 +14,7 @@ class UnsafePathError(ValueError):
 
 
 def sha256_bytes(data: bytes) -> str:
+    import hashlib
     return hashlib.sha256(data).hexdigest()
 
 
@@ -53,6 +52,7 @@ def safe_join(root: Path, relpath: str) -> Path:
 
 def atomic_write_text(path: Path, text: str) -> None:
     """Metni geçici dosyaya yazıp `os.replace` ile yerine koyar."""
+    import tempfile  # tembel: hook süreçlerinin çoğu hiç yazmaz
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".agentnexus-", dir=str(path.parent))
     try:

@@ -112,6 +112,9 @@ def memory_health(project_dir: Path, stale_after: timedelta | None = None, sessi
         "interrupted": [],
         "metrics_events": 0,
         "metrics_bad_lines": 0,
+        # v0.3.0: durum dizini (varsayılan: proje dışı) ve görev çalışma alanları
+        "state": None,
+        "workspace": None,
         # Eski (v0.1) serbest biçimli tasks.md sayaçları
         "open_tasks": 0,
         "done_tasks": 0,
@@ -152,6 +155,24 @@ def memory_health(project_dir: Path, stale_after: timedelta | None = None, sessi
             minutes = settings["recovery"]["stale_after_minutes"] if settings else 30
             stale_after = timedelta(minutes=minutes)
         health["interrupted"] = [t.id for t in board.interrupted(session, now_utc(), stale_after)]
+    try:
+        from agentnexus import state as state_mod
+        from agentnexus.cli_state import _report
+        report = _report(store)
+        directory = state_mod.state_dir(project_dir)
+        probe = directory if directory.exists() else directory.parent
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        report["writable"] = os.access(probe, os.W_OK)
+        health["state"] = report
+    except (TaskError, OSError, ValueError) as exc:
+        health["state"] = {"error": str(exc)}
+    if settings:
+        try:
+            from agentnexus.cli_flow import workspace_summary
+            health["workspace"] = workspace_summary(project_dir, settings)
+        except (OSError, ValueError) as exc:
+            health["workspace"] = {"error": str(exc)}
     try:
         events, bad = load_events(project_dir)
         health["metrics_events"], health["metrics_bad_lines"] = len(events), bad
@@ -219,6 +240,41 @@ def _memory_checks(project_dir: Path, health: dict) -> list[Check]:
     elif health["tasks_file"]:
         counts = ", ".join(f"{k}={v}" for k, v in health["task_counts"].items() if v)
         checks.append(Check(OK, "task-store", counts or "no tasks"))
+    st = health.get("state") or {}
+    if st.get("error"):
+        checks.append(Check(FAIL, "task-state", st["error"]))
+    elif st:
+        where = f"{st['location']} location: {st['state_dir']}"
+        if not st.get("writable", True):
+            checks.append(Check(FAIL, "task-state",
+                                f"{where} is not writable. In a sandboxed session allow that directory (see "
+                                "'agentnexus sandbox-settings') or keep the state in the project with 'agentnexus "
+                                "state location project' (your own terminal)"))
+        else:
+            hard = [p for p in st["problems"] if "no journal yet" not in p]
+            if hard:
+                checks.append(Check(WARN, "task-state", f"{where}; " + "; ".join(hard)
+                                    + " ('agentnexus state repair')"))
+            else:
+                checks.append(Check(OK, "task-state", f"{where}; journal seq {st['journal_seq']}"))
+        if st.get("legacy_state_pending_migration"):
+            checks.append(Check(OK, "task-state-migration",
+                                "v0.2.x state found in the project; it is migrated (backed up, not deleted) by "
+                                "the next task command or 'agentnexus state migrate'"))
+    ws = health.get("workspace") or {}
+    if ws.get("error"):
+        checks.append(Check(WARN, "workspace", ws["error"]))
+    elif ws:
+        if ws["mode"] == "worktree":
+            detail = "one git worktree per task (isolation of work, not a security sandbox)"
+            if ws["pending"]:
+                detail += (f"; {ws['pending']} integrated commit(s) not yet applied to '{ws['base_branch']}' "
+                           "('agentnexus integrate --apply')")
+            checks.append(Check(OK, "workspace", detail))
+        else:
+            checks.append(Check(OK, "workspace", f"shared project directory: {ws['reason']} — tasks are not "
+                                                 "isolated from each other and the scope check on actual "
+                                                 "changes is unavailable"))
     if health["interrupted"]:
         checks.append(Check(WARN, "interrupted-tasks",
                             ", ".join(health["interrupted"]) + " (run 'agentnexus task recover')"))

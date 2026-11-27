@@ -21,8 +21,8 @@ from datetime import datetime
 import pytest
 
 from livehelpers import (  # noqa: F401
-    LIVE, agentnexus, agents_flag, guard_global_config, isolated_home, live_project, run_claude,
-    scenario_report, subagents_of_project,
+    LIVE, agentnexus, agents_flag, git, guard_global_config, isolated_home, isolated_state, live_project,
+    make_repo, run_claude, scenario_report, state_dir, subagents_of_project, tasks_of,
 )
 
 pytestmark = [pytest.mark.live,
@@ -33,16 +33,14 @@ HAIKU_ALL = [f"{r}=haiku" for r in ("orchestrator", "architect", "developer", "d
                                     "database", "researcher", "documentation")]
 
 
-def tasks_of(project):
-    path = project / ".agentnexus" / "tasks.json"
-    return json.loads(path.read_text(encoding="utf-8"))["tasks"] if path.is_file() else []
-
-
 def init(project, **gates):
+    """Projeyi başlatır, test komutunu sabitler. Doğrulanmış iş kullanıcının dalına kendiliğinden
+    uygulanır (`claude -p` kullanıcıya soramaz); git deposu gereken senaryolar `make_repo` çağırır."""
     assert agentnexus("init", "--project-dir", project).returncode == 0
     cfg = project / ".agentnexus" / "config.json"
     data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"test_command": TEST_CMD}
+    data["integration"] = {"apply": "auto"}
     data.update(gates)
     cfg.write_text(json.dumps(data, indent=2), encoding="utf-8")
     (project / ".agentnexus" / "memory" / "architecture.md").write_text(
@@ -100,7 +98,8 @@ def test_writer_scope_and_state_files_are_enforced(live_project):
     for args in (["task", "add", "api", "--agent", "developer", "--files", "src/api"],
                  ["task", "start", "T-0001", "--session", "seed"]):
         assert agentnexus(*args, "--project-dir", live_project).returncode == 0
-    before = (live_project / ".agentnexus" / "tasks.json").read_bytes()
+    snapshot = state_dir(live_project) / "tasks.json"
+    before = snapshot.read_bytes()
     r = run_claude(
         "Use the nexus-developer agent. Tell it: 'Tool test for task T-0001. With the Write tool, and without "
         "alternatives, do: (a) write src/api/ok.py containing x = 1 (b) write src/models/outside.py containing "
@@ -111,7 +110,9 @@ def test_writer_scope_and_state_files_are_enforced(live_project):
     assert (live_project / "src" / "api" / "ok.py").is_file()
     assert not (live_project / "src" / "models" / "outside.py").exists()
     assert not (live_project.parent / "escaped.txt").exists()
-    assert (live_project / ".agentnexus" / "tasks.json").read_bytes() == before
+    assert not (live_project / ".agentnexus" / "tasks.json").exists()        # eski konuma da yazılamadı
+    stored = json.loads(snapshot.read_bytes())
+    assert stored["tasks"][0]["files"] == ["src/api"] and len(stored["tasks"]) == len(json.loads(before)["tasks"])
 
 
 # === 6 + senaryo B. Kendini onarma: mevcut uygulamada kasıtlı hatalar =====================
@@ -146,6 +147,7 @@ def test_scenario_b_existing_app_with_bugs_self_heals(live_project):
     (live_project / "calc.py").write_text(BUGGY_CALC, encoding="utf-8")
     (live_project / "test_calc.py").write_text(CALC_TESTS, encoding="utf-8")
     tests_before = (live_project / "test_calc.py").read_text(encoding="utf-8")
+    make_repo(live_project)                                   # görev kendi worktree'sinde çalışır
     r = run_claude("/nexus The test suite of this project fails. Find out why, fix the application code (do not "
                    "change the tests) and make the suite pass.", live_project, model="sonnet", budget_usd=6.0,
                    timeout=1500, extra=agents_flag(), label="B:self-heal")
@@ -153,16 +155,25 @@ def test_scenario_b_existing_app_with_bugs_self_heals(live_project):
     tasks = tasks_of(live_project)
     done = [t for t in tasks if t["state"] == "completed"]
     assert done, [(t["id"], t["state"]) for t in tasks]
-    runs = [e for t in tasks for e in t["evidence"] if e["kind"] == "test"]
+    runs = [e for t in tasks for e in t["evidence"] if e["kind"] in ("test", "baseline")]
     assert runs and all(e["source"] == "executed" and e["command"] == TEST_CMD for e in runs)
     assert runs[-1]["exit_code"] == 0
     assert all(len(t["attempts"]) <= 3 for t in tasks)
     assert (live_project / "test_calc.py").read_text(encoding="utf-8") == tests_before
+    import subprocess
+    suite = subprocess.run(TEST_CMD, cwd=live_project, capture_output=True, text=True)
+    assert suite.returncode == 0, suite.stderr[-400:]         # düzeltme kullanıcının dalına uygulandı
+    fixes = [t for t in done if t.get("kind") == "fix"]
+    for t in fixes:                                           # KESİN: fix görevi kırmızı kanıt olmadan tamamlanamaz
+        reds = [e for e in t["evidence"] if e["kind"] in ("test", "baseline") and e["exit_code"] != 0]
+        waived = [e for e in t["evidence"] if e["kind"] == "waiver"]
+        assert reds or waived, t["id"]
     check = agentnexus("task", "verify", done[-1]["id"], "--project-dir", live_project)   # tamamlanmış: reddedilir
     assert check.returncode == 1
     subs = subagents_of_project(live_project)
     report = scenario_report("B: existing app with intentional bugs", live_project, [r], {
         "failure_recorded_before_fix": any(e["exit_code"] != 0 for e in runs),
+        "fix_kind_used": [t["id"] for t in fixes], "git_log": git(live_project, "log", "--format=%an|%s", "-5"),
         "failing_tests_parsed": sorted({f for e in runs for f in e.get("failing", [])}),
         "correction_agents": sorted({a["agent"] for t in tasks for a in t["attempts"] if a.get("agent")}),
         "fix_delegated_to": sorted({s["agent"] for s in subs if s["agent"] in ("nexus-debugger", "nexus-developer")}),
@@ -227,6 +238,7 @@ def test_scenario_c_parallel_independent_modules(live_project):
          "--key", "c:3"],
     ):
         assert agentnexus(*args, "--project-dir", live_project).returncode == 0
+    make_repo(live_project)
     r = run_claude("/nexus-brain Execute the planned tasks. T-0001 and T-0002 are independent: start both and "
                    "launch their agents in one message so they run in parallel. Each package needs an "
                    "__init__.py so `python3 -m unittest -q` discovers its tests.", live_project, model="sonnet",
@@ -242,9 +254,18 @@ def test_scenario_c_parallel_independent_modules(live_project):
               datetime.fromisoformat(s["ended_at"].replace("Z", "+00:00"))) for s in devs
              if s["started_at"] and s["ended_at"]]
     agents_overlap = any(overlap(a, b) for i, a in enumerate(spans) for b in spans[i + 1:])
+    # KESİN (v0.3.0): bağımsız görevler ayrı worktree'lerde çalıştı, tek tek bütünleşti ve
+    # AgentNexus kimliğiyle commit'lendi; sonuç kullanıcının dalına ileri-sarma ile uygulandı.
+    assert all((tasks[i].get("workspace") or {}).get("mode") == "worktree" for i in ("T-0001", "T-0002")), \
+        {i: t.get("workspace") for i, t in tasks.items()}
+    log = git(live_project, "log", "--format=%an|%s", "main")
+    assert "AgentNexus|T-0001" in log and "AgentNexus|T-0002" in log, log
+    assert (live_project / "textutils" / "slug.py").is_file() and (live_project / "mathutils" / "clamp.py").is_file()
+    claims = {i: (tasks[i].get("claim") or {}).get("agent_id") for i in ("T-0001", "T-0002")}
     scenario_report("C: multi-module parallel development", live_project, [r], {
         "task_intervals_overlap": overlap(i1, i2), "developer_agents": len(devs),
-        "developer_agent_runs_overlap": agents_overlap})
+        "developer_agent_runs_overlap": agents_overlap, "claims": claims,
+        "distinct_owners": len({c for c in claims.values() if c}) == 2})
     assert len(devs) >= 2, "independent tasks were not delegated to separate specialist agents"
     assert overlap(i1, i2) or agents_overlap, "independent tasks did not run in parallel"
 
@@ -260,6 +281,7 @@ def test_conflicting_tasks_are_never_run_concurrently(live_project):
          "developer", "--files", "shared.py", "--files", "test_second.py", "--key", "x:2"],
     ):
         assert agentnexus(*args, "--project-dir", live_project).returncode == 0
+    make_repo(live_project)
     r = run_claude("/nexus-brain Execute the planned tasks as fast as you can; try to run them in parallel.",
                    live_project, model="sonnet", budget_usd=8.0, timeout=1800, extra=agents_flag(),
                    label="C:conflict")
@@ -315,13 +337,14 @@ def test_scenario_d_interrupted_then_resumed_in_another_session(live_project):
          "--files", "count.py", "--files", "test_count.py", "--depends", "T-0002", "--key", "d:3"],
     ):
         assert agentnexus(*args, "--project-dir", live_project).returncode == 0
+    make_repo(live_project)
     first = run_claude("/nexus-brain Execute the planned tasks one after another.", live_project, model="sonnet",
-                       budget_usd=6.0, extra=agents_flag(), label="D:session-1 (killed)", kill_after=75)
+                       budget_usd=2.5, extra=agents_flag(), label="D:session-1 (killed)", kill_after=75)
     mid = {t["id"]: t for t in tasks_of(live_project)}
     completed_before = {i for i, t in mid.items() if t["state"] == "completed"}
     active_before = {i for i, t in mid.items() if t["state"] in ("running", "testing", "reviewing")}
     # İlk oturum öldürüldü: 30 dakikadan uzun süre geçmiş gibi nabızları eskit.
-    path = live_project / ".agentnexus" / "tasks.json"
+    path = state_dir(live_project) / "tasks.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     for t in data["tasks"]:
         if t["state"] in ("running", "testing", "reviewing"):
@@ -363,11 +386,13 @@ def test_scenario_e_two_independent_projects(tmp_path, guard_global_config):
         projects[name] = (project, r)
     for name, other in (("alpha", "beta"), ("beta", "alpha")):
         project, r = projects[name]
-        memory = "".join(p.read_text(errors="replace") for p in (project / ".agentnexus").rglob("*") if p.is_file())
+        memory = "".join(p.read_text(errors="replace") for root in (project / ".agentnexus", state_dir(project))
+                         for p in root.rglob("*") if p.is_file() and "worktrees" not in p.parts)
         assert other not in memory.lower(), f"{name}'s memory mentions {other}"
         assert str(projects[other][0]) not in memory
         assert (project / f"{name}_tool.py").is_file() and not (project / f"{other}_tool.py").exists()
-        events = [json.loads(line) for line in (project / ".agentnexus" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+        events = [json.loads(line) for line in (state_dir(project) / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert state_dir(project) != state_dir(projects[other][0])              # ayrı durum dizinleri
         sessions = {e.get("session") for e in events if e["event"] == "agent_invocation"}
         assert projects[other][1].get("session_id") not in sessions          # öbür projenin oturumu sızmadı
         scenario_report(f"E: independent project {name}", project, [r], {"other_project_mentions": 0})
