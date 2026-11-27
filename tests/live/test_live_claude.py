@@ -109,6 +109,21 @@ def test_natural_language_activation(live_project):
                              f"(models used: {runtime_models(r)})")
 
 
+def test_natural_language_activation_with_user_claude_md_hint(live_project):
+    """Ölçer: kullanıcı kendi CLAUDE.md'sine tek satırlık bir yönlendirme eklerse
+    (AgentNexus bunu ASLA kendisi yazmaz) doğal dil isteği /nexus'u tetikliyor mu."""
+    assert agentnexus("init", "--project-dir", live_project).returncode == 0
+    (live_project / "CLAUDE.md").write_text(
+        "For any development request in this project, use the /nexus skill (AgentNexus) instead of "
+        "editing files directly.\n")
+    r = run_claude("Add a file calc.py with a function add(a, b) that returns a + b, plus a unittest test. "
+                   "Test command: python3 -m unittest -q.", live_project, model="sonnet", budget_usd=6.0,
+                   timeout=1500)
+    assert r["_exit"] == 0, r.get("result")
+    tasks_file = live_project / ".agentnexus" / "tasks.json"
+    assert tasks_file.is_file() and json.loads(tasks_file.read_text())["tasks"], runtime_models(r)
+
+
 # 5. Oturum kurtarma --------------------------------------------------------------
 
 def test_session_recovery_preserves_completed_and_verifies_interrupted(live_project):

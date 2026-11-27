@@ -451,3 +451,24 @@ def test_post_agent_hook_respects_project_isolation(installed, tmp_path, monkeyp
     tp = _session_with_subagents(tmp_path, other)  # alt ajanlar başka projede çalıştı
     assert _post_agent(monkeypatch, {"tool_name": "Agent", "transcript_path": str(tp), "cwd": str(installed)}) == 0
     assert not any(e["event"] == "agent_invocation" for e in load_events(installed)[0])
+
+
+def test_stop_event_also_imports(installed, tmp_path, monkeypatch):
+    """Arka planda başlatılmış orkestratör: PostToolUse anında bitmemiştir, tur sonundaki Stop onu alır."""
+    tp = _session_with_subagents(tmp_path, installed, finished=False)
+    payload = {"tool_name": "Agent", "transcript_path": str(tp), "cwd": str(installed)}
+    assert _post_agent(monkeypatch, payload) == 0
+    assert not any(e["event"] == "agent_invocation" for e in load_events(installed)[0])
+    meta = tp.with_suffix("") / "subagents" / "agent-o1.meta.json"
+    meta.write_text(json.dumps({"agentType": "nexus-orchestrator", "finished": True}))
+    assert _post_agent(monkeypatch, {"hook_event_name": "Stop", "transcript_path": str(tp),
+                                     "cwd": str(installed)}) == 0
+    assert [e["agent"] for e in load_events(installed)[0] if e["event"] == "agent_invocation"] == [
+        "nexus-orchestrator"]
+
+
+def test_entry_skill_runs_orchestrator_in_foreground():
+    nexus = next(a.content for a in ClaudeCodeAdapter().render_assets(resolve_models("balanced"))
+                 if a.relpath == "skills/nexus/SKILL.md")
+    assert "run_in_background: false" in nexus
+    assert "  Stop:" in nexus.split("\n---\n", 1)[0]

@@ -32,7 +32,7 @@ Never create, move or overwrite user files here. Existing `CLAUDE.md`, `.claude/
 
 ## 4. Hand over to the orchestrator
 
-Invoke the `nexus-orchestrator` agent with:
+Invoke the `nexus-orchestrator` agent **in the foreground** (`run_in_background: false`) and wait for its report — the user's request is not done until it returns. Pass:
 
 - the user's request, verbatim;
 - `project_root` and the full `detect` result;

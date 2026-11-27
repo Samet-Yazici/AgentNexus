@@ -79,7 +79,7 @@ def live_project(tmp_path, guard_global_config):
     return project
 
 
-ALLOWED_TOOLS = ["Read", "Write", "Edit", "Glob", "Grep", "Agent",
+ALLOWED_TOOLS = ["Read", "Write", "Edit", "Glob", "Grep", "Agent", "Skill",
                  "Bash(agentnexus *)", "Bash(git *)", "Bash(python3 *)", "Bash(ls *)", "Bash(cat *)"]
 
 

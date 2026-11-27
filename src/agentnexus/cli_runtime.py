@@ -310,7 +310,11 @@ def _hook_post_agent() -> int:
     try:
         raw = sys.stdin.read(5_000_000)
         data = json.loads(raw) if raw.strip() else {}
-        if not isinstance(data, dict) or data.get("tool_name") != "Agent":
+        if not isinstance(data, dict):
+            return EXIT_OK
+        # PostToolUse(Agent) ya da tur sonu (Stop): arka planda başlatılmış bir
+        # orkestratör PostToolUse anında henüz bitmemiş olabilir; Stop onu yakalar.
+        if data.get("tool_name") != "Agent" and data.get("hook_event_name") not in ("Stop", "SubagentStop"):
             return EXIT_OK
         transcript, cwd = data.get("transcript_path"), data.get("cwd")
         if not (isinstance(transcript, str) and isinstance(cwd, str)):

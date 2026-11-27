@@ -131,6 +131,11 @@ SKILL_EXTRA_FRONTMATTER: dict[str, str] = {
         "        - type: command\n"
         '          command: "agentnexus hook post-agent"\n'
         "          timeout: 30\n"
+        "  Stop:\n"
+        "    - hooks:\n"
+        "        - type: command\n"
+        '          command: "agentnexus hook post-agent"\n'
+        "          timeout: 30\n"
     ),
     "nexus-brain": 'argument-hint: "[request]"\n',
 }

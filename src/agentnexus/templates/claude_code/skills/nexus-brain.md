@@ -7,7 +7,7 @@ Request: $ARGUMENTS
 ## Steps
 
 1. Run `agentnexus detect --json`. If `kind` is not `initialized`, switch to the `nexus` skill procedure instead.
-2. Invoke the `nexus-orchestrator` agent with the request verbatim, the `project_root`, the `detect` result and: "Follow your procedure. Work only inside `<project_root>`."
+2. Invoke the `nexus-orchestrator` agent in the foreground (`run_in_background: false`) with the request verbatim, the `project_root`, the `detect` result and: "Follow your procedure. Work only inside `<project_root>`."
 3. If it returns `QUESTION:`, ask the user, then invoke it again with the answer and its `CONTEXT:`.
 4. Relay its report. If it could not run, say so and show `agentnexus orchestrator status`; do not do the orchestration yourself silently.
 
