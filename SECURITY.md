@@ -31,6 +31,14 @@ section before relying on any of the boundaries below.
   corruption and careless edits; it is not a signature.
 - **On native Windows there is no stronger option**: Claude Code's sandbox is
   not available there, so every protection is advisory.
+- **Task workspaces and Claude Code's sandbox do not combine today.** Measured
+  on Claude Code 2.1.332 (macOS): the sandbox blocks every write below
+  `.git/worktrees/`, also when that path is explicitly allowed, so
+  `git worktree add` fails inside a sandboxed session. AgentNexus detects this
+  and lets the task work in the project directory instead (the behaviour of
+  v0.2.x), saying so in `brief`, on the task and in the task packet. You then
+  have the sandbox's confinement but not per-task isolation or the scope check
+  on the real diff. Without the sandbox it is the other way round.
 - With Claude Code's sandbox enabled (macOS, Linux, WSL2) agent shells are
   confined to the project directory. Because AgentNexus state is outside the
   project, the sandbox profile printed by `agentnexus sandbox-settings`

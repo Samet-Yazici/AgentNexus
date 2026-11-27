@@ -89,7 +89,7 @@ dosyası* alır.
 | Konum | İçerik |
 |---|---|
 | `<project>/.agentnexus/config.json` | profil, model geçersiz kılmaları, kapı / çalışma alanı / bütünleştirme ayarları |
-| `<project>/.agentnexus/memory/*.md` | `architecture`, `decisions`, `progress`, `test-results`, üretilen `task-board` |
+| `<project>/.agentnexus/memory/*.md` | `architecture` (gerçek proje yerleşiminden ve tamamlanan görevlerden üretilen bir bölümle), `decisions`, `progress` ve `test-results` (ikisi de her tamamlanmada / her test koşusunda CLI tarafından yazılır), üretilen `task-board` |
 | `<project>/.agentnexus/packets/`, `reviews/` | görev paketleri ve inceleme paketleri (üretilir) |
 | `<project>/.agentnexus/worktrees/<task>/` | görev çalışma alanları (git worktree'leri; kendi kendini yok sayan dizin) |
 | `~/.agentnexus/projects/<id>/` | **görev durumu**: anlık görüntü `tasks.json`, yalnızca eklenen `journal.jsonl`, metrikler, koruyucu izi, yedekler |
@@ -142,7 +142,7 @@ Otomatik uygulamak için: `agentnexus config set integration.apply auto`.
 
 | Komut | Açıklama |
 |---------|-------------|
-| `init [--git] [--profile P]` | `.agentnexus/` dizinini oluşturur (asla üzerine yazmaz). `--git`: depo yoksa bir depo da oluşturur. |
+| `init [--git] [--profile P]` | `.agentnexus/` dizinini oluşturur (asla üzerine yazmaz). `--git`: depo yoksa bir depo da oluşturur. Claude masaüstü uygulamasının geçici çalışma dizininde `--allow-temporary` verilmeden çalışmaz. |
 | `install` / `uninstall` | Ad alanlı ajanları ve skill'leri kurar ya da kaldırır. `--dry-run` planı gösterir. |
 | `status`, `doctor` | Kurulumlar, proje belleği, görev durumu, çalışma alanı kipi, bütünlük denetimleri. |
 | `brief` | Tek bir özlü anlık görüntü: sabitlenmiş testler, çalışma alanı kipi, kesintiye uğramış / aktif / hazır görevler. |
@@ -154,7 +154,7 @@ Otomatik uygulamak için: `agentnexus config set integration.apply auto`.
 | `memory append NOTE --text …` | `progress`, `decisions` ya da `test-results` notuna kilitli, atomik, tarihli ekleme. |
 | `orchestrator status\|fallback\|restore\|use` | Orkestratör modeli; güvenli bir görev sınırında Fable → Opus → Sonnet adımı ve geri dönüş. |
 | `models check [--live]` | Yapılandırılmış modelleri doğrular; `--live` hesabı yoklar. |
-| `metrics summary\|import-session` | Claude Code oturum verisinden okunan yerel metrikler; hiçbir şey tahmin edilmez. |
+| `metrics summary\|import-session` | Ajan başına model çağrısı, girdi / çıktı / önbellek-okuma / önbellek-yazma token'ları ve ajan süresi; Claude Code oturum verisinden okunur, hiçbir şey tahmin edilmez, maliyet ve kota "bilinmiyor" olarak yazılır. |
 | `approval …`, `task approve` | Kendi onayınız, kendi terminalinizde. |
 | `sandbox-settings` | AgentNexus ile çalışan bir Claude Code sandbox profilini yazdırır (asla bir dosyaya yazmaz). |
 | `detect`, `agents-json`, `hook …` | Dizin sınıflandırması; `claude --agents` için ajan tanımları; hook işleyicileri. |
@@ -164,6 +164,7 @@ Otomatik uygulamak için: `agentnexus config set integration.apply auto`.
 ```bash
 agentnexus task add "Add user model" --agent developer --files src/models --files tests/test_models.py --key plan:auth:1
 agentnexus task add "Fix token expiry" --agent debugger --kind fix --files src/auth --files tests/test_auth.py
+agentnexus task add "Handle empty input" --agent developer --files src/cli.py --fixes T-0001:F-2   # tamamlanınca o bulguyu kapatır
 agentnexus task begin                 # çakışmasız hazır grubu başlat: çalışma alanları, temel koşu, paketler
 agentnexus task finish T-0001 T-0002  # commit, test, kapılar, bütünleştirme, tamamlama
 agentnexus integrate --apply          # dalınızı ileri sar (integration.apply=auto değilse)
@@ -257,6 +258,9 @@ modeli yalnızca Claude Code'un çıktısından okunduğunda raporlanır.
 - İnceleme ajanlarında Bash, Write ya da Edit aracı yoktur. Yazan ajanlar
   koruyucu hook taşır (bildirilen dosyalar, durum dosyaları, yıkıcı komutlar,
   kendi çalışma alanları).
+- **Ya sandbox ya çalışma alanı, ikisi birden değil:** Claude Code'un sandbox'ı
+  `.git/worktrees/` altına yazmayı yasaklar; sandbox'lı oturumda görevler
+  (v0.2.x'teki gibi) proje dizininde çalışır ve rapor bunu söyler.
 - **Sözü verilmeyen:** görev çalışma alanları ve koruyucu hook'lar bir güvenlik
   sandbox'ı değil, *eşgüdümdür*. Bir ajanın kabuğu çalışma alanının dışına
   yazabilir ve AgentNexus durumunu değiştirebilir. Dosya sistemi düzeyinde

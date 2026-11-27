@@ -148,6 +148,16 @@ regression tests modelled on that session (`tests/test_desktop.py`,
   cache-read and cache-write tokens and agent time separately, with totals;
   cost and remaining quota are stated as unknown.
 
+### Claude Code's sandbox
+
+- Measured in a live session: the sandbox blocks writes below
+  `.git/worktrees/` (even when allowed explicitly), so task worktrees cannot
+  be created there and the first sandboxed run left its task unstarted.
+  AgentNexus now probes this when a task begins and falls back to the project
+  directory with a stated reason; `workspace.mode = worktree` (forced) reports
+  an error instead.
+- The printed sandbox profile also denies writing `.git/config`.
+
 ### Pre-release security review
 
 An independent review of the v0.3.0 code found seven defects; all are fixed,

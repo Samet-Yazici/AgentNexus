@@ -140,6 +140,15 @@ continues silently with guards off.
 
 ### Claude Code's Bash sandbox and AgentNexus state
 
+**Worktrees cannot be created inside the sandbox** (verified on 2.1.332, macOS,
+four probes and one full run): `git worktree add` fails with `could not create
+directory of '.git/worktrees/<name>': Operation not permitted`, with the default
+sandbox, with the printed profile, and with `.git/worktrees` listed in
+`filesystem.allowWrite`. Commits, new directories elsewhere in `.git` and
+ordinary files are allowed. AgentNexus therefore probes `.git/worktrees` when
+a task begins; if it is not writable the task works in the project directory
+(`workspace: {mode: shared, reason: …}`), exactly as in a project without git.
+
 Measured with `claude -p --settings '<json>'` (session-only; no settings file
 was touched), macOS:
 

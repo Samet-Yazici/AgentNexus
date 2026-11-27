@@ -253,6 +253,9 @@ runtime model is reported only when it was read from Claude Code's output.
 - Review agents have no Bash, Write or Edit tools. Writing agents carry guard
   hooks (declared files, state files, destructive commands, their own
   workspace).
+- **Sandbox or workspaces, not both:** Claude Code's sandbox forbids writing
+  `.git/worktrees/`, so in a sandboxed session tasks work in the project
+  directory (as in v0.2.x) and the report says so.
 - **Not promised:** task workspaces and guard hooks are *coordination*, not a
   security sandbox. An agent's shell can write outside its workspace and can
   modify AgentNexus state. For file-system confinement use Claude Code's own
