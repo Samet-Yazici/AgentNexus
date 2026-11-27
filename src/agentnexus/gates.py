@@ -7,6 +7,7 @@ Saf fonksiyonlardır; dosya okumaz, komut koşturmaz. Girdi olarak görev nesnes
 
 from __future__ import annotations
 
+import fnmatch
 import shlex
 from dataclasses import dataclass
 
@@ -40,10 +41,85 @@ def tests_required(task, settings: dict) -> bool:
     return task.agent is None or task.agent in TEST_REQUIRED_ROLES
 
 
-def review_required(task, settings: dict) -> bool:
+def changed_tests(changed: list[dict] | None, settings: dict) -> list[str]:
+    """Bu görevin değiştirdiği ya da sildiği, ÖNCEDEN VAR OLAN test dosyaları."""
+    if not changed or not settings["quality_gates"].get("review_when_tests_change", True):
+        return []
+    globs = settings["quality_gates"].get("test_globs") or []
+    out = []
+    for item in changed:
+        path = item.get("path", "")
+        if item.get("status") in ("M", "D") and any(
+                fnmatch.fnmatch(path, g) or fnmatch.fnmatch(path.rsplit("/", 1)[-1], g)
+                or fnmatch.fnmatch(path, "*/" + g) for g in globs):
+            out.append(path)
+    return out
+
+
+def review_required(task, settings: dict, changed: list[dict] | None = None) -> bool:
+    if changed_tests(changed, settings):
+        return True  # zayıflatılmış test olasılığı: öncelik ne olursa olsun bağımsız inceleme
     if task.significant is not None:
         return bool(task.significant)
     return task.priority in settings["quality_gates"]["review_priorities"]
+
+
+def _in_scope(path: str, scopes: list[str]) -> bool:
+    folded = path.casefold()
+    for scope in scopes:
+        s = scope.casefold()
+        if s == "" or folded == s or folded.startswith(s + "/"):
+            return True
+    return False
+
+
+def scope_gate(task, changed: list[dict]) -> GateResult:
+    """Görevin GERÇEKTEN değiştirdiği yollar, bildirdiği kapsamın içinde mi?
+
+    Girdi, görev dalının git farkıdır: Bash ile yapılan değişiklikleri de görür.
+    """
+    scopes = task.write_scopes()
+    paths = [c.get("path", "") for c in changed]
+    outside = [p for p in paths if not _in_scope(p, scopes)] if task.writes else paths
+    if outside:
+        shown = ", ".join(outside[:10]) + (f" (+{len(outside) - 10} more)" if len(outside) > 10 else "")
+        return GateResult("scope", FAIL,
+                          f"changed outside the declared files: {shown}. Revert them in the task workspace, or — "
+                          f"if they belong to this task — widen the scope with 'agentnexus task scope {task.id} "
+                          "--add <path>'")
+    return GateResult("scope", PASS, f"{len(paths)} changed path(s), all inside the declared files")
+
+
+def reproduction_gate(task, settings: dict) -> GateResult | None:
+    """Hata düzeltmesinde "önce kırmızı, sonra yeşil": geçen koşudan önce başarısız bir koşu kayıtlı mı?"""
+    if task.kind != "fix" or not settings["quality_gates"].get("require_reproduction_for_fixes", True) \
+            or not tests_required(task, settings):
+        return None
+    waiver = next((e for e in reversed(task.evidence)
+                   if e.get("kind") == "waiver" and e.get("waives") == "reproduction"), None)
+    if waiver is not None:
+        if task.priority == "critical":
+            return GateResult("reproduction", FAIL, "a critical fix cannot waive the failing-run requirement")
+        return GateResult("reproduction", WARN, f"{waiver['id']}: no failing run was required — "
+                                                f"{waiver.get('reason', 'no reason given')}")
+    passing = sorted((e for e in _current(task, "test") if e.get("exit_code") == 0
+                      and e.get("source") == "executed"), key=lambda e: e.get("started_at", e["at"]))
+    if not passing:
+        return GateResult("reproduction", FAIL, "no passing run yet for this fix")
+    green = passing[-1]
+    reds = [e for e in task.evidence if e.get("kind") in ("test", "baseline") and e.get("source") == "executed"
+            and e.get("exit_code") not in (0, None)
+            and e.get("started_at", e["at"]) < green.get("started_at", green["at"])
+            and list(e.get("command", [])) == list(green.get("command", []))]
+    if not reds:
+        return GateResult(
+            "reproduction", FAIL,
+            "bug fix without a recorded failing run of the same test command. Add a test that fails without the "
+            f"fix and run 'agentnexus task verify {task.id}' BEFORE fixing (it must fail once), then fix and "
+            "verify again. If the bug cannot be reproduced by a test, record why: 'agentnexus task waive "
+            f"{task.id} --reproduction --reason \"…\"'")
+    return GateResult("reproduction", PASS, f"{reds[-1]['id']} failed before the fix, {green['id']} passes "
+                                            "after it (same command)")
 
 
 def _current(task, kind: str, roles: frozenset[str] | None = None) -> list[dict]:
@@ -128,7 +204,7 @@ def approval_required(task, settings: dict) -> bool:
 
 
 def evaluate(task, settings: dict, fingerprint: str | None = None,
-             guards_observed: bool | None = None) -> list[GateResult]:
+             guards_observed: bool | None = None, changed: list[dict] | None = None) -> list[GateResult]:
     """Kapıları değerlendirir.
 
     `fingerprint`: görevin dosya kapsamının şu anki içerik özeti (yoksa içerik
@@ -136,6 +212,11 @@ def evaluate(task, settings: dict, fingerprint: str | None = None,
     """
     results: list[GateResult] = []
     last_attempt = task.attempts[-1]["at"] if task.attempts else ""
+
+    # 0. Kapsam: görev çalışma alanı varsa GERÇEK fark bildirilen dosyalarla karşılaştırılır.
+    #    `changed is None`: ortak çalışma ağacı (fark bilinmiyor) → kapı değerlendirilmez.
+    if changed is not None:
+        results.append(scope_gate(task, changed))
 
     # 1. Testler: güncel turun, en son BAŞLAYAN test kanıtı AgentNexus'un koştuğu ve
     #    geçen bir çalıştırma olmalı; son düzeltmeden sonra başlamış ve kapsamdaki
@@ -178,10 +259,16 @@ def evaluate(task, settings: dict, fingerprint: str | None = None,
     else:
         results.append(GateResult("tests", SKIP, "not required for this task"))
 
+    # 1b. Hata düzeltmesi: önce kırmızı, sonra yeşil.
+    reproduction = reproduction_gate(task, settings)
+    if reproduction is not None:
+        results.append(reproduction)
+
     # 2. Bağımsız inceleme: önemli görevlerde güncel turda uygulayıcıdan farklı bir
     #    inceleyicinin onayı olmalı; herhangi bir inceleyicinin (hangi turda olursa
     #    olsun) son sözü "changes-requested" ise o inceleyici onaylamadan geçilmez.
-    if review_required(task, settings):
+    touched_tests = changed_tests(changed, settings)
+    if review_required(task, settings, changed):
         current = _current(task, "review", REVIEWER_ROLES)
         latest = current[-1] if current else None
         last_word: dict[str, dict] = {}
@@ -194,8 +281,10 @@ def evaluate(task, settings: dict, fingerprint: str | None = None,
             results.append(GateResult("review", FAIL, "changes requested by " + ", ".join(objecting)
                                       + "; each of them must approve the corrected work"))
         elif latest is None:
+            why = (f"existing test file(s) were changed ({', '.join(touched_tests[:5])})" if touched_tests
+                   else "significant change")
             results.append(GateResult("review", FAIL,
-                                      "significant change: independent review by "
+                                      f"{why}: independent review by "
                                       f"{', '.join(sorted(REVIEWER_ROLES))} required for the current round"
                                       + _stale_note(task, "review", REVIEWER_ROLES)))
         elif latest.get("reviewer") == task.agent:

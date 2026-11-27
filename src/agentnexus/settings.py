@@ -39,6 +39,36 @@ DEFAULTS: dict = {
         "enforce_guards_for": ["critical"],
         # Açılırsa kullanıcı onayı yalnız onay parolasıyla kabul edilir (terminal varlığı yetmez).
         "require_approval_passphrase": False,
+        # Hata düzeltme görevleri (`--kind fix`) için "önce kırmızı, sonra yeşil":
+        # geçen koşudan önce aynı görevde kaydedilmiş başarısız bir koşu aranır.
+        "require_reproduction_for_fixes": True,
+        # Var olan bir test dosyasını değiştiren/silen görev, önceliği ne olursa olsun
+        # bağımsız inceleme ister (zayıflatılmış test kapıyı sessizce geçmesin).
+        "review_when_tests_change": True,
+        # Test dosyası sayılan yol kalıpları (fnmatch; yol ya da dosya adı üzerinde).
+        "test_globs": ["test_*.py", "*_test.py", "tests/*", "test/*", "*.test.*", "*.spec.*", "*_test.go",
+                       "*Test.java", "*Tests.cs", "spec/*"],
+    },
+    "workspace": {
+        # auto: git deposu uygunsa görev başına worktree, değilse ortak ağaç.
+        "mode": "auto",
+        # Her çalışma alanına bağlanacak izlenmeyen yollar (ör. node_modules, .venv).
+        "link": [],
+        # on-complete: bütünleşen görevin TEMİZ worktree'si kaldırılır (dal kalır).
+        "cleanup": "on-complete",
+        # AgentNexus'un yerel commit'lerinde kullandığı, açıkça ayrı kimlik.
+        "commit_name": "AgentNexus",
+        "commit_email": "agentnexus@users.noreply.invalid",
+    },
+    "integration": {
+        # manual: doğrulanmış iş `agentnexus/integration` dalında bekler; kullanıcı
+        # `agentnexus integrate --apply` ile dalına alır. auto: her tamamlanan
+        # görevden sonra yalnız ileri-sarma ile, yerel değişiklikleri ezmeden uygulanır.
+        "apply": "manual",
+    },
+    "state": {
+        # user: durum proje dışında (~/.agentnexus/projects/…); project: .agentnexus/ içinde.
+        "location": "user",
     },
     "self_healing": {
         "max_attempts": 3,
@@ -47,6 +77,13 @@ DEFAULTS: dict = {
         # Bu süreden uzun nabız atmayan aktif görev "kesintiye uğramış" sayılır.
         "stale_after_minutes": 30,
     },
+}
+
+
+_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
+    "workspace": {"mode": ("auto", "worktree", "shared"), "cleanup": ("on-complete", "manual")},
+    "integration": {"apply": ("manual", "auto")},
+    "state": {"location": ("user", "project")},
 }
 
 
@@ -78,8 +115,27 @@ def validate_settings(raw: dict) -> dict:
         if unknown:
             raise ConfigError(f"'{section}': unknown key(s) {sorted(unknown)}")
         for key, item in value.items():
-            if section == "quality_gates" and key in ("require_tests", "require_verified_approval",
-                                                      "require_approval_passphrase"):
+            if section in _CHOICES and key in _CHOICES[section]:
+                if item not in _CHOICES[section][key]:
+                    raise ConfigError(f"{section}.{key} must be one of: {', '.join(_CHOICES[section][key])}")
+                out[section][key] = item
+            elif section == "workspace" and key in ("commit_name", "commit_email"):
+                if not isinstance(item, str) or not item.strip() or "\n" in item or len(item) > 200:
+                    raise ConfigError(f"workspace.{key} must be a non-empty single-line string")
+                out[section][key] = item.strip()
+            elif (section, key) in (("workspace", "link"), ("quality_gates", "test_globs")):
+                if not isinstance(item, list) or not all(isinstance(x, str) and x.strip() for x in item):
+                    raise ConfigError(f"{section}.{key} must be a list of non-empty strings")
+                if key == "link":
+                    for rel in item:
+                        parts = rel.replace("\\", "/").split("/")
+                        if rel.startswith(("/", "\\")) or ".." in parts or ":" in rel or parts[0] in (".git", ".agentnexus"):
+                            raise ConfigError(f"workspace.link: {rel!r} must be a relative path inside the project")
+                out[section][key] = [x.strip() for x in item]
+            elif section == "quality_gates" and key in ("require_tests", "require_verified_approval",
+                                                        "require_approval_passphrase",
+                                                        "require_reproduction_for_fixes",
+                                                        "review_when_tests_change"):
                 if not isinstance(item, bool):
                     raise ConfigError(f"quality_gates.{key} must be true or false")
                 out[section][key] = item

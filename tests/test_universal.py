@@ -287,7 +287,7 @@ def test_fallback_only_rewrites_the_orchestrator(installed):
 
 def test_fallback_refuses_user_edited_orchestrator(installed, capsys):
     path = installed / ".claude" / "agents" / "nexus-orchestrator.md"
-    path.write_text(path.read_text(encoding="utf-8") + "\nmy rule\n")
+    path.write_text(path.read_text(encoding="utf-8") + "\nmy rule\n", encoding="utf-8")
     capsys.readouterr()
     assert run("orchestrator", "use", "opus", "--project-dir", installed) == 1
     assert "modified by you" in capsys.readouterr().err

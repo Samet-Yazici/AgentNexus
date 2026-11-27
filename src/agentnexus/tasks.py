@@ -434,6 +434,7 @@ class Board:
         key: str | None = None,
         significant: bool | None = None,
         requires_tests: bool | None = None,
+        kind: str = "change",
     ) -> tuple[Task, bool]:
         """Görev ekler. Aynı `key` ile görev varsa onu döndürür (created=False)."""
         title = title.strip()
@@ -447,6 +448,8 @@ class Board:
                 return existing, False
         if priority not in PRIORITIES:
             raise TaskError(f"invalid priority {priority!r}; expected one of: {', '.join(PRIORITIES)}")
+        if kind not in KINDS:
+            raise TaskError(f"invalid kind {kind!r}; expected one of: {', '.join(KINDS)}")
         deps = list(dict.fromkeys(depends_on or []))
         for dep in deps:
             self.get(dep)
@@ -464,6 +467,7 @@ class Board:
             key=key,
             significant=significant,
             requires_tests=requires_tests,
+            kind=kind,
             created_at=iso(now),
             updated_at=iso(now),
         )
@@ -611,6 +615,77 @@ class Board:
             raise OwnershipError(
                 f"{task.id} is owned by session {task.session}; this session ({session}) cannot change it. "
                 "If that session was interrupted, use 'agentnexus task recover'")
+
+    # --- ajan sahipliği --------------------------------------------------------
+    def current_claim(self, task: Task) -> dict | None:
+        """Görevin GÜNCEL turundaki sahiplik kaydı (önceki turunki sayılmaz)."""
+        claim = task.claim
+        return claim if isinstance(claim, dict) and claim.get("epoch") == task.epoch else None
+
+    def claim(self, task_id: str, *, agent_id: str, agent_type: str | None, session: str | None,
+              now: datetime) -> tuple[Task, bool]:
+        """Görevi bu turda bir YAZAN ajan örneğine bağlar.
+
+        Aynı Claude Code oturumundaki ajanlar oturum kimliğini paylaşır; onları
+        ayıran, hook girdisindeki `agent_id`dir. Bir turda bir görevin tek yazarı
+        olur: ikinci bir ajan örneği `OwnershipError` alır. Yeni tur (düzeltme
+        denemesi, değişiklik isteği, yeniden başlatma) sahipliği serbest bırakır.
+        """
+        task = self.get(task_id)
+        if task.state not in ACTIVE:
+            raise TaskError(f"{task_id} is {task.state}; only an active task can be claimed")
+        if not agent_id:
+            raise TaskError("an agent id is required to claim a task")
+        self._check_owner(task, session)
+        current = self.current_claim(task)
+        if current is not None:
+            if current.get("agent_id") != agent_id:
+                raise OwnershipError(
+                    f"{task.id} is already being worked on by another agent instance in this round "
+                    f"({current.get('agent_type') or 'agent'} {str(current.get('agent_id'))[:8]}); a task has one "
+                    "writer at a time. Stop and report this to the orchestrator")
+            return task, False
+        task.claim = {"agent_id": agent_id[:128], "agent_type": agent_type, "at": iso(now), "epoch": task.epoch}
+        task.updated_at = iso(now)
+        self._touch(task, now)
+        return task, True
+
+    def claimed_by(self, agent_id: str) -> list[Task]:
+        return [t for t in self.active()
+                if (self.current_claim(t) or {}).get("agent_id") == agent_id]
+
+    def set_workspace(self, task_id: str, workspace: dict | None, now: datetime) -> Task:
+        task = self.get(task_id)
+        task.workspace = workspace
+        task.updated_at = iso(now)
+        return task
+
+    def record_baseline(self, task_id: str, evidence: dict, now: datetime) -> dict:
+        """Göreve başlarken (kod değişmeden) koşulan test: düzeltme görevinin "kırmızı" kanıtı.
+
+        Durumu değiştirmez ve düzeltme sınırına sayılmaz.
+        """
+        task = self.get(task_id)
+        entry = dict(evidence)
+        entry.update({"id": self._next_sub_id(task.evidence, "E"), "kind": "baseline", "at": iso(now),
+                      "epoch": task.epoch})
+        entry.setdefault("started_at", entry["at"])
+        task.evidence.append(entry)
+        task.updated_at = iso(now)
+        return entry
+
+    def record_note(self, task_id: str, kind: str, fields: dict, now: datetime) -> dict:
+        """Kapıların okuduğu yardımcı kayıtlar: `integration`, `waiver`."""
+        if kind not in ("integration", "waiver"):
+            raise TaskError(f"unknown record kind {kind!r}")
+        task = self.get(task_id)
+        self._require_open(task)
+        entry = dict(fields)
+        entry.update({"id": self._next_sub_id(task.evidence, "E"), "kind": kind, "at": iso(now),
+                      "epoch": task.epoch})
+        task.evidence.append(entry)
+        task.updated_at = iso(now)
+        return entry
 
     def _touch(self, task: Task, now: datetime) -> None:
         """Her CLI yazımı canlılık kanıtıdır: nabzı tazele."""
@@ -817,7 +892,8 @@ class Board:
         return task
 
     def complete(self, task_id: str, settings: dict, *, session: str | None, now: datetime,
-                 fingerprint: str | None = None, guards_observed: bool | None = None) -> list[gates.GateResult]:
+                 fingerprint: str | None = None, guards_observed: bool | None = None,
+                 changed: list[dict] | None = None) -> list[gates.GateResult]:
         """Kalite kapıları geçerse görevi tamamlar.
 
         `fingerprint`: görevin dosya kapsamının ŞU ANKİ içerik özeti (CLI hesaplar).
@@ -831,7 +907,7 @@ class Board:
         self._check_owner(task, session)
         if not self.deps_completed(task):
             raise TaskError(f"{task_id} has unfinished dependencies")
-        results = gates.evaluate(task, settings, fingerprint, guards_observed)
+        results = gates.evaluate(task, settings, fingerprint, guards_observed, changed)
         if not gates.passed(results):
             raise GateError(task_id, results)
         task.session = None
@@ -873,6 +949,7 @@ class Board:
                                  "note": f"previous attempts archived: {json.dumps(task.attempts)[:1500]}"})
             task.attempts = []
         task.session = None
+        task.claim = None
         self._log(task, PENDING, note, session, now)
         self.refresh(now)
         return task
@@ -890,6 +967,7 @@ class Board:
                 raise TaskError(f"{tid} is {task.state}; only active tasks can be recovered")
             previous = task.session
             task.session = None
+            task.claim = None
             task.heartbeat_at = None
             self._log(task, PENDING, f"recovered after interruption (was {task.state}, session {previous})",
                       session, now)
