@@ -1,5 +1,121 @@
 # Changelog
 
+## 0.3.0 — unreleased (private beta) — Isolation, ownership, performance, platforms
+
+Claude Code remains the only provider. The nine agents and eleven skills stay.
+Design background: `docs/plans/V0.3.0_ARCHITECTURE.md` (this release
+implements its workspace, state, ownership and gate parts; the sandbox-
+protected state store and hook-recorded reviews are **not** implemented).
+
+### Task workspaces and integration
+
+- **One git worktree and branch per task** (`.agentnexus/worktrees/<task>`,
+  branch `agentnexus/<task>`), created from the integrated state when the task
+  begins. Agents no longer write into one shared checkout.
+- **Controlled integration.** A verified task is squash-merged into
+  `agentnexus/integration` as one commit by a dedicated identity
+  (`AgentNexus <agentnexus@users.noreply.invalid>`); if the merged content
+  differs from what was tested, the pinned tests run again on the merged
+  result and a failing merge is undone. Merge conflicts stop with exit code 7;
+  `task sync` brings the integrated work into the task branch for resolution.
+- **Your branch moves only by fast-forward**, either with `agentnexus
+  integrate --apply` or automatically with `integration.apply = auto`.
+  Uncommitted changes are never overwritten: workspaces are created from
+  commits, a task whose files are dirty works in the project directory instead
+  (and says so), and git refuses a fast-forward that would touch local changes.
+- Without a usable git repository (none, no commit, detached HEAD, submodules,
+  LFS, sparse checkout) tasks work in the shared project directory as in
+  v0.2.x; every report names the reason.
+- `init --git` creates a repository (and, in an empty directory only, an empty
+  first commit) so that new projects get workspaces from the start.
+
+### Task state
+
+- **State lives outside the project** by default:
+  `~/.agentnexus/projects/<id>/` with a snapshot and a checksummed append-only
+  journal. Crash at any point is recovered from the journal; a torn or damaged
+  tail is set aside, never deleted.
+- `state show|check|repair|backup|export|migrate|location`. v0.2.x state is
+  validated, backed up and migrated by the first task command; the old files
+  move to `.agentnexus/legacy/`.
+- `state.location = project` keeps the state in `.agentnexus/` (for example
+  under a sandbox that forbids writing to the home directory).
+
+### Ownership
+
+- **One writing agent per task and round.** The claim is bound to Claude
+  Code's `agent_id`, taken from the hook input; a second agent instance is
+  refused. A new round (correction attempt, change request, restart) releases
+  the claim. The journal records which agent ran each command.
+
+### Quality gates
+
+- **scope** — the task branch's actual diff must lie inside the declared
+  files. It sees changes made with shell commands, which the per-call write
+  guard cannot.
+- **reproduction** — bug fixes (`--kind fix`, default for the debugger role)
+  need a failing run of the same test command before the passing one. The
+  baseline run is recorded automatically when the task begins. A non-critical
+  task can record a waiver, shown as `[WARN]`.
+- **review** is also required when a task changes or deletes an existing test
+  file.
+- Evidence is bound to the git tree of the task commit; an unchanged passing
+  run is reused instead of repeated.
+- `task depends <ID>` without arguments is now an error (`--clear` removes
+  dependencies).
+
+### Performance
+
+- **Batched lifecycle**: `task begin` (start the ready batch: workspaces,
+  baseline, packets) and `task finish` (commit, test, gates, integrate,
+  complete) replace six to eight separate orchestrator turns; `brief` gives
+  the orchestrator one compact snapshot, passed in by the entry skill.
+- **Task packets**: the orchestrator's delegation prompt is one line; the
+  specialist reads a generated packet file.
+- Orchestrator: prompt 10.2 KB → 7.1 KB, tools reduced to Agent and Bash,
+  reasoning effort pinned to `medium` (independent of the session's effort),
+  progress notes written by the CLI.
+- **Hook latency** 50 ms → 33 ms per guarded tool call (light entry path that
+  does not load the full CLI).
+- Measured on the same scenarios (single runs, Claude Code 2.1.332; see
+  `AGENTNEXUS_TECHNICAL_HANDOVER.md` for the full table): orchestrator output
+  tokens −68 %, cache-read tokens −59 %, cost −39 %, wall time −31 % on the
+  parallel-modules scenario.
+
+### Enforcement
+
+- Main-session skills carry a narrow guard hook (no user-approval commands, no
+  direct state edits); a skill hook alone no longer counts as "guards
+  observed".
+- Writing agents' shell commands run in their task workspace; their reads are
+  pointed at it; writes to the main checkout are refused with the correct
+  path. Branch switching inside a workspace is refused.
+- Orchestrator commands that consist only of `agentnexus` calls are approved
+  by the guard hook that allow-listed them; nothing else is auto-approved.
+- New `config set` (user only) for `integration.apply`, `workspace.mode`,
+  `workspace.cleanup`.
+
+### Platforms
+
+- GitHub Actions matrix executed and green: Windows Server 2022 / 2025 and
+  Windows 11 ARM64, macOS Intel and Apple Silicon, Ubuntu 22.04 / 24.04 (x64
+  and ARM64), Debian 12 / 13, Fedora; Python 3.10–3.13. The first run found
+  five Windows-only failures, all in the tests (path separators, text
+  encoding, shell quoting), none in the product.
+
+### Removed
+
+- Placeholder provider names (`codex`, `gemini-cli`); other providers are no
+  longer on the roadmap.
+
+### Not in this release
+
+- A state store that sandboxed agents cannot write; review verdicts recorded
+  from the harness instead of being typed by the orchestrator; a recorded
+  strength for user approvals. See ROADMAP.md.
+- Claude Code behaviour on Linux and Windows is unverified: only the CLI, git
+  and file handling were executed there.
+
 ## 0.2.1 — unreleased — Stability, security and release preparation
 
 No new providers and no new agents. This release fixes defects found by a

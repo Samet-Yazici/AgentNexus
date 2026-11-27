@@ -253,6 +253,15 @@ def test_orchestrator_commands_carry_the_callers_identity_and_are_auto_allowed(p
     assert spec["updatedInput"]["description"] == "x"                       # diğer alanlar korunur
     plain = hook(["guard-bash", "orchestrator"], {**data, "tool_input": {"command": "ls"}}, project)
     assert plain.returncode == 0 and rewritten(plain) is None
+    # Başka bir komut içeren çağrı otomatik onaylanmaz: dosya okuma iznini kullanıcı verir.
+    mixed = rewritten(hook(["guard-bash", "orchestrator"],
+                           {**data, "tool_input": {"command": "agentnexus brief; cat ../other/secrets.txt"}}, project))
+    assert mixed["updatedInput"]["command"].endswith("agentnexus brief; cat ../other/secrets.txt")
+    assert "permissionDecision" not in mixed
+    echoed = rewritten(hook(["guard-bash", "orchestrator"],
+                            {**data, "tool_input": {"command": 'agentnexus task finish T-0001; echo "exit=$?"'}},
+                            project))
+    assert echoed["permissionDecision"] == "allow"
     for denied in ("agentnexus integrate --apply", "agentnexus state location project",
                    "agentnexus config set integration.apply auto", "agentnexus workspace prune"):
         out = hook(["guard-bash", "orchestrator"], {**data, "tool_input": {"command": denied}}, project)

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.2.1   | Yes       |
-| 0.2.0   | No (upgrade: unverified approvals and Bash-capable review agents) |
+| 0.3.0   | Yes       |
+| 0.2.x   | No (upgrade: shared working tree, scope checked on declared files only, no per-agent ownership) |
 | 0.1.x   | No        |
 
 ## Reporting a vulnerability
@@ -15,56 +15,96 @@ private vulnerability reporting ("Security" tab → "Report a vulnerability") on
 the project repository once it is published. Include affected version, steps
 to reproduce and impact. We aim to acknowledge reports within 7 days.
 
-## Security boundaries at a glance (v0.2.1)
+## What AgentNexus is not
 
-Ordered from strongest to weakest. "Verified" means observed with Claude Code
-2.1.332; see `docs/CLAUDE-CODE.md` for the experiments.
+AgentNexus coordinates agents and checks their results. **It is not a security
+sandbox and it does not authenticate anything cryptographically.** Read this
+section before relying on any of the boundaries below.
+
+- **Task workspaces (git worktrees) are isolation of work, not of access.** An
+  agent's shell can write outside its workspace: into other workspaces, the
+  main checkout, or anywhere your user account can write.
+- **Task state is not tamper-proof.** It lives outside the project
+  (`~/.agentnexus/projects/<id>/`), which protects it from `git clean`, from
+  being duplicated into worktrees and from accidental edits — not from a
+  process with an unrestricted shell. The journal's checksum chain detects
+  corruption and careless edits; it is not a signature.
+- **On native Windows there is no stronger option**: Claude Code's sandbox is
+  not available there, so every protection is advisory.
+- With Claude Code's sandbox enabled (macOS, Linux, WSL2) agent shells are
+  confined to the project directory. Because AgentNexus state is outside the
+  project, the sandbox profile printed by `agentnexus sandbox-settings`
+  explicitly allows writing to this project's state directory — otherwise the
+  `agentnexus` command could not record anything. That keeps the state
+  writable for agents too. A state store that sandboxed agents cannot write
+  (changes executed by the hook process instead) is designed
+  (`docs/plans/V0.3.0_ARCHITECTURE.md` §7.3) but **not implemented**.
+
+## Security boundaries at a glance (v0.3.0)
+
+Ordered from strongest to weakest. "Verified live" means observed with Claude
+Code 2.1.332 on macOS; see `docs/CLAUDE-CODE.md`.
 
 | Boundary | Enforced by | Strength | Known gap |
 |---|---|---|---|
 | Review agents cannot change anything | `nexus-reviewer`, `nexus-security`, `nexus-researcher` have no Bash/Write/Edit tools | Claude Code withholds the tool. Verified live. | None known inside Claude Code. |
-| Installer never touches foreign files | Namespace check, manifest hashes, symlink refusal | Deterministic, tested | — |
-| Task rules (states, dependencies, gates, limits) | `agentnexus` CLI | Deterministic for everything done **through the CLI** | A process with your file permissions can edit `.agentnexus/tasks.json` directly. |
-| Evidence is about the current code | Round counter + content fingerprint of the task's files, checked at completion | Deterministic; independent of what agents report | Only the *declared* scope is fingerprinted; none is taken for a whole-project scope above 5,000 files / 200 MB. |
-| Critical approval is genuine | Transcript verification bound 1:1 to the approving tool call (model, agent, project, time); interactive-only user approval with process-ancestry check | Prevents silent, accidental and replayed approvals | Transcript files and `tasks.json` can be forged by a local process with an unrestricted shell; a process that detaches from Claude Code and drives a pseudo-terminal can imitate the user. Not cryptographic. |
-| Orchestrator does not do the work | No Write/Edit tools + Bash allowlist hook (own project only, orchestration subcommands only, no command after `--`) | Allowlist, fail closed. Verified live with `--agents`, including the bypasses found in review. | Hook must be running (see below). |
-| Writers stay in their task's files | `guard-write` hook on Write/Edit; `.agentnexus` state, `.claude/`, `.git/` always protected | Enforced for the Write/Edit tools. Verified live with `--agents`. | **Bash is not confined to the scope.** No scope enforcement when no task is running. |
-| A task belongs to one session | Session ownership checks in the CLI | Deterministic across sessions | Agents inside one Claude Code session share a session id and cannot be told apart. |
-| Writers do not run destructive commands | `guard-bash writer` denylist | Catches known patterns only | A denylist: `python -c`, scripts and uncommon commands pass. **Not a sandbox.** |
+| Installer never touches foreign files | Namespace check, manifest hashes, symlink refusal | Deterministic, tested; verified on a real `~/.claude` (492 files, only AgentNexus' own changed) | — |
+| Your uncommitted work is never overwritten | Workspaces are created from commits; tasks whose files are dirty fall back to the project directory; your branch moves only by `git merge --ff-only` | Deterministic; git itself refuses a fast-forward that would overwrite local changes | Shared-directory tasks edit your working tree directly, as in v0.2.x. |
+| Out-of-scope changes do not reach the result | Scope gate on the task branch's **actual diff** at completion | Deterministic; sees shell-made changes | Task workspaces only. Files written *outside* the workspace are not seen. |
+| Evidence is about the reviewed content | Evidence stores the git tree of the task commit (or a hash of the declared files without a workspace) | Deterministic | Ignored and cache files are not part of the tree. |
+| A fix was really broken before | Reproduction gate: failing run of the same command before the passing one | Deterministic | Shows that *a* test failed, not that it tested the reported bug. Non-critical tasks can record a waiver (visible as `[WARN]`). |
+| Weakened tests are looked at | Changing or deleting an existing test file makes independent review mandatory | Detection deterministic | The judgement is the reviewer's. |
+| One writing agent per task and round | Claim bound to Claude Code's `agent_id` (from hook input) + git refuses to check out one branch in two worktrees | Enforced on Write/Edit and on workspace selection. Verified live. | Needs guard hooks; an agent's shell can still write into another workspace. |
+| Task rules (states, dependencies, gates, limits) | `agentnexus` CLI | Deterministic for everything done **through the CLI** | State files can be edited directly by a process with your permissions. |
+| Critical approval is genuine | Transcript verification bound 1:1 to the approving tool call; interactive-only user approval with process-ancestry check and optional passphrase | Prevents silent, accidental and replayed approvals | Transcripts and state can be forged by a local process; terminal presence is not authentication. |
+| Orchestrator does not do the work | Tools: Agent and Bash only; Bash allowlist hook (own project, orchestration subcommands, no command after `--`) | Allowlist, fail closed. Verified live. | Hook must be running (below). |
+| Writers stay in their task's files | `guard-write` on Write/Edit (workspace, declared files; state, `.claude/`, `.git/` always protected) | Enforced for Write/Edit. Verified live. | **Bash is not confined.** |
+| Writers do not run destructive commands | `guard-bash writer` denylist | Known patterns only | A denylist. **Not a sandbox.** |
+| Main-session skills do not bypass AgentNexus | Skill-scoped guard: no user-approval commands, no direct state edits, no identity variables | Narrow on purpose (it must not block what you ask for yourself). Verified live. | Skill hooks are dropped when a session is resumed. |
 
 **When do the guard hooks run?** Verified on Claude Code 2.1.332: for a
-user-scope installation they run in `claude -p`, in interactive sessions and in
-nested subagents; they run for agents passed with `--agents`; they do **not**
-run for project-level agent files in `claude -p`. If `agentnexus` is not on
-`PATH` the hook command fails and Claude Code continues.
+user-scope installation in `claude -p`, in interactive sessions and in nested
+subagents; for agents passed with `--agents`; for skill-scoped hooks in the
+main session. They do **not** run for project-level agent files in
+`claude -p`. If `agentnexus` is not on `PATH` the hook command fails and Claude
+Code continues.
 
-**Guards off is never silent.** Each guard call leaves a per-session trace.
-At completion the *enforcement* gate reports when no guard ran for the task's
-session, and for critical tasks (`quality_gates.enforce_guards_for`) it fails
-closed: the task completes only with your own approval.
+**Guards off is never silent.** Each guard call leaves a per-session,
+per-agent trace. The *enforcement* gate reports when no **agent** guard ran for
+a task's session (a main-session skill hook alone does not count), and for
+critical tasks it fails closed: the task completes only with your approval.
 
-**Bash is not isolated by AgentNexus.** The Write/Edit guard is not
-file-system isolation: an agent's Bash can write anywhere in the project,
-including `.agentnexus/tasks.json`. Claude Code's own sandbox (tested) confines
-Bash to the project and protects paths you list, but cannot express per-task
-scopes and cannot protect `.agentnexus` state without breaking the `agentnexus`
-command. `agentnexus sandbox-settings` prints a recommended session profile;
-AgentNexus never edits your settings, and the sandbox is not available on
-native Windows.
+**What the hooks change in your permission flow.** The orchestrator's commands
+that consist only of `agentnexus …` calls are approved by the hook itself (they
+passed its allowlist), so orchestration does not stop for permission prompts.
+Nothing else is auto-approved: commands of writing agents are rewritten to run
+in their task workspace and then follow your normal permission settings.
 
 **User approval is not authentication** unless you set an approval passphrase
-(`agentnexus approval set-passphrase`); see docs/CLAUDE-CODE.md for the exact
-trust boundary.
+(`agentnexus approval set-passphrase`), and even then it is only as strong as
+the protection of your home directory.
 
 ## Security design
 
 AgentNexus writes files into your AI tool's configuration directory, so it is
 built to be conservative:
 
-- **Scope of writes.** Only `agents/nexus-*.md`, `skills/nexus-*/SKILL.md` and
-  `agentnexus/manifest.json` inside the target directory, plus files under
-  `.agentnexus/` inside a project (`config.json`, `memory/`, `tasks.json`,
-  `tasks.lock`, `metrics.jsonl`). The task store refuses symlinked paths.
+- **Scope of writes.** Only `agents/nexus-*.md`, `skills/nexus*/SKILL.md` and
+  `agentnexus/manifest.json` inside the Claude Code directory; files under
+  `.agentnexus/` inside a project (`config.json`, `memory/`, `packets/`,
+  `reviews/`, `worktrees/`); the project's state directory under
+  `~/.agentnexus/projects/`; and, in the project's git repository, branches
+  named `agentnexus/*` and their worktrees.
+- **Git.** AgentNexus commits only on `agentnexus/*` branches, with its own
+  identity, with your git hooks, commit signing and fsmonitor disabled for
+  those commands. It never rewrites history, never deletes branches and never
+  pushes. Your branch is changed only by `git merge --ff-only`, either when you
+  run `agentnexus integrate --apply` or automatically when you set
+  `integration.apply` to `auto`. It never creates a commit from your files:
+  `init --git` commits only in an otherwise empty directory.
+- **State durability.** Every change is appended to a checksummed journal
+  (fsync) before the snapshot is replaced; a torn or corrupt tail is set
+  aside, never deleted; `agentnexus state check|repair|backup` are explicit.
 - **No overwrites.** Existing files not created by AgentNexus are never
   modified. Files created by AgentNexus and later edited by the user are never
   overwritten or deleted.
@@ -83,7 +123,7 @@ built to be conservative:
   its own process group with a timeout (the whole tree is killed on timeout).
   When `quality_gates.test_command` is set, it runs only that command and
   refuses any other — pin it. It stores the exit code, duration, parsed failing
-  test ids and the last 20 lines of output in `tasks.json`. Common secret
+  test ids and the last 20 lines of output in the task state. Common secret
   shapes (API keys, tokens, `password=`, bearer headers, private keys, URL
   credentials, JWTs) are masked in that stored tail; this is best effort, so
   avoid printing secrets in tests. The command line itself is stored unmasked. Skills do not declare `allowed-tools`, so every
@@ -108,7 +148,8 @@ built to be conservative:
   `agentnexus orchestrator use … --live-check` run `claude -p` with a fixed
   one-word prompt in an empty temporary directory, without session
   persistence. They use your account's usage and never run unless asked.
-- **Project isolation.** Each project's memory lives in its own `.agentnexus/`.
+- **Project isolation.** Each project's memory lives in its own `.agentnexus/`
+  and its task state in its own directory, keyed by the project's path.
   Project discovery never treats your home directory as a project root, and
   metrics from a session that worked in another directory are not imported.
 - **No permission changes.** AgentNexus never edits Claude Code permission

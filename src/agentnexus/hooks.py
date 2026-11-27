@@ -321,13 +321,18 @@ def _hook_guard_bash(role: str) -> int:
             _L.check_bash(role, command, cwd, root)
             agent_id = data.get("agent_id")
             if isinstance(agent_id, str) and agent_id and "agentnexus" in command:
-                # Kimlik hook girdisinden gelir; CLI günlüğe "kim yaptı"yı böyle yazar. Komut izin
-                # listesinden geçti: ayrıca onay istemeden çalışır.
+                # Kimlik hook girdisinden gelir; CLI günlüğe "kim yaptı"yı böyle yazar.
                 import shlex
+
+                from agentnexus.guards import _segments
                 prefix = f"export AGENTNEXUS_AGENT_ID={shlex.quote(agent_id)}"
                 if isinstance(data.get("agent_type"), str):
                     prefix += f" AGENTNEXUS_AGENT_TYPE={shlex.quote(data['agent_type'])}"
-                _hook_json({**tool_input, "command": f"{prefix}; {command}"}, allow=True)
+                # Yalnız `agentnexus` (ve zararsız `echo`/`true`) içeren komut ayrıca onay istemeden
+                # çalışır. İçinde `cat`, `git` gibi başka bir komut varsa kullanıcının normal izin
+                # akışı korunur: hook, dosya okuma iznini kullanıcı yerine vermez.
+                only_cli = all(words[0] in ("agentnexus", "echo", "true") for words in _segments(command))
+                _hook_json({**tool_input, "command": f"{prefix}; {command}"}, allow=only_cli)
             return EXIT_OK
         # Yazan ajan: önce genel yasaklar, sonra (varsa) görev çalışma alanı.
         task = None
