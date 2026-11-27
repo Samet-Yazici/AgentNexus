@@ -625,6 +625,7 @@ def test_review_packet_for_read_only_reviewers(proj, capsys):
     subprocess.run(["git", "init", "-q", "."], cwd=proj, check=True)
     subprocess.run([*git, "add", "src"], cwd=proj, check=True)
     subprocess.run([*git, "commit", "-qm", "init"], cwd=proj, check=True)
+    run("config", "set", "workspace.mode", "shared", "--project-dir", p)   # ortak ağaç paketi (worktree: test_workspace)
     run("task", "add", "feature", "--agent", "developer", "--files", "src", "--description", "must return 2",
         "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p)
@@ -635,7 +636,7 @@ def test_review_packet_for_read_only_reviewers(proj, capsys):
     packet = (proj / ".agentnexus" / "reviews" / "T-0001.md").read_text(encoding="utf-8")
     assert data["packet"].endswith("T-0001.md")
     assert "must return 2" in packet and "+VALUE = 2" in packet and "?? src/new.py" in packet
-    assert "exit 0" in packet and "Scope fingerprint:" in packet
+    assert "exit 0" in packet and "Content reviewed:" in packet and "hash of the declared files" in packet
     # Paket AgentNexus durum alanında durur: ajanlar Write ile değiştiremez.
     with pytest.raises(Denied):
         check_write(".agentnexus/reviews/T-0001.md", proj, proj, [""])

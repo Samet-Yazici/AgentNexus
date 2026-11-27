@@ -31,6 +31,15 @@ from pathlib import Path
 from agentnexus import state
 from agentnexus.memory import MEMORY_DIRNAME
 
+# Test ve derleme araçlarının ürettiği, commit'lenmemesi gereken önbellekler. Proje
+# bunları `.gitignore` ile zaten yok sayıyorsa etkisizdir; saymıyorsa (ör. ajanların
+# sıfırdan kurduğu proje) görev commit'lerine ve "değişti mi?" denetimine girmezler.
+ARTIFACT_GLOBS: tuple[str, ...] = (
+    "**/__pycache__/**", "**/*.pyc", "**/*.pyo", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**",
+    "**/.tox/**", "**/.nox/**", "**/.coverage", "**/.coverage.*", "**/htmlcov/**", "**/*.egg-info/**",
+    "**/node_modules/**", "**/.DS_Store", "**/Thumbs.db", "**/.gradle/**", "**/.venv/**",
+)
+
 BRANCH_PREFIX = "agentnexus/"
 INTEGRATION_BRANCH = BRANCH_PREFIX + "integration"
 INTEGRATION_DIRNAME = "_integration"
@@ -103,6 +112,17 @@ def _same_path(a: Path, b: Path) -> bool:
 
 # --- uygunluk -----------------------------------------------------------------
 
+def content_pathspec(settings: dict | None = None, scopes: list[str] | None = None) -> list[str]:
+    """Görev içeriği sayılan yollar: kapsam(lar) − AgentNexus dizini − önbellekler − bağlanan yollar."""
+    specs = ["--", *[s or "." for s in (scopes or [""])], f":(exclude){MEMORY_DIRNAME}"]
+    ws = (settings or {}).get("workspace") or {}
+    for pattern in (*ARTIFACT_GLOBS, *(ws.get("exclude") or [])):
+        specs.append(f":(exclude,glob){pattern}")
+    for rel in ws.get("link") or []:
+        specs.append(f":(exclude){rel}")
+    return specs
+
+
 def unsupported_reason(root: Path) -> str | None:
     """Bu projede görev worktree'leri kullanılamıyorsa nedenini döndürür (None: kullanılabilir)."""
     if not available():
@@ -136,11 +156,10 @@ def current_branch(root: Path) -> str | None:
     return out.stdout.strip() or None if out.returncode == 0 else None
 
 
-def dirty_paths(root: Path, scopes: list[str] | None = None) -> list[str]:
-    """Ana çalışma ağacında (verilen kapsamlarda) commit'lenmemiş yollar; `.agentnexus/` hariç."""
-    specs = [s or "." for s in (scopes or [""])]
-    out = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", *specs,
-              f":(exclude){MEMORY_DIRNAME}")
+def dirty_paths(root: Path, scopes: list[str] | None = None, settings: dict | None = None) -> list[str]:
+    """Çalışma ağacında (verilen kapsamlarda) commit'lenmemiş yollar; `.agentnexus/` ve önbellekler hariç."""
+    out = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+              *content_pathspec(settings, scopes))
     paths: list[str] = []
     entries = out.stdout.split("\0")
     i = 0
@@ -321,16 +340,14 @@ def create_task_workspace(root: Path, task_id: str, base: str, settings: dict | 
             "head": _rev(path, "HEAD"), "links": links}
 
 
-def is_clean(workspace: Path) -> bool:
-    return not git(workspace, "status", "--porcelain=v1", "--untracked-files=all").stdout.strip()
+def is_clean(workspace: Path, settings: dict | None = None) -> bool:
+    """Commit'lenmemiş GÖREV içeriği yok mu? (test önbellekleri içerik sayılmaz)"""
+    return not dirty_paths(workspace, None, settings)
 
 
 def checkpoint(workspace: Path, message: str, settings: dict | None = None) -> dict:
     """Çalışma alanındaki değişiklikleri görev dalına commit eder (değişiklik yoksa commit atmaz)."""
-    excludes = [f":(exclude){MEMORY_DIRNAME}"]
-    for rel in ((settings or {}).get("workspace") or {}).get("link") or []:
-        excludes.append(f":(exclude){rel}")
-    git(workspace, "add", "-A", "--", ".", *excludes)
+    git(workspace, "add", "-A", *content_pathspec(settings))
     committed = git(workspace, "diff", "--cached", "--quiet", check=False).returncode != 0
     if committed:
         git(workspace, "commit", "-q", "--no-verify", "-m", message, settings=settings)
@@ -346,6 +363,14 @@ def changed_paths(root: Path, base: str, commit: str) -> list[str]:
     out = git(root, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
               f"{base}...{commit}")
     return [p for p in out.stdout.split("\0") if p]
+
+
+def changed_entries(root: Path, base: str, commit: str) -> list[dict]:
+    """`changed_paths` gibi, ama durumla: [{path, status}] — A eklendi, M değişti, D silindi."""
+    out = git(root, "diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+              f"{base}...{commit}")
+    fields = [f for f in out.stdout.split("\0") if f]
+    return [{"status": fields[i][:1], "path": fields[i + 1]} for i in range(0, len(fields) - 1, 2)]
 
 
 def diff_text(root: Path, base: str, commit: str, limit: int) -> str:

@@ -38,6 +38,9 @@ _ORCH_AGENTNEXUS = {
     "task": None,  # alt komut ayrıca denetlenir
     "memory": frozenset({"append"}),
     "status": None, "doctor": None, "detect": None, "agents-json": None, "--version": None,
+    "brief": None, "integrate": None,          # `integrate --apply` ayrıca reddedilir
+    "workspace": frozenset({"list"}),
+    "state": frozenset({"show", "check"}),
     "metrics": frozenset({"summary", "invocation"}),
     "orchestrator": frozenset({"status"}),
     "models": frozenset({"check"}),
@@ -71,10 +74,16 @@ _DESTRUCTIVE = (
      "git configuration that makes git run other programs"),
 )
 _USER_ONLY_CLI = re.compile(r"\bagentnexus(?:\.exe)?\b.*\b(?:task\s+approve|approval\s|config\s+test-command|"
-                            r"orchestrator\s+(?:use|fallback|restore)|uninstall|install)\b")
+                            r"config\s+set|orchestrator\s+(?:use|fallback|restore)|uninstall|install|"
+                            r"integrate\s+.*--apply|state\s+(?:location|repair|migrate)|workspace\s+prune)")
+# Ajan kimliği hook girdisinden gelir; bir ajanın bu değişkenleri kendisi vermesi kimlik taklididir.
+_IDENTITY_ENV = re.compile(r"AGENTNEXUS_(?:AGENT_ID|AGENT_TYPE|SESSION|STATE|STATE_DIR|USER_DIR)\b")
+_BRANCH_SWITCH = re.compile(r"^git\s+(?:-C\s+\S+\s+)?(?:switch\b|worktree\b|checkout\s+(?!--)(?:-[bB]\s+)?[A-Za-z0-9_./-]+\s*$)")
 _GIT_INTERNALS = re.compile(r"(?:^|[\s/\\'\"=])\.git[/\\](?:hooks|config|info)\b", re.I)
 _PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python[0-9.]*)\b")
-_STATE_PATH = re.compile(r"\.agentnexus[/\\](?:tasks\.json|tasks\.lock|config\.json|metrics\.jsonl)", re.I)
+_STATE_PATH = re.compile(r"\.agentnexus[/\\](?:projects[/\\][^/\\\s]+[/\\])?(?:tasks\.json|tasks\.lock|"
+                         r"config\.json|metrics\.jsonl|journal[^/\\\s]*\.jsonl|guard-state\.json|approval\.json)",
+                         re.I)
 _CLAUDE_CONFIG_PATH = re.compile(r"(?:^|[\s/\\'\"=])\.claude[/\\](?:settings[^\s/\\]*\.json|agents|skills|commands|hooks)", re.I)
 
 
@@ -187,6 +196,9 @@ def _check_orchestrator_agentnexus(words: list[str], cwd: Path | None, project_r
         raise Denied(f"'agentnexus {top} {sub}'.strip() is reserved for the user".replace("'.strip()", "'"))
     if top == "task" and sub in _ORCH_TASK_DENIED:
         raise Denied("'agentnexus task approve' records the USER's approval and can only be run by the user")
+    if top == "integrate" and "--apply" in args:
+        raise Denied("'agentnexus integrate --apply' updates the USER's branch and is the user's decision; report "
+                     "that integrated work is waiting instead")
     if top == "models" and "--live" in args:
         raise Denied("live model probes spend the user's quota; ask the user to run them")
 
@@ -217,14 +229,22 @@ def check_orchestrator_bash(command: str, cwd: Path | None = None, project_root:
                      "read-only commands. Delegate this work to a specialist agent.")
 
 
-def check_writer_bash(command: str) -> None:
-    """Yazan ajanlar: bilinen yıkıcı / yayımlayan komutlar ve durum dosyası kurcalama reddedilir."""
+def check_writer_bash(command: str, in_workspace: bool = False) -> None:
+    """Yazan ajanlar: bilinen yıkıcı / yayımlayan komutlar ve durum dosyası kurcalama reddedilir.
+
+    `in_workspace`: ajan bir görev worktree'sinde çalışıyorsa dal değiştirmek ve
+    worktree yönetmek de reddedilir (görev dalı ile çalışma alanı birbirine bağlıdır).
+    """
     flat = " ".join(command.split())
     if _PIPE_TO_SHELL.search(flat) and re.search(r"\b(?:curl|wget)\b", flat):
         raise Denied("piping a download into a shell is not allowed")
     if _USER_ONLY_CLI.search(flat):
         raise Denied("this agentnexus command belongs to the user (approval, test-command pinning, "
-                     "orchestrator model, installation); agents must not run it — ask the user")
+                     "orchestrator model, installation, applying integrated work, moving state); agents must "
+                     "not run it — ask the user")
+    if _IDENTITY_ENV.search(flat):
+        raise Denied("AGENTNEXUS_* identity and state variables are set by AgentNexus; agents must not set or "
+                     "override them")
     pieces = re.split(r"\s*(?:&&|\|\||;|\|)\s*", flat)
     for piece in pieces:
         piece = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+", "", piece.strip())
@@ -232,6 +252,9 @@ def check_writer_bash(command: str) -> None:
             if pattern.search(piece):
                 raise Denied(f"blocked: {reason}. If the user explicitly asked for this, they must run it "
                              "themselves.")
+        if in_workspace and _BRANCH_SWITCH.search(piece):
+            raise Denied("do not switch branches or manage worktrees: each task has its own branch and "
+                         "workspace, prepared by AgentNexus")
         first = piece.split(" ", 1)[0] if piece else ""
         # `echo x > dosya` gibi: ilk sözcük zararsız olsa da yönlendirme yazmadır.
         reads_only = (first in _READ_COMMANDS or first == "agentnexus") and ">" not in piece
@@ -245,11 +268,39 @@ def check_writer_bash(command: str) -> None:
                          "by AgentNexus agents")
 
 
-def check_bash(role: str, command: str, cwd: Path | None = None, project_root: Path | None = None) -> None:
+_SESSION_USER_ONLY = re.compile(r"\bagentnexus(?:\.exe)?\b.*\b(?:task\s+approve|approval\s+(?:set-passphrase|clear)|"
+                                r"state\s+location)\b")
+
+
+def check_session_bash(command: str) -> None:
+    """Ana oturum (AgentNexus becerisi çalışırken): yalnız AgentNexus'un kendi bütünlüğünü korur.
+
+    Kullanıcının ana oturumda açıkça istediği işleri (commit, push, kurulum…)
+    engellemez; yalnız (1) kullanıcının KENDİ terminalinde vermesi gereken onayları,
+    (2) durum dosyalarına doğrudan yazmayı, (3) kimlik değişkeni taklidini reddeder.
+    """
+    flat = " ".join(command.split())
+    if _SESSION_USER_ONLY.search(flat):
+        raise Denied("this command records the USER's own decision (approval, passphrase, state location) and "
+                     "must be run by the user in their own terminal, outside Claude Code")
+    if _IDENTITY_ENV.search(flat):
+        raise Denied("AGENTNEXUS_* identity and state variables are set by AgentNexus; do not set or override them")
+    for piece in re.split(r"\s*(?:&&|\|\||;|\|)\s*", flat):
+        first = piece.strip().split(" ", 1)[0] if piece.strip() else ""
+        reads_only = (first in _READ_COMMANDS or first == "agentnexus") and ">" not in piece
+        if _STATE_PATH.search(piece) and not reads_only:
+            raise Denied("AgentNexus state files are managed by the 'agentnexus' command; do not modify them "
+                         "directly")
+
+
+def check_bash(role: str, command: str, cwd: Path | None = None, project_root: Path | None = None,
+               in_workspace: bool = False) -> None:
     if role == "orchestrator":
         check_orchestrator_bash(command, cwd, project_root)
+    elif role == "session":
+        check_session_bash(command)
     else:
-        check_writer_bash(command)
+        check_writer_bash(command, in_workspace)
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -293,8 +344,14 @@ def _protected_reason(keys: list[str]) -> str | None:
     return None
 
 
-def check_write(file_path: str, cwd: Path, project_root: Path | None, active_scopes: list[str] | None) -> None:
+def check_write(file_path: str, cwd: Path, project_root: Path | None, active_scopes: list[str] | None,
+                workspace_root: Path | None = None) -> None:
     """Write/Edit hedefi için dosya düzeyi denetim.
+
+    `workspace_root`: hedef bir görev çalışma alanının (worktree) içindeyse o
+    dizin. Korumalar ve kapsam o zaman çalışma alanına GÖRE uygulanır
+    (`<proje>/.agentnexus/worktrees/<görev>/` öneki korunan yol sayılmaz, ama
+    çalışma alanının içindeki `.git`, `.claude`, `.agentnexus` yine korunur).
 
     `active_scopes`: aktif yazan görevlerin normalleştirilmiş kapsamlarının
     birleşimi (boş dize = tüm proje); aktif görev yoksa None (kapsam zorlanmaz).
@@ -304,12 +361,22 @@ def check_write(file_path: str, cwd: Path, project_root: Path | None, active_sco
     """
     raw = Path(file_path)
     target = (raw if raw.is_absolute() else Path(cwd) / raw).resolve()
-    keys = [_key(p) for p in target.parts]
-    reason = _protected_reason(keys)
-    if reason:
-        raise Denied(reason)
-    if _K_MEMORY_DIR in keys:
-        return  # .agentnexus/memory/*.md notu: görev kapsamından bağımsız olarak yazılabilir
+    if workspace_root is not None and _inside(target, workspace_root.resolve()):
+        project_root = workspace_root
+        keys = [_key(p) for p in target.relative_to(workspace_root.resolve()).parts]
+        reason = _protected_reason(keys)
+        if reason:
+            raise Denied(reason)
+        if _K_MEMORY_DIR in keys:
+            raise Denied("project memory notes live in the main project's .agentnexus/memory, not in a task "
+                         "workspace")
+    else:
+        keys = [_key(p) for p in target.parts]
+        reason = _protected_reason(keys)
+        if reason:
+            raise Denied(reason)
+        if _K_MEMORY_DIR in keys:
+            return  # .agentnexus/memory/*.md notu: görev kapsamından bağımsız olarak yazılabilir
     if project_root is None:
         return  # AgentNexus projesi değil: kapsam zorlanacak bir şey yok
     root = project_root.resolve()

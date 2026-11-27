@@ -9,9 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  # NOTE: this matrix is DEFINED but has never executed for v0.2.1 — the repository has not been
-  # pushed. Platform support is only claimed for platforms where this workflow has actually passed
-  # (see docs/PLATFORMS.md).
+  # Platform support is claimed only for platforms where this workflow has actually passed
+  # (see docs/PLATFORMS.md). Live Claude Code tests are never run here: they need an account.
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
@@ -83,6 +82,23 @@ jobs:
           agentnexus sandbox-settings --project-dir "$tmp/proj" | python -c "import json,sys; assert json.load(sys.stdin)['sandbox']['enabled']"
           echo '{"cwd": "'"$tmp/proj"'", "tool_input": {"command": "touch x"}}' | agentnexus hook guard-bash orchestrator && exit 1 || test $? -eq 2   # must be blocked (exit 2)
           echo '{"cwd": "'"$tmp/proj"'", "tool_input": {"file_path": ".agentnexus/tasks.json"}}' | agentnexus hook guard-write && exit 1 || test $? -eq 2                # must be blocked (exit 2)
+          agentnexus state show --project-dir "$tmp/proj"
+          agentnexus state check --project-dir "$tmp/proj"
+          agentnexus state backup --project-dir "$tmp/proj"
+          agentnexus brief --project-dir "$tmp/proj"
+          # Task workspaces: a repository created by AgentNexus, one worktree per task, integration, apply.
+          agentnexus init --project-dir "$tmp/repo" --git
+          agentnexus config test-command --project-dir "$tmp/repo" -- python -c "print('ok')"
+          agentnexus task add "feature" --project-dir "$tmp/repo" --files feature.txt
+          agentnexus task add "other" --project-dir "$tmp/repo" --files other.txt
+          agentnexus task begin --project-dir "$tmp/repo" --session ci
+          echo hello > "$tmp/repo/.agentnexus/worktrees/T-0001/feature.txt"
+          echo world > "$tmp/repo/.agentnexus/worktrees/T-0002/other.txt"
+          agentnexus task finish T-0001 T-0002 --project-dir "$tmp/repo" --session ci
+          test -f "$tmp/repo/feature.txt" && test -f "$tmp/repo/other.txt"   # applied by fast-forward
+          agentnexus workspace list --project-dir "$tmp/repo"
+          agentnexus integrate --project-dir "$tmp/repo"
+          agentnexus state check --project-dir "$tmp/repo"
           agentnexus uninstall --scope project --project-dir "$tmp/proj"
           agentnexus uninstall --claude-dir "$tmp/claude" --project-dir "$tmp/proj"
           test ! -e "$tmp/claude/agentnexus/manifest.json"

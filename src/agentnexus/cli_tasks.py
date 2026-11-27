@@ -33,7 +33,7 @@ from agentnexus.tasks import (
 from agentnexus.verify import VerifyError, run_verification
 
 # 2 argparse kullanım hatasıdır; dosya çakışması ondan ayrı tutulur.
-EXIT_OK, EXIT_ERROR, EXIT_GATE, EXIT_LIMIT, EXIT_TESTS_FAILED, EXIT_CONFLICT = 0, 1, 3, 4, 5, 6
+EXIT_OK, EXIT_ERROR, EXIT_GATE, EXIT_LIMIT, EXIT_TESTS_FAILED, EXIT_CONFLICT, EXIT_INTEGRATION = 0, 1, 3, 4, 5, 6, 7
 
 BOARD_RELPATH = f"{MEMORY_DIRNAME}/memory/task-board.md"
 SESSION_ENV = ("AGENTNEXUS_SESSION", "CLAUDE_CODE_SESSION_ID")
@@ -77,6 +77,9 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     g = p.add_mutually_exclusive_group()
     g.add_argument("--tests", dest="requires_tests", action="store_true", default=None)
     g.add_argument("--no-tests", dest="requires_tests", action="store_false")
+    p.add_argument("--kind", choices=("change", "fix"), default=None,
+                   help="fix = bug fix: completion needs a failing run recorded before the passing one "
+                        "(default: fix for the debugger role, otherwise change)")
 
     p = common(tsub.add_parser("list", help="list tasks"))
     p.add_argument("--state", choices=STATES, action="append", default=[])
@@ -90,8 +93,29 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
 
     common(tsub.add_parser("graph", help="dependency order and parallel waves"))
 
-    p = common(tsub.add_parser("start", help="claim a pending task (refuses duplicates and file conflicts)"))
+    p = common(tsub.add_parser("start", help="start one pending task (refuses duplicates and file conflicts)"))
     p.add_argument("task_id")
+
+    p = common(tsub.add_parser("begin", help="start tasks in one call: workspace, baseline run for fixes, task "
+                                             "packet. Without ids: the conflict-free ready batch"))
+    p.add_argument("task_ids", nargs="*")
+    p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--timeout", type=float, default=1200.0)
+
+    p = common(tsub.add_parser("finish", help="finish tasks in one call: commit, test (if needed), gates, "
+                                              "integration, completion"))
+    p.add_argument("task_ids", nargs="+")
+    p.add_argument("--timeout", type=float, default=1200.0)
+
+    p = common(tsub.add_parser("sync", help="merge the integrated work into a task's branch (to resolve a "
+                                            "conflict)"), json_flag=False)
+    p.add_argument("task_id")
+
+    p = common(tsub.add_parser("waive", help="record why a requirement does not apply to a task"))
+    p.add_argument("task_id")
+    p.add_argument("--reproduction", action="store_true", required=True,
+                   help="the bug cannot be reproduced by a failing test")
+    p.add_argument("--reason", required=True)
 
     p = common(tsub.add_parser("move", help="change task state (not to completed)"))
     p.add_argument("task_id")
@@ -105,6 +129,7 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     p = common(tsub.add_parser("depends", help="replace a task's dependencies (cycle-checked)"))
     p.add_argument("task_id")
     p.add_argument("depends_on", nargs="*")
+    p.add_argument("--clear", action="store_true", help="remove all dependencies (required to pass none)")
 
     p = common(tsub.add_parser("verify", help="run the test command and record executed evidence"))
     p.add_argument("task_id")
@@ -300,11 +325,13 @@ def _guards_observed(project_dir: Path, task: Task) -> bool:
 
 
 def _fingerprint(project_dir: Path, task: Task) -> str | None:
-    from agentnexus.fingerprint import scope_fingerprint
-    try:
-        return scope_fingerprint(Path(project_dir), task.write_scopes())
-    except (TaskError, OSError):
-        return None
+    from agentnexus.cli_flow import fingerprint
+    return fingerprint(Path(project_dir), task)
+
+
+def _changed(project_dir: Path, task: Task) -> list[dict] | None:
+    from agentnexus.cli_flow import changed
+    return changed(Path(project_dir), task)
 
 
 def _dispatch(args: argparse.Namespace) -> int:
@@ -320,6 +347,15 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if cmd == "verify":
         return _verify(args, store, session)
+    if cmd in ("begin", "finish", "sync", "start", "complete"):
+        from agentnexus import cli_flow
+        if cmd == "begin":
+            return cli_flow.begin(args, store, session)
+        if cmd == "sync":
+            return cli_flow.sync(args, store)
+        if cmd == "start":
+            return _start(args, store, session)
+        return cli_flow.finish(args, store, session, run_tests=(cmd == "finish"))
     if cmd == "packet":
         from agentnexus.cli_runtime import write_review_packet
         task = store.load().get(args.task_id)
@@ -329,10 +365,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         return EXIT_OK
     if cmd == "approve":
         return _approve(args, store)
-    if cmd in ("complete", "verify-approval"):
+    if cmd == "verify-approval":
         # Onay doğrulaması ayrı işlemde: kapı reddetse bile doğrulama sonucu kalıcı olur.
         verified = _verify_approvals(args, store, save=True)
-        if cmd == "verify-approval":
+        if True:
             task = store.load().get(args.task_id)
             rows = [e for e in task.evidence if e.get("kind") == "review" and e.get("reviewer") == "orchestrator"]
             _emit(args, {"verified_now": verified, "approvals": rows},
@@ -349,7 +385,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     text = ""
     events: list[tuple[str, dict]] = []  # metrikler yalnız commit'ten sonra yazılır
     try:
-        with store.transaction() as board:
+        with store.transaction(f"task {cmd} {getattr(args, 'task_id', '') or ''}".strip()) as board:
             text = _mutate(cmd, args, board, settings, max_attempts, session, now, result, events)
             _write_board(args.project_dir, board)
     except AttemptLimitError:
@@ -365,6 +401,21 @@ def _dispatch(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _start(args: argparse.Namespace, store: TaskStore, session) -> int:
+    """`task start ID`: tek görev başlatır (çalışma alanını da hazırlar). Çıktı biçimi v0.2.x ile aynıdır."""
+    from agentnexus import cli_flow
+    settings = load_settings(args.project_dir)
+    info = cli_flow._begin_one(Path(args.project_dir), store, args.task_id, session, settings, 1200.0)
+    task = store.load().get(args.task_id)
+    text = f"{'Started' if info['started'] else 'Already running in this session'}: {task.id}"
+    ws = info.get("workspace") or {}
+    if ws.get("mode") == "worktree":
+        text += f"\n  workspace: {ws['path']}\n  packet: {info['packet']}"
+    _emit(args, {"started": info["started"], "task": _summary(task), "workspace": info.get("workspace"),
+                 "packet": info.get("packet")}, text)
+    return EXIT_OK
+
+
 def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: dict, events: list) -> str:
     text = ""
     result: dict = {}
@@ -374,16 +425,11 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
                 args.title, now=now, agent=args.agent, priority=args.priority,
                 description=args.description, depends_on=args.depends, files=args.files,
                 key=args.key, significant=args.significant, requires_tests=args.requires_tests,
+                kind=args.kind or ("fix" if (args.agent or "").removeprefix("nexus-") == "debugger" else "change"),
             )
             result = {"created": created, "task": _summary(task)}
             text = (f"Added: {task.id} {task.title}" if created
                     else f"Exists (same key; its fields were NOT updated): {task.id} {task.title}")
-        elif cmd == "start":
-            task, changed = board.start(args.task_id, session=session, now=now)
-            result = {"started": changed, "task": _summary(task)}
-            text = f"{'Started' if changed else 'Already running in this session'}: {task.id}"
-            if changed:
-                events.append(("task_started", {"task": task.id, "agent": task.agent, "session": session}))
         elif cmd == "move":
             task = board.transition(args.task_id, args.state, note=args.note, session=session, now=now,
                                     force=args.force)
@@ -394,6 +440,11 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
             result = {"task": _summary(task)}
             text = f"{task.id} heartbeat {task.heartbeat_at}"
         elif cmd == "depends":
+            if not args.depends_on and not args.clear:
+                # Argümansız çağrı eskiden bağımlılıkları sessizce siliyordu (işin sırasını değiştirir).
+                raise TaskError("give the task ids this task depends on, or --clear to remove all dependencies")
+            if args.depends_on and args.clear:
+                raise TaskError("--clear cannot be combined with task ids")
             task = board.set_depends(args.task_id, args.depends_on, now)
             result = {"task": _summary(task)}
             text = f"{task.id} depends on: {', '.join(task.depends_on) or 'nothing'}"
@@ -426,16 +477,12 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
                                  max_attempts=max_attempts, session=session, now=now)
             result = {"task": _summary(task), "attempt": task.attempts[-1], "max_attempts": max_attempts}
             text = f"{task.id}: correction attempt {len(task.attempts)}/{max_attempts} recorded"
-        elif cmd == "complete":
-            current = board.get(args.task_id)
-            results = board.complete(args.task_id, settings, session=session, now=now,
-                                     fingerprint=_fingerprint(args.project_dir, current),
-                                     guards_observed=_guards_observed(args.project_dir, current))
-            task = board.get(args.task_id)
-            result = {"completed": True, "task": _summary(task), "gates": [r.to_dict() for r in results]}
-            text = "\n".join([f"Completed {task.id}:"] +
-                             [f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results])
-            events.append(("task_completed", {"task": task.id, "agent": task.agent, "session": session}))
+        elif cmd == "waive":
+            entry = board.record_note(args.task_id, "waiver", {"waives": "reproduction",
+                                                               "reason": args.reason.strip()[:1000],
+                                                               "session": session}, now)
+            result = {"waiver": entry}
+            text = f"{args.task_id}: reproduction requirement waived ({entry['id']}): {entry['reason']}"
         elif cmd == "fail":
             task = board.fail(args.task_id, reason=args.reason, session=session, now=now)
             result = {"task": _summary(task)}
@@ -506,12 +553,23 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
             print(f"  files: {', '.join(t.files) or '(whole project)' if t.writes else '(read-only role)'}")
             print(f"  session: {t.session or '-'}  heartbeat: {t.heartbeat_at or '-'}")
             print(f"  attempts: {len(t.attempts)}")
+            if t.workspace:
+                ws = t.workspace
+                print("  workspace: " + (f"{ws.get('path')} ({ws.get('branch')})" if ws.get("mode") == "worktree"
+                                         else f"shared project directory ({ws.get('reason')})")
+                      + (f"  integrated: {str(ws['integrated'])[:10]}" if ws.get("integrated") else ""))
+            claim = board.current_claim(t)
+            if claim:
+                print(f"  claimed by: {claim.get('agent_type') or 'agent'} {str(claim.get('agent_id'))[:12]}")
             for e in t.evidence:
                 if e["kind"] == "test":
                     print(f"  {e['id']} test exit={e['exit_code']} {e['duration_s']}s `{shlex.join(e['command'])}`"
                           + (f" failing: {', '.join(e['failing'][:5])}" if e.get("failing") else ""))
-                else:
+                elif e["kind"] == "review":
                     print(f"  {e['id']} review {e['verdict']} by {e['reviewer']}")
+                else:
+                    from agentnexus.cli_flow import _evidence_line
+                    print(f"  {_evidence_line(e)}")
             for f in t.findings:
                 print(f"  {f['id']} [{f['severity']}] {f['status']}: {f['summary']}")
             for h in t.history[-8:]:
@@ -537,7 +595,7 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
         t = board.get(args.task_id)
         _verify_in_memory(args, t)  # salt-okunur komut: doğrulama yalnız bellekte
         results = gates.evaluate(t, load_settings(args.project_dir), _fingerprint(args.project_dir, t),
-                                 _guards_observed(args.project_dir, t))
+                                 _guards_observed(args.project_dir, t), _changed(args.project_dir, t))
         _emit(args, {"passed": gates.passed(results), "gates": [r.to_dict() for r in results]},
               "\n".join(f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results))
         return EXIT_OK if gates.passed(results) else EXIT_GATE
@@ -574,23 +632,11 @@ def _verify(args: argparse.Namespace, store: TaskStore, session) -> int:
         # kabul etmezdi hem de `verify`, keyfî komut çalıştırma yolu olmamalı.
         raise TaskError("this project pins its test command (quality_gates.test_command: "
                         f"{shlex.join(configured)}); 'task verify' runs only that command")
-    # Önce görevin uygun durumda olduğunu doğrula; komutu kilit dışında koştur.
-    with store.transaction() as board:
-        task = board.get(args.task_id)
-        if task.state not in ACTIVE:
-            raise TaskError(f"{task.id} is {task.state}; start it before verifying")
-        board._check_owner(task, session)
-        board._touch(task, now_utc())  # uzun test koşusu boyunca görev "kesintiye uğramış" görünmesin
-    evidence = run_verification(command, args.project_dir, args.timeout)
-    with store.transaction() as board:
-        # Koşu bittikten sonraki dosya içeriği: tamamlanırken aynı olmalı.
-        evidence["fingerprint"] = _fingerprint(args.project_dir, board.get(args.task_id))
-        task = board.record_test(args.task_id, evidence, max_attempts=settings["self_healing"]["max_attempts"],
-                                 now=now_utc(), session=session)
-        entry = task.evidence[-1]
-        _write_board(args.project_dir, board)
-    metrics.record(args.project_dir, "verification", task=task.id, agent=task.agent, session=session,
-                   exit_code=entry["exit_code"], duration_s=entry["duration_s"])
+    if not command:
+        raise VerifyError("no verification command given (use: task verify ID -- <command>)")
+    from agentnexus.cli_flow import run_task_tests
+    task, entry = run_task_tests(Path(args.project_dir), store, args.task_id, session, command, args.timeout,
+                                 settings)
     passed = entry["exit_code"] == 0
     data = {"passed": passed, "task": _summary(task), "evidence": entry}
     text = (f"{task.id}: {'PASSED' if passed else 'FAILED'} (exit {entry['exit_code']}, "
@@ -622,15 +668,19 @@ def _verify_in_memory(args: argparse.Namespace, task: Task) -> int:
 
 def _verify_approvals(args: argparse.Namespace, store: TaskStore, save: bool) -> int:
     """Görevin bekleyen orkestratör onaylarını transcript'ten doğrular ve kaydeder."""
+    return _verify_approvals_for(Path(args.project_dir), store, args.task_id)
+
+
+def _verify_approvals_for(project_dir: Path, store: TaskStore, task_id: str) -> int:
     try:
         pending = any(e.get("kind") == "review" and e.get("reviewer") != "user" and e.get("session")
-                      and not e.get("issuer_tool_use_id") for e in store.load().get(args.task_id).evidence)
+                      and not e.get("issuer_tool_use_id") for e in store.load().get(task_id).evidence)
     except TaskError:
         return 0
     if not pending:
         return 0
-    with store.transaction() as board:
-        count = _verify_in_memory(args, board.get(args.task_id))
+    with store.transaction(f"task verify-approval {task_id}") as board:
+        count = _verify_in_memory(argparse.Namespace(project_dir=project_dir), board.get(task_id))
     return count
 
 
@@ -693,13 +743,16 @@ def _approve(args: argparse.Namespace, store: TaskStore) -> int:  # noqa: C901
     for e in task.evidence:
         if e["kind"] == "test":
             print(f"  {e['id']} test exit={e['exit_code']} `{shlex.join(e['command'])}`")
-        else:
+        elif e["kind"] == "review":
             runtime = f" runtime={e.get('verified_runtime_model') or 'UNVERIFIED'}" if e["reviewer"] == "orchestrator" else ""
             print(f"  {e['id']} review {e['verdict']} by {e['reviewer']}{runtime}")
+        else:
+            from agentnexus.cli_flow import _evidence_line
+            print(f"  {_evidence_line(e)}")
     for f in task.findings:
         print(f"  {f['id']} [{f['severity']}] {f['status']}: {f['summary']}")
     for r in gates.evaluate(task, settings, _fingerprint(args.project_dir, task),
-                            _guards_observed(args.project_dir, task)):
+                            _guards_observed(args.project_dir, task), _changed(args.project_dir, task)):
         print(f"  [{r.status.upper():4}] {r.gate}: {r.detail}")
     shown = _state_digest(task)
     answer = input(f"Type the task id ({task.id}) to record '{args.verdict}', anything else cancels: ")
@@ -722,7 +775,7 @@ def _approve(args: argparse.Namespace, store: TaskStore) -> int:  # noqa: C901
     else:
         print("note: no approval passphrase is set; this approval only shows that someone was at a terminal "
               "outside Claude Code. Set one with 'agentnexus approval set-passphrase'.")
-    with store.transaction() as board:
+    with store.transaction(f"task approve {args.task_id}") as board:
         current = board.get(args.task_id)
         if _state_digest(current) != shown:
             # Siz ekranı okurken bir ajan görevi değiştirdi: gördüğünüz durumu onaylamış olmazsınız.

@@ -24,8 +24,13 @@ class AgentSpec:
     description: str
     tools: tuple[str, ...]
     # Ajan ön bilgisine eklenecek koruyucu PreToolUse hook'ları:
-    # "bash:<rol>" → `agentnexus hook guard-bash <rol>`, "write" → `agentnexus hook guard-write`.
+    # "bash:<rol>" → `agentnexus hook guard-bash <rol>`, "write" → `agentnexus hook guard-write`,
+    # "read" → `agentnexus hook guard-read` (okumaları görev çalışma alanına yönlendirir).
     guards: tuple[str, ...] = ()
+    # Düşünme eforu (Claude Code `effort`). None: oturumunkini devralır. Orkestratörde
+    # sabitlenir: kullanıcının oturumu yüksek eforda olsa bile en pahalı modelin her
+    # turu o eforla çalışmasın.
+    effort: str | None = None
 
 
 _READ = ("Read", "Grep", "Glob")
@@ -37,10 +42,13 @@ AGENTS: tuple[AgentSpec, ...] = (
         "understands the objective, plans a dependency-checked task graph, selects and delegates to the "
         "nexus-* specialists, resolves their conflicts, validates results and gives final approval. "
         "Does not write code itself.",
-        # Write/Edit bilinçli olarak yok: orkestratör iş yapmaz, devreder. Bash'i
-        # izin listesiyle sınırlanır (agentnexus + salt-okunur komutlar).
-        ("Agent", "Read", "Grep", "Glob", "Bash"),
+        # Write/Edit bilinçli olarak yok: orkestratör iş yapmaz, devreder. Bash'i izin
+        # listesiyle sınırlanır (agentnexus + salt-okunur komutlar). Read/Grep/Glob da
+        # yok: her araç tanımı her turda bağlamda taşınır ve orkestratör kaynak kodu
+        # kendisi okumamalıdır (araştırmacıya sorar; gerekirse `cat` yeter).
+        ("Agent", "Bash"),
         ("bash:orchestrator",),
+        "medium",
     ),
     AgentSpec(
         "architect",
@@ -48,21 +56,21 @@ AGENTS: tuple[AgentSpec, ...] = (
         "technology trade-offs and turning goals into an ordered implementation plan. "
         "Records architecture and decisions in .agentnexus/memory.",
         _READ + ("Write", "Edit"),
-        ("write",),
+        ("write", "read"),
     ),
     AgentSpec(
         "developer",
         "AgentNexus implementation engineer. Use to implement a planned task with small, "
         "tested changes that follow the project's existing conventions.",
         _READ + ("Write", "Edit", "Bash"),
-        ("bash:writer", "write"),
+        ("bash:writer", "write", "read"),
     ),
     AgentSpec(
         "debugger",
         "AgentNexus debugger. Use when a test fails, an error appears or behaviour diverges "
         "from expectations; reproduces, isolates the root cause, then applies a minimal fix.",
         _READ + ("Write", "Edit", "Bash"),
-        ("bash:writer", "write"),
+        ("bash:writer", "write", "read"),
     ),
     AgentSpec(
         "reviewer",
@@ -85,20 +93,23 @@ AGENTS: tuple[AgentSpec, ...] = (
         "AgentNexus researcher. Use to investigate libraries, APIs, standards or unfamiliar "
         "code and return a concise, cited summary. Does not modify the project.",
         _READ + ("WebSearch", "WebFetch"),
+        (),
+        "low",
     ),
     AgentSpec(
         "database",
         "AgentNexus database specialist. Use for schema design, migrations, query performance "
         "and data integrity questions.",
         _READ + ("Write", "Edit", "Bash"),
-        ("bash:writer", "write"),
+        ("bash:writer", "write", "read"),
     ),
     AgentSpec(
         "documentation",
         "AgentNexus technical writer. Use to write or update READMEs, guides, docstrings and "
         "changelogs so they match the actual code.",
         _READ + ("Write", "Edit"),
-        ("write",),
+        ("write", "read"),
+        "low",
     ),
 )
 
@@ -141,10 +152,29 @@ SKILLS: dict[str, str] = {
 STOP_FAILURE_CATEGORIES = ("rate_limit", "model_not_found", "server_error", "billing_error",
                            "authentication_failed")
 
+# Ana oturum becerileri için dar koruyucu: durum dosyalarına doğrudan yazmayı, kullanıcı
+# onayı komutlarını ve kimlik değişkeni taklidini engeller; kapsam denetimini uygular.
+# 2.1.332'de canlı doğrulandı: beceri ön bilgisindeki PreToolUse hook'u ana oturumda
+# çalışır ve çağrıyı engelleyebilir (proje kapsamı beceride ve `-p` kipinde de).
+_SESSION_GUARDS = (
+    "  PreToolUse:\n"
+    '    - matcher: "Bash"\n'
+    "      hooks:\n"
+    "        - type: command\n"
+    '          command: "agentnexus hook guard-bash session"\n'
+    "          timeout: 15\n"
+    '    - matcher: "Write|Edit|MultiEdit|NotebookEdit"\n'
+    "      hooks:\n"
+    "        - type: command\n"
+    '          command: "agentnexus hook guard-write"\n'
+    "          timeout: 15\n"
+)
+
 SKILL_EXTRA_FRONTMATTER: dict[str, str] = {
     "nexus": (
         'argument-hint: "[what you want to build, change, fix or continue]"\n'
         "hooks:\n"
+        + _SESSION_GUARDS +
         "  PostToolUse:\n"
         '    - matcher: "Agent"\n'
         "      hooks:\n"
@@ -169,8 +199,12 @@ SKILL_EXTRA_FRONTMATTER: dict[str, str] = {
             for category in STOP_FAILURE_CATEGORIES
         )
     ),
-    "nexus-brain": 'argument-hint: "[request]"\n',
+    "nexus-brain": 'argument-hint: "[request]"\nhooks:\n' + _SESSION_GUARDS,
 }
+for _name in ("nexus-continue", "nexus-dev", "nexus-fix", "nexus-plan", "nexus-test", "nexus-audit",
+              "nexus-init", "nexus-scan"):
+    SKILL_EXTRA_FRONTMATTER[_name] = "hooks:\n" + _SESSION_GUARDS
+
 
 _ORCHESTRATOR_MODES = {
     "supreme": (
@@ -198,6 +232,7 @@ _ORCHESTRATOR_MODES = {
 
 
 _WRITE_MATCHER = "Write|Edit|MultiEdit|NotebookEdit"
+_READ_MATCHER = "Read|Grep|Glob"
 
 
 def guard_hooks(spec: AgentSpec) -> list[dict]:
@@ -210,6 +245,9 @@ def guard_hooks(spec: AgentSpec) -> list[dict]:
         elif guard == "write":
             out.append({"matcher": _WRITE_MATCHER, "hooks": [{
                 "type": "command", "command": "agentnexus hook guard-write", "timeout": 15}]})
+        elif guard == "read":
+            out.append({"matcher": _READ_MATCHER, "hooks": [{
+                "type": "command", "command": "agentnexus hook guard-read", "timeout": 15}]})
     return out
 
 
@@ -296,6 +334,7 @@ class ClaudeCodeAdapter(ProviderAdapter):
                 f"description: {_yaml_str(spec.description)}\n"
                 f"tools: {', '.join(spec.tools)}\n"
                 f"model: {model}\n"
+                + (f"effort: {spec.effort}\n" if spec.effort else "")
                 + _hooks_yaml(spec)
                 + "---\n\n"
             )
@@ -330,6 +369,8 @@ class ClaudeCodeAdapter(ProviderAdapter):
             body = content.split("\n---\n", 1)[1].lstrip("\n")
             entry: dict = {"description": spec.description, "prompt": body, "tools": list(spec.tools),
                            "model": models[spec.role]}
+            if spec.effort:
+                entry["effort"] = spec.effort
             hooks = guard_hooks(spec)
             if hooks:
                 entry["hooks"] = {"PreToolUse": hooks}

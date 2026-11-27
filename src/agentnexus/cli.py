@@ -25,6 +25,7 @@ from agentnexus.cli_runtime import (
     cmd_models,
     cmd_orchestrator,
 )
+from agentnexus.cli_flow import add_flow_parsers, cmd_brief, cmd_integrate, cmd_workspace
 from agentnexus.cli_state import add_state_parser, cmd_state
 from agentnexus.cli_tasks import add_task_parser, cmd_task
 from agentnexus.doctor import FAIL, inspect_target, memory_health, run_checks
@@ -103,6 +104,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--project-dir", type=Path, default=Path.cwd())
     p_init.add_argument("--profile", choices=PROFILE_NAMES, default=DEFAULT_PROFILE)
     p_init.add_argument("--dry-run", action="store_true", help="show what would be created")
+    p_init.add_argument("--git", action="store_true",
+                        help="also create a git repository if there is none, so each task can get its own "
+                             "isolated workspace (an empty directory gets an empty first commit)")
 
     p_install = sub.add_parser("install", help="install namespaced agents and skills")
     _add_target_args(p_install)
@@ -136,6 +140,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_task_parser(sub)
     add_state_parser(sub)
+    add_flow_parsers(sub)
     add_runtime_parsers(sub)
     add_project_parsers(sub)
     add_user_parsers(sub)
@@ -208,7 +213,43 @@ def cmd_init(args: argparse.Namespace) -> int:
     for path in result.existing:
         print(f"  = exists (kept): {path}")
     print(f"{len(result.created)} {prefix}, {len(result.existing)} already present.")
+    if args.git and not args.dry_run:
+        _init_git(Path(args.project_dir))
     return EXIT_OK
+
+
+def _init_git(project: Path) -> None:
+    """Depo yoksa oluşturur. Kullanıcı dosyası yoksa boş bir ilk commit atar ve doğrulanmış
+    işin doğrudan dizine uygulanmasını açar (korunacak kullanıcı işi yoktur). Kullanıcı
+    dosyalarını AgentNexus kendiliğinden commit ETMEZ."""
+    import json as _json
+
+    from agentnexus import workspace
+    from agentnexus.memory import CONFIG_FILENAME, MEMORY_DIRNAME
+    if not workspace.available():
+        print("git: not installed — tasks will work directly in the project directory")
+        return
+    created = False
+    if not (project / ".git").exists():
+        workspace.git(project, "init", "-q", "-b", "main")
+        created = True
+        print("git: repository created (branch main)")
+    if workspace.git(project, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0:
+        return
+    user_files = [p for p in project.iterdir() if p.name not in (".git", MEMORY_DIRNAME)]
+    if user_files:
+        print("git: the repository has no commit yet and the directory contains files — commit them yourself to "
+              "enable isolated task workspaces (AgentNexus does not commit your files for you)")
+        return
+    workspace.git(project, "commit", "-q", "--allow-empty", "--no-verify", "-m",
+                  "Initial commit (created by AgentNexus)")
+    print("git: empty first commit created")
+    if created:
+        path = project / MEMORY_DIRNAME / CONFIG_FILENAME
+        raw = _json.loads(path.read_text(encoding="utf-8"))
+        raw.setdefault("integration", {})["apply"] = "auto"
+        path.write_text(_json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        print("integration.apply = auto (new repository: verified work is applied to the directory right away)")
 
 
 def cmd_install(args: argparse.Namespace) -> int:
@@ -407,6 +448,9 @@ _COMMANDS = {
     "status": cmd_status,
     "task": cmd_task,
     "state": cmd_state,
+    "brief": cmd_brief,
+    "integrate": cmd_integrate,
+    "workspace": cmd_workspace,
     "metrics": cmd_metrics,
     "detect": cmd_detect,
     "models": cmd_models,

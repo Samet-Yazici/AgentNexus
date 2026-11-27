@@ -94,8 +94,10 @@ def add_runtime_parsers(sub: argparse._SubParsersAction) -> None:
     hsub.add_parser("post-agent", help="PostToolUse(Agent)/Stop: import finished nexus-* subagents; always exits 0")
     hsub.add_parser("subagent-stop", help="SubagentStop handler for user-configured hooks; always exits 0")
     p = hsub.add_parser("guard-bash", help="PreToolUse(Bash) guard; exits 2 to block the command")
-    p.add_argument("role", choices=("orchestrator", "writer"))
+    p.add_argument("role", choices=("orchestrator", "writer", "session"))
     hsub.add_parser("guard-write", help="PreToolUse(Write|Edit) guard; exits 2 to block the write")
+    hsub.add_parser("guard-read", help="PreToolUse(Read|Grep|Glob): point a writer agent's reads at its task "
+                                       "workspace; never blocks")
     p = hsub.add_parser("stop-failure", help="StopFailure handler: record an API failure category; always exits 0")
     p.add_argument("category")
 
@@ -393,6 +395,8 @@ def cmd_hook(args: argparse.Namespace) -> int:
         return _hook_guard_bash(args.role)
     if cmd == "guard-write":
         return _hook_guard_write()
+    if cmd == "guard-read":
+        return _hook_guard_read()
     # Aşağıdaki işleyiciler gözlem amaçlıdır: asla engellemez, her zaman 0 döner.
     try:
         data = _read_hook_input()
@@ -421,7 +425,7 @@ def guard_state_path(root: Path) -> Path:
 _GUARD_MARK_EVERY = 1  # saniye
 
 
-def mark_guard(root: Path | None, session_id, kind: str, agent_type=None) -> None:
+def mark_guard(root: Path | None, session_id, kind: str, agent_type=None, effort=None) -> None:
     """Koruyucu hook'un bu oturumda GERÇEKTEN çalıştığının izi.
 
     Claude Code ajan hook'larını her kipte çalıştırmaz; AgentNexus bunu ancak
@@ -456,6 +460,16 @@ def mark_guard(root: Path | None, session_id, kind: str, agent_type=None) -> Non
             entry["last"] = iso(now)
             if label not in entry["seen"]:
                 entry["seen"] = (entry["seen"] + [label])[-40:]
+            # Etiket başına son zaman: hangi AJANIN korunduğu ayrı ayrı bilinir (ana oturum
+            # becerisinin hook'u, ajanların hook'u çalışmış sayılmaz).
+            labels = entry.get("labels") if isinstance(entry.get("labels"), dict) else {}
+            labels[label] = iso(now)
+            entry["labels"] = dict(sorted(labels.items(), key=lambda kv: kv[1])[-40:])
+            level = effort.get("level") if isinstance(effort, dict) else effort
+            if isinstance(level, str) and isinstance(agent_type, str):
+                efforts = entry.get("effort") if isinstance(entry.get("effort"), dict) else {}
+                efforts[agent_type] = level[:16]
+                entry["effort"] = efforts
             sessions[session_id] = entry
             for old in sorted(sessions, key=lambda k: sessions[k].get("last", ""))[:-50]:
                 del sessions[old]  # en fazla 50 oturum tut
@@ -465,13 +479,20 @@ def mark_guard(root: Path | None, session_id, kind: str, agent_type=None) -> Non
 
 
 def guards_observed(root: Path, session: str | None, since: str | None) -> bool:
-    """Bu oturumda, `since` anından beri bir koruyucu hook çalıştı mı?"""
+    """Bu oturumda, `since` anından beri bir AJAN koruyucu hook'u çalıştı mı?
+
+    Yalnız ana oturum becerisinin hook'u (`…-session`, ajan türü yok) yeterli
+    sayılmaz: o, yazan ajanların kapsam/komut kısıtlarının uygulandığını göstermez.
+    """
     if not session:
         return False
     try:
         state = json.loads(guard_state_path(root).read_text(encoding="utf-8"))
         entry = state["sessions"][session]
-        return bool(entry.get("last")) and (since is None or entry["last"] >= since)
+        labels = entry.get("labels")
+        if isinstance(labels, dict):
+            return any(":" in label and (since is None or at >= since) for label, at in labels.items())
+        return bool(entry.get("last")) and (since is None or entry["last"] >= since)  # v0.2.x izi
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -502,17 +523,143 @@ def _keep_alive(root: Path | None, session_id) -> None:
         return
 
 
+# --- çalışma alanı ve ajan sahipliği (hook tarafı) --------------------------------
+
+def _hook_json(updated_input: dict, allow: bool = False) -> None:
+    """Araç girdisini yeniden yazar. `allow`: çağrıyı ayrıca otomatik onaylar (yalnız orkestratörün
+    izin listesinden geçmiş komutları için). İzin kararı verilmezse kullanıcının normal izin akışı sürer."""
+    out: dict = {"hookEventName": "PreToolUse", "updatedInput": updated_input}
+    if allow:
+        out["permissionDecision"] = "allow"
+    print(json.dumps({"hookSpecificOutput": out}))
+
+
+def _workspace_of_path(root: Path, target: Path) -> tuple[str, Path] | None:
+    """Hedef bir görev çalışma alanının içindeyse (görev adı, çalışma alanı kökü)."""
+    from agentnexus import state
+    base = (root / ".agentnexus" / state.WORKTREES_DIRNAME).resolve()
+    try:
+        rel = target.resolve().relative_to(base)
+    except ValueError:
+        return None
+    if not rel.parts:
+        return None
+    return rel.parts[0], base / rel.parts[0]
+
+
+def _ws(task) -> Path | None:
+    ws = task.workspace
+    if isinstance(ws, dict) and ws.get("mode") == "worktree" and ws.get("path") and not ws.get("removed"):
+        return Path(ws["path"])
+    return None
+
+
+def _role(agent_type) -> str | None:
+    return agent_type.removeprefix("nexus-") if isinstance(agent_type, str) else None
+
+
+def _agent_task(root: Path, data: dict, target: Path | None = None, claim: bool = True):
+    """Bu araç çağrısını yapan ajanın görevi (yoksa None) — gerekirse görevi ajana bağlar.
+
+    Sıra: (1) hedef yol bir görev çalışma alanındaysa o görev; (2) ajanın bu turda
+    zaten üstlendiği görev; (3) oturumda, rolüne uygun ve henüz üstlenilmemiş TEK
+    görev. Belirsizse (ör. aynı role iki paralel görev) None döner: ilk yola özgü
+    çağrı belirler. Başka bir ajan örneğinin görevi `Denied` verir.
+    """
+    agent_id, session = data.get("agent_id"), data.get("session_id")
+    if not isinstance(agent_id, str) or not agent_id:
+        return None  # ana oturum ya da kimlik vermeyen ortam: v0.2.x oturum kuralı geçerli
+    store = TaskStore(root, lock_timeout=2.0)
+    board = store.load()
+    mine = [t for t in board.active() if t.writes and (not session or t.session in (None, session))]
+    chosen = None
+    hit = _workspace_of_path(root, target) if target is not None else None
+    if hit is not None:
+        chosen = next((t for t in mine if t.id == hit[0]), None)
+        if chosen is None:
+            raise Denied(f"{hit[1]} is not the workspace of a task that is active in this session")
+    if chosen is None:
+        held = board.claimed_by(agent_id)
+        if len(held) == 1:
+            return held[0]
+        if not held:
+            role = _role(data.get("agent_type"))
+            free = [t for t in mine if board.current_claim(t) is None
+                    and (t.agent == role or (t.attempts and t.attempts[-1].get("agent") == role))]
+            if len(free) == 1:
+                chosen = free[0]
+    if chosen is None:
+        return None
+    current = board.current_claim(chosen)
+    if current is not None and current.get("agent_id") == agent_id:
+        return chosen
+    if not claim and current is None:
+        return chosen
+    from agentnexus.tasks import now_utc
+    try:
+        with store.transaction(f"claim {chosen.id}") as locked:
+            task, _ = locked.claim(chosen.id, agent_id=agent_id, agent_type=data.get("agent_type"),
+                                   session=session, now=now_utc())
+    except TaskError as exc:
+        raise Denied(str(exc)) from exc
+    return task
+
+
 def _hook_guard_bash(role: str) -> int:
     try:
         data = _read_hook_input()
-        command = (data.get("tool_input") or {}).get("command")
+        tool_input = data.get("tool_input") or {}
+        command = tool_input.get("command")
         if not isinstance(command, str):
             return EXIT_OK
         cwd = Path(data["cwd"]) if isinstance(data.get("cwd"), str) else None
         root = find_project_root(cwd) if cwd is not None else None
         _keep_alive(root, data.get("session_id"))
-        mark_guard(root, data.get("session_id"), f"bash-{role}", data.get("agent_type"))
-        check_bash(role, command, cwd, root)
+        mark_guard(root, data.get("session_id"), f"bash-{role}", data.get("agent_type"), data.get("effort"))
+        if role == "session":
+            check_bash(role, command, cwd, root)
+            return EXIT_OK
+        if role == "orchestrator":
+            check_bash(role, command, cwd, root)
+            agent_id = data.get("agent_id")
+            if isinstance(agent_id, str) and agent_id and "agentnexus" in command:
+                # Kimlik hook girdisinden gelir; CLI günlüğe "kim yaptı"yı böyle yazar. Komut izin
+                # listesinden geçti: ayrıca onay istemeden çalışır.
+                import shlex
+                prefix = f"export AGENTNEXUS_AGENT_ID={shlex.quote(agent_id)}"
+                if isinstance(data.get("agent_type"), str):
+                    prefix += f" AGENTNEXUS_AGENT_TYPE={shlex.quote(data['agent_type'])}"
+                _hook_json({**tool_input, "command": f"{prefix}; {command}"}, allow=True)
+            return EXIT_OK
+        # Yazan ajan: önce genel yasaklar, sonra (varsa) görev çalışma alanı.
+        task = None
+        workspace = None
+        if root is not None:
+            import re
+            import shlex
+            lead = re.match(r"\s*cd\s+(\"[^\"]+\"|'[^']+'|\S+)\s*(?:&&|;)", command)
+            target = None
+            if lead:
+                raw = lead.group(1).strip("\"'")
+                target = Path(raw) if Path(raw).is_absolute() else (cwd / raw if cwd else None)
+            try:
+                task = _agent_task(root, data, target)
+            except (OSError, ValueError, TaskError) as exc:
+                print(f"agentnexus hook: task store unreadable ({exc}); workspace not enforced", file=sys.stderr)
+            workspace = _ws(task) if task is not None else None
+        check_bash(role, command, cwd, root, in_workspace=workspace is not None)
+        if workspace is not None and workspace.is_dir():
+            stripped = command.lstrip()
+            inside = False
+            if lead and target is not None:
+                try:
+                    target.resolve().relative_to(workspace.resolve())
+                    inside = True
+                except ValueError:
+                    inside = False
+            if not inside and not stripped.startswith("agentnexus "):
+                # Komut görevin çalışma alanında koşar; kullanıcının izin akışı değişmez.
+                _hook_json({**tool_input, "command": f"cd {shlex.quote(str(workspace))} && {command}"})
     except Denied as exc:
         print(f"AgentNexus guard ({role}): {exc}", file=sys.stderr)
         return EXIT_BLOCK
@@ -537,31 +684,116 @@ def _hook_guard_write() -> int:
         # Proje kökü: oturumun cwd'sinden, bulunamazsa HEDEF dosyanın konumundan aranır
         # (oturum proje kökünün üstünde bir dizinde açılmış olabilir).
         raw_target = Path(file_path)
-        target_dir = (raw_target if raw_target.is_absolute() else Path(cwd) / raw_target).parent
-        root = find_project_root(Path(cwd)) or find_project_root(target_dir)
+        target = raw_target if raw_target.is_absolute() else Path(cwd) / raw_target
+        root = find_project_root(Path(cwd)) or find_project_root(target.parent)
         scopes: list[str] | None = None
+        workspace_root: Path | None = None
+        redirect: str | None = None
         if root is not None:
+            _keep_alive(root, data.get("session_id"))
+            mark_guard(root, data.get("session_id"), "write", data.get("agent_type"))
             try:
+                hit = _workspace_of_path(root, target)
+                if hit is not None and hit[0].startswith("_"):
+                    raise Denied("that directory is AgentNexus's own integration checkout; work in your task "
+                                 "workspace")
+                task = _agent_task(root, data, target)
                 active = [t for t in TaskStore(root).load().active() if t.writes]
-                # Hook girdisi hangi görev için çalışıldığını söylemez, ama oturumu söyler:
-                # başka bir terminalin (oturumun) görev kapsamı bu ajana yazma izni vermez.
-                # Oturuma ait görev bulunamazsa tüm aktif görevlerin birleşimine düşülür.
+                # Hook girdisi oturumu söyler: başka bir terminalin (oturumun) görev kapsamı bu
+                # ajana yazma izni vermez. Oturuma ait görev bulunamazsa tüm aktif görevlere düşülür.
                 session_id = data.get("session_id")
-                mine = [t for t in active if session_id and t.session == session_id]
-                chosen = mine or active
-                if chosen:
-                    scopes = sorted({s for t in chosen for s in t.write_scopes()})
+                mine = [t for t in active if session_id and t.session == session_id] or active
+                if hit is not None:
+                    owner = next((t for t in mine if t.id == hit[0]), None)
+                    if owner is None:
+                        raise Denied(f"{hit[1]} is not the workspace of a task that is active in this session")
+                    workspace_root, scopes = hit[1], owner.write_scopes()
+                elif task is not None and _ws(task) is not None:
+                    # Ajanın görevi kendi çalışma alanında: ana proje dizinine yazmak işi karıştırırdı.
+                    try:
+                        rel = target.resolve().relative_to(root.resolve())
+                        redirect = str(_ws(task) / rel)
+                    except ValueError:
+                        redirect = None
+                    scopes = []
+                elif task is not None:
+                    scopes = task.write_scopes()   # ajanın kendi görevinin kapsamı (ortak ağaç)
+                else:
+                    shared = [t for t in mine if _ws(t) is None]
+                    if shared:
+                        scopes = sorted({s for t in shared for s in t.write_scopes()})
+                    elif mine:
+                        scopes = []                 # yalnız worktree görevleri var: ana ağaca yazılmaz
             except (TaskError, OSError, ValueError) as exc:
                 # Görev deposu okunamıyorsa kapsam zorlanamaz; durum dosyası ve
                 # proje dışı kuralları yine uygulanır.
                 print(f"agentnexus hook: task store unreadable ({exc}); scope not enforced", file=sys.stderr)
-        _keep_alive(root, data.get("session_id"))
-        mark_guard(root, data.get("session_id"), "write", data.get("agent_type"))
-        check_write(file_path, Path(cwd), root, scopes)
+        try:
+            check_write(file_path, Path(cwd), root, scopes, workspace_root)
+        except Denied as exc:
+            if redirect is not None and "outside the declared file scope" in str(exc):
+                raise Denied(f"this task works in its own workspace, not in the main project directory. Write "
+                             f"to {redirect} instead") from exc
+            raise
     except Denied as exc:
         print(f"AgentNexus guard (write): {exc}", file=sys.stderr)
         return EXIT_BLOCK
     except Exception as exc:  # noqa: BLE001
+        print(f"agentnexus hook: {exc}", file=sys.stderr)
+    return EXIT_OK
+
+
+def _hook_guard_read() -> int:
+    """Yazan ajanın Read/Grep/Glob çağrılarını görev çalışma alanına yönlendirir. Asla engellemez.
+
+    Ajanın çalışma dizini ana proje dizinidir; yol verilmeyen aramalar ve ana ağaca
+    göreli yollar, ajanın kendi çalışma alanındaki karşılığına çevrilir. Böylece ajan,
+    kendi yaptığı değişiklikleri ve bağımlı olduğu bütünleşmiş işi görür.
+    """
+    try:
+        data = _read_hook_input()
+        cwd = data.get("cwd")
+        tool_input = data.get("tool_input")
+        if not isinstance(cwd, str) or not isinstance(tool_input, dict):
+            return EXIT_OK
+        root = find_project_root(Path(cwd))
+        if root is None:
+            return EXIT_OK
+        mark_guard(root, data.get("session_id"), "read", data.get("agent_type"))
+        raw = tool_input.get("file_path") or tool_input.get("path")
+        target = None
+        if isinstance(raw, str) and raw:
+            target = Path(raw) if Path(raw).is_absolute() else Path(cwd) / raw
+        task = _agent_task(root, data, target, claim=False)
+        workspace = _ws(task) if task is not None else None
+        if workspace is None or not workspace.is_dir():
+            return EXIT_OK
+        resolved_root, resolved_ws = root.resolve(), workspace.resolve()
+        updated = dict(tool_input)
+        changed = False
+        for key in ("file_path", "path"):
+            value = tool_input.get(key)
+            if value is None and key == "path" and data.get("tool_name") in ("Grep", "Glob"):
+                updated[key], changed = str(workspace), True
+                continue
+            if not isinstance(value, str) or not value:
+                continue
+            path = (Path(value) if Path(value).is_absolute() else Path(cwd) / value).resolve()
+            try:
+                rel = path.relative_to(resolved_root)
+            except ValueError:
+                continue
+            if rel.parts and rel.parts[0] == ".agentnexus":
+                continue  # paketler, bellek notları ve çalışma alanlarının kendisi yerinde okunur
+            try:
+                path.relative_to(resolved_ws)
+                continue
+            except ValueError:
+                pass
+            updated[key], changed = str(workspace / rel), True
+        if changed:
+            _hook_json(updated)
+    except Exception as exc:  # noqa: BLE001 - okuma yönlendirmesi oturumu asla bozmamalı
         print(f"agentnexus hook: {exc}", file=sys.stderr)
     return EXIT_OK
 
@@ -644,6 +876,8 @@ def _stop_failure(data: dict, category: str) -> None:
 # --- config / memory / review packet -------------------------------------------
 
 MEMORY_NOTES = {"progress": "progress.md", "decisions": "decisions.md", "test-results": "test-results.md"}
+# `config set` ile değiştirilebilen ayarlar (kullanıcının kararı; ajanlar bu komutu çalıştıramaz).
+SETTABLE = ("integration.apply", "workspace.mode", "workspace.cleanup")
 PACKET_DIR_RELPATH = ".agentnexus/reviews"
 MAX_DIFF_CHARS = 200_000
 
@@ -659,6 +893,10 @@ def add_project_parsers(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--project-dir", type=Path, default=None)
     p.add_argument("--clear", action="store_true")
     p.set_defaults(cmd=[])
+    p = csub.add_parser("set", help="change one setting: " + ", ".join(sorted(SETTABLE)))
+    p.add_argument("key", choices=sorted(SETTABLE))
+    p.add_argument("value")
+    p.add_argument("--project-dir", type=Path, default=None)
 
     p_mem = sub.add_parser("memory", help="append a dated note to project memory (atomic, locked)")
     msub = p_mem.add_subparsers(dest="memory_command", required=True)
@@ -690,6 +928,17 @@ def cmd_config(args: argparse.Namespace) -> int:
     if not path.is_file():
         print(f"agentnexus: error: {path} not found (run 'agentnexus init')", file=sys.stderr)
         return EXIT_ERROR
+    if args.config_command == "set":
+        section, key = args.key.split(".", 1)
+        with file_lock(safe_join(project, MEMORY_LOCK_RELPATH)):
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw[section] = {**(raw.get(section) or {}), key: args.value}
+            validate_settings(raw)  # geçersiz değer yazılmadan reddedilir
+            atomic_write_text(safe_join(project, f".agentnexus/{CONFIG_FILENAME}"), json.dumps(raw, indent=2) + "\n")
+        metrics.record(project, "config_changed", key=args.key, value=args.value,
+                       session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
+        print(f"{args.key} = {args.value}")
+        return EXIT_OK
     command = list(args.cmd)
     if not args.clear and not command:
         print("agentnexus: error: give the command after '--' (or use --clear)", file=sys.stderr)
@@ -739,25 +988,33 @@ def write_review_packet(project: Path, task) -> Path:
 
     İnceleyicilerin Bash'i yoktur; paket olmadan diff'in orkestratörün (Fable)
     bağlamından geçmesi gerekirdi. Paket `.agentnexus/reviews/<ID>.md` dosyasına
-    yazılır; inceleyici onu Read ile okur.
+    yazılır; inceleyici onu Read ile okur. Görevin çalışma alanı varsa fark,
+    görev dalının bütünleştirme dalına göre farkıdır (commit'e bağlı).
     """
     import subprocess
 
-    from agentnexus.fingerprint import scope_fingerprint
+    from agentnexus import gates, workspace
+    from agentnexus.cli_flow import changed, fingerprint, work_dir, ws_of
+    from agentnexus.settings import load_settings
 
+    settings = load_settings(project)
     scopes = task.write_scopes()
     paths = [s or "." for s in scopes] or ["."]
+    ws = ws_of(task)
+    base_dir = work_dir(project, task)
     lines = [f"# Review packet {task.id}", "",
              f"- Title: {task.title}", f"- Agent: {task.agent or '-'}  Priority: {task.priority}  "
-             f"Round: {task.epoch}  State: {task.state}",
+             f"Kind: {task.kind}  Round: {task.epoch}  State: {task.state}",
              f"- Declared files: {', '.join(task.files) or '(none declared)'}",
-             f"- Scope fingerprint: {scope_fingerprint(project, scopes) or 'not available'}", ""]
+             f"- Content reviewed: {fingerprint(project, task) or 'not available'}"
+             + (" (git tree of the task commit)" if ws else " (hash of the declared files)"),
+             f"- Read the changed files under: `{base_dir}`", ""]
     if task.description:
         lines += ["## Acceptance criteria", "", task.description, ""]
     lines += ["## Test evidence (current round)", ""]
-    runs = [e for e in task.evidence if e.get("kind") == "test" and e.get("epoch", 0) == task.epoch]
+    runs = [e for e in task.evidence if e.get("kind") in ("test", "baseline") and e.get("epoch", 0) == task.epoch]
     for e in runs:
-        lines.append(f"- {e['id']}: `{' '.join(e.get('command', []))}` exit {e.get('exit_code')} "
+        lines.append(f"- {e['id']} ({e['kind']}): `{' '.join(e.get('command', []))}` exit {e.get('exit_code')} "
                      f"({e.get('duration_s')}s)" + (f"; failing: {', '.join(e['failing'][:20])}"
                                                     if e.get("failing") else ""))
     if not runs:
@@ -767,6 +1024,24 @@ def write_review_packet(project: Path, task) -> Path:
     lines += ["", "## Open findings", ""]
     lines += [f"- {f['id']} [{f['severity']}] {f['summary']}" for f in task.findings if f.get("status") == "open"] \
         or ["- none"]
+    if ws:
+        entries = changed(project, task) or []
+        touched = gates.changed_tests(entries, settings)
+        lines += ["", "## Changed files (task branch against the integrated state)", ""]
+        lines += [f"- {e['status']} `{e['path']}`" for e in entries] or ["- (no changes)"]
+        if touched:
+            lines += ["", "## Existing test files changed or deleted — judge each one", ""]
+            lines += [f"- `{p}`: is the change justified, or does it weaken the test?" for p in touched]
+        try:
+            from agentnexus import state
+            diff = workspace.diff_text(state.canonical_root(project), workspace.INTEGRATION_BRANCH,
+                                       workspace.task_branch(task.id), MAX_DIFF_CHARS)
+        except workspace.WorkspaceError as exc:
+            diff = f"(diff unavailable: {exc})"
+        lines += ["", "## Diff", "", "```diff", diff.rstrip() or "(empty)", "```"]
+        target = safe_join(project, f"{PACKET_DIR_RELPATH}/{task.id}.md")
+        atomic_write_text(target, "\n".join(lines) + "\n")
+        return target
 
     def git(*args: str) -> str | None:
         # Harici diff sürücüsü, textconv ve fsmonitor devre dışı: git başka program çalıştırmasın.
@@ -846,18 +1121,19 @@ def cmd_approval(args: argparse.Namespace) -> int:
 def cmd_sandbox_settings(args: argparse.Namespace) -> int:
     """Claude Code'un Bash sandbox'ı için önerilen OTURUM ayarları (hiçbir dosyaya yazılmaz).
 
-    Sandbox oturum düzeyindedir: Bash'i çalışma dizinine hapseder ama görev
-    başına dosya kapsamı uygulayamaz. `.agentnexus` durum dosyaları bilerek
-    listede YOKTUR: onları yasaklamak, ajanların sandbox içinden çağırdığı
-    `agentnexus` komutunun kendisini de engellerdi.
+    Sandbox oturum düzeyindedir: Bash'i çalışma dizinine hapseder ama görev başına
+    dosya kapsamı uygulayamaz. Görev durumu proje dışında tutulduğu için durum
+    dizinine yazma izni AÇIKÇA verilir — yoksa ajanların sandbox içinden çağırdığı
+    `agentnexus` komutu durumu yazamazdı. Bu, o dizini ajanların kabuğuna da açar:
+    sandbox açıkken bile görev durumu kurcalamaya karşı korunmuş DEĞİLDİR.
     """
-    from agentnexus import userauth
+    from agentnexus import state, userauth
     from agentnexus.cli_tasks import resolve_project_dir
 
     root = resolve_project_dir(args.project_dir).resolve()
-    print(json.dumps({"sandbox": {
-        "enabled": True,
-        "filesystem": {"denyWrite": [str(root / ".claude"), str(root / ".git" / "hooks"),
-                                     str(root / ".git" / "config"), str(userauth.user_dir())]},
-    }}, indent=2))
+    filesystem = {"denyWrite": [str(root / ".claude"), str(root / ".git" / "hooks"),
+                                str(userauth.user_dir() / "approval.json")]}
+    if state.location(root) == "user":
+        filesystem["allowWrite"] = [str(state.state_dir(root))]
+    print(json.dumps({"sandbox": {"enabled": True, "filesystem": filesystem}}, indent=2))
     return EXIT_OK

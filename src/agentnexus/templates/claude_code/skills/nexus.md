@@ -1,55 +1,63 @@
 # nexus
 
-Universal AgentNexus entry point. Works in any directory: detects what kind of project this is, sets up project memory when the user allows it, and hands the request to the `nexus-orchestrator` agent, which plans, delegates to specialists, validates and reports.
+Universal AgentNexus entry point. Works in any directory: detects the project, sets up project memory when the user allows it, and hands the request to the `nexus-orchestrator` agent, which plans, delegates to specialists, validates and reports.
 
 Request: $ARGUMENTS
 
-Keep this entry step cheap: do not analyse the code yourself, and do not implement anything here.
+Keep this entry step cheap: do not analyse the code yourself and do not implement anything here.
 
 ## 1. Detect the project
 
-Run `agentnexus detect --json`. If the command is missing, tell the user that AgentNexus' command-line tool is not on `PATH` (it is installed from a checkout of the AgentNexus repository, e.g. `pipx install <path-to-checkout>`; it is not published on PyPI) and stop.
+Run `agentnexus detect --json`. If the command is missing, tell the user that AgentNexus' command-line tool is not on `PATH` (it is installed from a checkout of the AgentNexus repository, e.g. `uv tool install <path-to-checkout>` or `pipx install <path-to-checkout>`) and stop.
 
-Use only the reported `project_root` from now on — pass `--project-dir <project_root>` to every `agentnexus` command. Never read or write another directory's `.agentnexus/`.
+Use only the reported `project_root` from now on — pass `--project-dir <project_root>` to every `agentnexus` command. If `refuse_reason` is set (home directory, filesystem root …), tell the user why and stop.
 
-If `refuse_reason` is set (for example the directory is your home directory or the filesystem root), tell the user why and stop.
-
-## 2. Branch on `kind`
+## 2. Initialise — only with permission
 
 | `kind` | Do this |
 |---|---|
 | `initialized` | Go to step 3. |
-| `empty` | Ask the user once: "Initialize AgentNexus project memory in `<project_root>`?" — unless the request already explicitly asks to set up or start the project here. On yes: `agentnexus init --project-dir <project_root>`. On no: stop. |
-| `new` (only docs/metadata files) | Same as `empty`. |
-| `existing` (has source code) | Same authorisation question. After `init`, delegate a scan to `nexus-documentation` (it can read the repository and write memory notes; `nexus-researcher` cannot write): it must not touch project files and writes only `.agentnexus/memory/architecture.md` (stack, layout, entry points, build/test commands, conventions) **before any change is made**. |
+| `empty`, `new` | Ask once: "Initialize AgentNexus in `<project_root>`? It creates project memory and a git repository, so that each task gets its own isolated workspace." — unless the request already asks to set up or start the project here. Yes: `agentnexus init --project-dir <project_root> --git`. No: stop. |
+| `existing` (has source code) | Ask once: "Initialize AgentNexus project memory in `<project_root>`?" Yes: `agentnexus init --project-dir <project_root>`, then have `nexus-documentation` write `.agentnexus/memory/architecture.md` (stack, layout, entry points, build and test commands, conventions) **before any change is made**; it must not touch project files. |
 
-Never create, move or overwrite user files here. Existing `CLAUDE.md`, `.claude/agents`, `.claude/skills`, settings and code stay as they are; `detect` lists them so the orchestrator can respect them.
+Never create, move or overwrite user files here. Existing `CLAUDE.md`, `.claude/` content, settings and code stay as they are.
 
 ## 3. Pin the test command
 
-Run `agentnexus config show --project-dir <project_root>`. If no test command is pinned, tell the user which command the scan found (or ask which one runs the tests) and, once they confirm, pin it yourself: `agentnexus config test-command --project-dir <project_root> -- <command>`. A pinned command is the only one `agentnexus task verify` will run and the only one the tests gate accepts; without it any command that exits 0 would count. Agents cannot pin it — this step belongs to you and the user. If the project has no tests yet, say so and continue; pin the command as soon as tests exist.
+`agentnexus config show --project-dir <project_root>`. If no test command is pinned, tell the user which command the scan found (or ask which one runs the tests) and, once they confirm, pin it: `agentnexus config test-command --project-dir <project_root> -- <command>`. Only the pinned command counts for the tests gate, and agents cannot pin it — this step is yours and the user's. If the project has no tests yet, say so and continue.
 
-## 4. Resume or start
+## 4. Brief
 
-1. `agentnexus task recover --project-dir <project_root> --json`. If anything is listed under `interrupted` or `active_elsewhere`, mention it; the orchestrator verifies such work before repeating it.
-2. If the request is empty, summarise the project state (`agentnexus status --project-dir <project_root>`, `agentnexus task next --project-dir <project_root>`) and ask what to do next.
+Run `agentnexus brief --project-dir <project_root>` and keep its output.
+
+- Empty request: show the brief and ask what to do next.
+- If it reports the shared project directory because of uncommitted changes: tell the user once that their changes are left untouched and that tasks touching those files will work directly in the project directory instead of an isolated workspace.
 
 ## 5. Hand over to the orchestrator
 
-Invoke the `nexus-orchestrator` agent **in the foreground** (`run_in_background: false`) and wait for its report — the user's request is not done until it returns. Pass:
+Invoke the `nexus-orchestrator` agent **in the foreground** (`run_in_background: false`) and wait for its report. Its prompt is exactly:
 
-- the user's request, verbatim;
-- `project_root` and the full `detect` result;
-- whether this session just initialised the project;
-- this instruction: "Follow your procedure. Work only inside `<project_root>`."
+```
+<the user's request, verbatim>
 
-If it returns `QUESTION:`, ask the user that question, then invoke the orchestrator again with the answer and its previous `CONTEXT:` (its state is persisted in `.agentnexus/`).
+Project root: <project_root>
+Brief:
+<the brief output, verbatim>
 
-If the orchestrator cannot run (model unavailable, usage limit reached), do **not** pretend it ran. Tell the user, show `agentnexus orchestrator status`, and offer the documented fallback: `agentnexus orchestrator fallback` (Fable → Opus → Sonnet; applies only at a safe task boundary) and `agentnexus orchestrator restore` to return to Fable later. Completed tasks and project memory are untouched by the switch.
+Follow your procedure.
+```
 
-## 6. Report
+If it returns `QUESTION:`, ask the user, then invoke it again with the answer and its `CONTEXT:`.
 
-Relay the orchestrator's report: completed / failed / blocked tasks, evidence, open findings, next step. If a critical task waits for approval, tell the user they can approve it themselves in their own terminal with `agentnexus task approve <ID>`; never record an approval for them. Metrics for finished AgentNexus subagents are imported automatically by this skill's `PostToolUse` hook (on the `Agent` tool) when the project is initialised; `agentnexus metrics summary` shows them. Report tokens and runtime models only as that command shows them.
+If the orchestrator cannot run (model unavailable, usage limit reached), do **not** pretend it ran. Tell the user, show `agentnexus orchestrator status`, and offer the documented fallback: `agentnexus orchestrator fallback` (Fable → Opus → Sonnet, at a safe task boundary) and `agentnexus orchestrator restore` to return later. Completed tasks and project memory are untouched by the switch.
+
+## 6. Report and apply
+
+Relay the orchestrator's report: completed / failed / blocked tasks, evidence, open findings, next step.
+
+Verified work is integrated on the branch `agentnexus/integration` first. If the report (or `agentnexus integrate --project-dir <project_root>`) says commits are waiting, the result is **not yet in the user's files**: say so and ask "Apply it to your branch now? (fast-forward only; your uncommitted changes are never overwritten)". Yes: `agentnexus integrate --apply --project-dir <project_root>` and relay what it printed. If they want this every time: `agentnexus config set integration.apply auto --project-dir <project_root>`.
+
+If a critical task waits for approval, tell the user they can approve it in their own terminal with `agentnexus task approve <ID>`; never record an approval for them. Report tokens and runtime models only as `agentnexus metrics summary` shows them.
 
 ## Safety
 

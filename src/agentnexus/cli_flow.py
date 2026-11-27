@@ -1,0 +1,807 @@
+"""Bileşik akış komutları: `task begin`, `task finish`, `task sync`, `brief`, `integrate`, `workspace`.
+
+Amaç iki yönlü:
+
+* **Doğruluk** — görev başına çalışma alanı, commit'e bağlı kanıt, gerçek fark
+  üzerinde kapsam denetimi, bütünleştirme ve bütünleştirme sonrası doğrulama tek
+  ve deterministik bir yoldan geçer.
+* **Maliyet** — orkestratörün her model turu bağlamın tamamını yeniden okutur.
+  Bir görevi başlatmak ya da bitirmek için gereken adımlar tek komutta toplanır
+  ve çıktı kısa tutulur.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shlex
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from agentnexus import gates, metrics, state, workspace
+from agentnexus.fsutil import atomic_write_text, file_lock, safe_join
+from agentnexus.memory import MEMORY_DIRNAME
+from agentnexus.settings import load_settings
+from agentnexus.tasks import (
+    ACTIVE,
+    COMPLETED,
+    FAILED,
+    PENDING,
+    AttemptLimitError,
+    ConflictError,
+    GateError,
+    Task,
+    TaskError,
+    TaskStore,
+    now_utc,
+)
+from agentnexus.verify import VerifyError, run_verification
+from agentnexus.workspace import IntegrationConflict, WorkspaceError
+
+EXIT_OK, EXIT_ERROR, EXIT_GATE, EXIT_LIMIT, EXIT_TESTS_FAILED, EXIT_CONFLICT, EXIT_INTEGRATION = 0, 1, 3, 4, 5, 6, 7
+PACKET_DIR_RELPATH = f"{MEMORY_DIRNAME}/packets"
+GIT_LOCK_TIMEOUT = 900.0
+
+
+# --- çalışma alanı yardımcıları ------------------------------------------------
+
+def ws_of(task: Task) -> dict | None:
+    ws = task.workspace
+    return ws if isinstance(ws, dict) and ws.get("mode") == "worktree" else None
+
+
+def work_dir(project: Path, task: Task) -> Path:
+    """Görevin dosyalarının bulunduğu dizin: worktree varsa o, yoksa proje."""
+    ws = ws_of(task)
+    if ws and ws.get("path") and Path(ws["path"]).is_dir() and not ws.get("removed"):
+        return Path(ws["path"])
+    return Path(project)
+
+
+@contextmanager
+def git_lock(project: Path) -> Iterator[None]:
+    """Bütünleştirme dalına dokunan işlemler tek tek yapılır (süreçler arası kilit)."""
+    directory = state.ensure_state_dir(project)
+    with file_lock(directory / "git.lock", GIT_LOCK_TIMEOUT):
+        yield
+
+
+def fingerprint(project: Path, task: Task) -> str | None:
+    """Kanıtın bağlandığı içerik özeti.
+
+    Worktree'de: görev dalının commit'inin ağaç kimliği (tüm dosyalar, boyut
+    sınırı yok). Commit'lenmemiş değişiklik varsa her seferinde farklı bir değer
+    döner; böylece o hâlde alınmış bir kanıt hiçbir commit'le eşleşmez.
+    Ortak ağaçta: bildirilen kapsamın içerik özeti (v0.2.1 davranışı).
+    """
+    ws = ws_of(task)
+    if ws:
+        path = Path(ws.get("path", ""))
+        if ws.get("removed") or not path.is_dir():
+            return ws.get("tree")
+        try:
+            dirty = workspace.dirty_paths(path, None, load_settings(project))
+            if not dirty:
+                return workspace.tree_of(path, "HEAD")
+            return "uncommitted:" + hashlib.sha256(
+                ("\n".join(dirty) + now_utc().isoformat()).encode()).hexdigest()[:16]
+        except WorkspaceError:
+            return None
+    from agentnexus.fingerprint import scope_fingerprint
+    try:
+        return scope_fingerprint(Path(project), task.write_scopes())
+    except (TaskError, OSError):
+        return None
+
+
+def changed(project: Path, task: Task) -> list[dict] | None:
+    """Görev dalının bütünleştirme dalından ayrıldığından beri değiştirdiği yollar (worktree yoksa None)."""
+    ws = ws_of(task)
+    if not ws:
+        return None
+    if ws.get("changed") is not None and (ws.get("removed") or ws.get("integrated")):
+        return list(ws["changed"])
+    try:
+        return workspace.changed_entries(state.canonical_root(project), workspace.INTEGRATION_BRANCH,
+                                         workspace.task_branch(task.id))
+    except WorkspaceError:
+        return None
+
+
+def resolve_mode(project: Path, task: Task, settings: dict) -> tuple[str, str]:
+    """(kip, neden): "worktree" | "shared" | "none"."""
+    if not task.writes:
+        return "none", "read-only role"
+    scopes = task.write_scopes()
+    if scopes == [f"{MEMORY_DIRNAME}/memory"]:
+        return "shared", "writes project memory notes only"
+    wanted = settings["workspace"]["mode"]
+    if wanted == "shared":
+        return "shared", "workspace.mode is 'shared'"
+    root = state.canonical_root(project)
+    reason = workspace.unsupported_reason(root)
+    if reason is None:
+        dirty = workspace.dirty_paths(root, scopes, settings)
+        if dirty:
+            shown = ", ".join(dirty[:5]) + (" …" if len(dirty) > 5 else "")
+            reason = f"uncommitted changes in the task's files ({shown})"
+    if reason is None:
+        return "worktree", ""
+    if wanted == "worktree":
+        raise TaskError(f"workspace.mode is 'worktree' but {reason}")
+    return "shared", reason
+
+
+# --- paketler --------------------------------------------------------------------
+
+def _evidence_line(e: dict) -> str:
+    kind = e.get("kind")
+    if kind in ("test", "baseline"):
+        failing = f"; failing: {', '.join(e['failing'][:8])}" if e.get("failing") else ""
+        return (f"{e['id']} {kind} exit {e.get('exit_code')} `{shlex.join(e.get('command', []))}`"
+                f"{failing}")
+    if kind == "review":
+        return f"{e['id']} review {e.get('verdict')} by {e.get('reviewer')}: {e.get('summary', '')[:300]}"
+    if kind == "integration":
+        return f"{e['id']} integrated as {str(e.get('commit'))[:10]}"
+    if kind == "waiver":
+        return f"{e['id']} waiver ({e.get('waives')}): {e.get('reason', '')[:200]}"
+    return f"{e.get('id')} {kind}"
+
+
+def write_task_packet(project: Path, task: Task, settings: dict) -> Path:
+    """Uzman ajanın tek okumada işe başlayabilmesi için görev paketi.
+
+    Orkestratör bu bilgileri kendi çıktısında yeniden yazmaz; ajana yalnız paketin
+    yolunu verir.
+    """
+    root = state.canonical_root(project)
+    ws = ws_of(task)
+    cmd = settings["quality_gates"].get("test_command")
+    lines = [f"# Task {task.id} — {task.title}", "",
+             f"- Role: nexus-{task.agent or 'developer'} · Priority: {task.priority} · Kind: {task.kind} · "
+             f"Round: {task.epoch}"]
+    if task.depends_on:
+        lines.append(f"- Depends on (already completed): {', '.join(task.depends_on)}")
+    lines += ["", "## What to do", "", task.description.strip() or task.title, ""]
+    lines += ["## Files you may change", ""]
+    if not task.writes:
+        lines.append("- none (read-only role)")
+    else:
+        lines += [f"- `{f}`" for f in task.files] or (
+            ["- project memory notes only (`.agentnexus/memory/*.md`)"]
+            if task.write_scopes() == [f"{MEMORY_DIRNAME}/memory"] else ["- the whole project (no files declared)"])
+        lines.append("")
+        lines.append("Changes outside these paths fail the scope check. If you need another file, stop and say "
+                     "which one.")
+    lines += ["", "## Where to work", ""]
+    if ws:
+        lines += [f"Work ONLY in this directory — an isolated git checkout for this task (branch `{ws['branch']}`):",
+                  "", f"    {ws['path']}", "",
+                  "- Read, Write, Edit, Grep, Glob: use paths under that directory.",
+                  "- Bash: your commands run there when AgentNexus guard hooks are active; otherwise start each "
+                  f"command with `cd {shlex.quote(ws['path'])} &&`.",
+                  "- Do not edit the same files in the main project directory, and do not switch branches.",
+                  "- You do not need to commit; AgentNexus commits your work when it is verified."]
+    else:
+        reason = (task.workspace or {}).get("reason")
+        lines.append(f"Work in the project directory: `{root}`"
+                     + (f" (no isolated workspace: {reason})." if reason else "."))
+    lines += ["", "## Tests", ""]
+    if cmd:
+        lines.append(f"Test command (pinned): `{shlex.join(cmd)}`. Run it through AgentNexus so the result is "
+                     f"recorded: `agentnexus task verify {task.id}`.")
+    else:
+        lines.append(f"No test command is pinned. Run the project's tests with `agentnexus task verify {task.id} "
+                     "-- <command>` so the result is recorded.")
+    if task.kind == "fix":
+        reds = [e for e in task.evidence if e.get("kind") in ("test", "baseline") and e.get("exit_code") not in (0, None)]
+        lines.append("")
+        if reds:
+            lines.append(f"This is a bug fix and a failing run is already recorded ({reds[-1]['id']}"
+                         + (f"; failing: {', '.join(reds[-1]['failing'][:8])}" if reds[-1].get("failing") else "")
+                         + "). Fix the cause; do not weaken or delete tests.")
+        else:
+            lines.append("This is a bug fix and the existing tests pass. FIRST add a test that fails because of "
+                         f"the bug and run `agentnexus task verify {task.id}` (it must fail once), THEN fix the "
+                         "code and verify again. A fix without a recorded failing run cannot be completed.")
+    notes = [f"- attempt {a['n']}: {a.get('note', '')}" for a in task.attempts]
+    notes += [f"- {f['id']} [{f['severity']}] {f['summary']}" for f in task.findings if f.get("status") == "open"]
+    last_fail = next((e for e in reversed(task.evidence)
+                      if e.get("kind") == "test" and e.get("exit_code") not in (0, None)), None)
+    if notes or last_fail:
+        lines += ["", "## Earlier attempts and open findings", ""] + notes
+        if last_fail and last_fail.get("tail"):
+            lines += ["", f"Last failing run ({last_fail['id']}):", "", "```", last_fail["tail"][-2500:], "```"]
+    lines += ["", "## When you are done", "",
+              "Reply in at most 8 lines: files changed, what you verified (verify id), anything you could not do. "
+              "Do not paste code or diffs."]
+    target = safe_join(root, f"{PACKET_DIR_RELPATH}/{task.id}.md")
+    atomic_write_text(target, "\n".join(lines) + "\n")
+    return target
+
+
+def append_memory(project: Path, note_file: str, text: str) -> bool:
+    """Bellek notuna tarihli giriş ekler (kilitli, atomik). Bellek dizini yoksa hiçbir şey yazmaz."""
+    from datetime import datetime, timezone
+    target = safe_join(state.canonical_root(project), f"{MEMORY_DIRNAME}/memory/{note_file}")
+    if not target.parent.is_dir():
+        return False
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    with file_lock(target.parent.parent / "memory.lock"):
+        existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        atomic_write_text(target, f"{existing}\n## {stamp}\n\n{text[:20000]}\n")
+    return True
+
+
+# --- begin -----------------------------------------------------------------------
+
+def _short(project: Path, path: str) -> str:
+    """Proje köküne göreli yol (ajanların çalışma dizini proje köküdür); dışarıdaysa olduğu gibi."""
+    try:
+        return Path(path).resolve().relative_to(state.canonical_root(project)).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _begin_one(project: Path, store: TaskStore, task_id: str, session: str | None, settings: dict,
+               timeout: float) -> dict:
+    from agentnexus.cli_tasks import _write_board
+
+    with store.transaction(f"task begin {task_id}") as board:
+        task, started = board.start(task_id, session=session, now=now_utc())
+        previous = dict(task.workspace or {})
+        _write_board(project, board)
+    info: dict = {"id": task.id, "agent": task.agent, "started": started}
+    if started or not previous:
+        try:
+            mode, reason = resolve_mode(project, task, settings)
+            if mode == "worktree":
+                with git_lock(project):
+                    integ = workspace.ensure_integration(project, settings)
+                    ws = workspace.create_task_workspace(project, task.id, integ["tip"], settings,
+                                                         fresh=bool(previous.get("integrated")))
+                ws["base_branch"] = integ["base_branch"]
+            elif mode == "shared":
+                root = state.canonical_root(project)
+                pending = workspace.pending_count(root) if workspace.unsupported_reason(root) is None else 0
+                if pending:
+                    raise TaskError(
+                        f"{pending} integrated commit(s) are not applied to your branch yet, and this task would "
+                        f"work in the shared project directory ({reason}) without them. Apply them first "
+                        "('agentnexus integrate --apply'), or commit/stash the uncommitted changes so the task "
+                        "can use its own workspace")
+                ws = {"mode": "shared", "reason": reason}
+            else:
+                ws = None
+        except (TaskError, WorkspaceError, state.StateError) as exc:
+            with store.transaction(f"task begin {task_id} rollback") as board:
+                board.transition(task_id, PENDING, note=f"workspace could not be prepared: {exc}"[:500],
+                                 session=session, now=now_utc(), force=True)
+                _write_board(project, board)
+            raise TaskError(str(exc)) from exc
+        baseline = None
+        cmd = settings["quality_gates"].get("test_command")
+        has_red = any(e.get("kind") in ("test", "baseline") and e.get("exit_code") not in (0, None)
+                      for e in task.evidence)
+        if task.kind == "fix" and cmd and not has_red and gates.tests_required(task, settings) \
+                and settings["quality_gates"].get("require_reproduction_for_fixes", True):
+            task.workspace = ws
+            try:
+                baseline = run_verification(list(cmd), work_dir(project, task), timeout)
+            except VerifyError as exc:
+                info["baseline_error"] = str(exc)
+        with store.transaction(f"task begin {task_id} workspace") as board:
+            task = board.set_workspace(task_id, ws, now_utc())
+            if baseline is not None:
+                entry = board.record_baseline(task_id, baseline, now_utc())
+                info["baseline"] = {"id": entry["id"], "exit_code": entry["exit_code"],
+                                    "failing": entry.get("failing", [])[:8]}
+        if started:
+            metrics.record(project, "task_started", task=task.id, agent=task.agent, session=session)
+    info["workspace"] = task.workspace
+    info["packet"] = str(write_task_packet(project, task, settings))
+    return info
+
+
+def begin(args: argparse.Namespace, store: TaskStore, session: str | None) -> int:
+    from agentnexus.cli_tasks import _emit
+
+    project = Path(args.project_dir)
+    settings = load_settings(project)
+    ids = list(getattr(args, "task_ids", None) or [])
+    if not ids:
+        ids = [t.id for t in store.load().parallel_batch(getattr(args, "limit", None))]
+    started, lines, worst = [], [], EXIT_OK
+    for task_id in ids:
+        try:
+            info = _begin_one(project, store, task_id, session, settings, getattr(args, "timeout", 1200.0))
+        except ConflictError as exc:
+            lines.append(f"{task_id} not started (file conflict; leave it for the next batch): {exc}")
+            worst = worst or EXIT_CONFLICT
+            continue
+        except (TaskError, WorkspaceError) as exc:
+            lines.append(f"{task_id} not started: {exc}")
+            worst = EXIT_ERROR
+            continue
+        started.append(info)
+        ws = info.get("workspace") or {}
+        # Kısa, proje köküne göreli yollar: orkestratörün her turda yeniden okuduğu çıktı küçük kalsın.
+        where = (f"workspace {_short(project, ws['path'])}" if ws.get("mode") == "worktree"
+                 else f"shared project directory ({ws.get('reason')})" if ws else "read-only role")
+        line = (f"{info['id']} started -> nexus-{info['agent'] or 'developer'} | {where} | packet "
+                f"{_short(project, info['packet'])}")
+        if info.get("baseline"):
+            b = info["baseline"]
+            line += (f" | baseline {b['id']}: " +
+                     ("FAILS as expected" + (f" ({', '.join(b['failing'])})" if b["failing"] else "")
+                      if b["exit_code"] else "tests PASS before the fix — a failing test must be added first"))
+        if info.get("baseline_error"):
+            line += f" | baseline not run: {info['baseline_error']}"
+        lines.append(line)
+    if not ids:
+        lines.append("No ready tasks.")
+    _emit(args, {"started": started, "messages": lines}, "\n".join(lines))
+    return worst
+
+
+# --- test koşusu -------------------------------------------------------------------
+
+def run_task_tests(project: Path, store: TaskStore, task_id: str, session: str | None, command: list[str],
+                   timeout: float, settings: dict) -> tuple[Task, dict]:
+    """Görevin testlerini (worktree'de: önce commit ederek) koşturur ve kanıtı kaydeder."""
+    from agentnexus.cli_tasks import _write_board
+
+    with store.transaction(f"task verify {task_id} (start)") as board:
+        task = board.get(task_id)
+        if task.state not in ACTIVE:
+            raise TaskError(f"{task.id} is {task.state}; start it before verifying")
+        board._check_owner(task, session)
+        board._touch(task, now_utc())  # uzun test koşusu boyunca görev "kesintiye uğramış" görünmesin
+    ws = ws_of(task)
+    commit = None
+    if ws and Path(ws["path"]).is_dir():
+        commit = workspace.checkpoint(Path(ws["path"]), f"{task.id}: checkpoint (round {task.epoch})",
+                                      settings)["commit"]
+    evidence = run_verification(command, work_dir(project, task), timeout)
+    with store.transaction(f"task verify {task_id}") as board:
+        current = board.get(task_id)
+        # Koşu bittikten sonraki içerik: tamamlanırken aynı olmalı.
+        evidence["fingerprint"] = fingerprint(project, current)
+        if commit:
+            evidence["commit"] = commit
+        task = board.record_test(task_id, evidence, max_attempts=settings["self_healing"]["max_attempts"],
+                                 now=now_utc(), session=session)
+        entry = task.evidence[-1]
+        _write_board(project, board)
+    metrics.record(project, "verification", task=task.id, agent=task.agent, session=session,
+                   exit_code=entry["exit_code"], duration_s=entry["duration_s"])
+    return task, entry
+
+
+def _reusable_pass(task: Task, settings: dict, current_fp: str | None) -> dict | None:
+    """Güncel turda, şu anki içerikle aynı içerikte alınmış geçen bir koşu varsa yeniden koşturma."""
+    if not current_fp:
+        return None
+    runs = sorted((e for e in task.evidence if e.get("kind") == "test" and e.get("epoch", 0) == task.epoch),
+                  key=lambda e: e.get("started_at", e["at"]))
+    if not runs:
+        return None
+    latest = runs[-1]
+    pinned = settings["quality_gates"].get("test_command")
+    if latest.get("exit_code") == 0 and latest.get("source") == "executed" \
+            and latest.get("fingerprint") == current_fp \
+            and (not pinned or list(latest.get("command", [])) == list(pinned)):
+        return latest
+    return None
+
+
+# --- finish / complete -------------------------------------------------------------
+
+def _gate_lines(results) -> list[str]:
+    return [f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results]
+
+
+def finish_one(project: Path, store: TaskStore, task_id: str, session: str | None, settings: dict, *,
+               run_tests: bool, timeout: float) -> tuple[int, str, dict]:
+    """Bir görevi bitirir: commit → (gerekirse) test → kapılar → bütünleştirme → tamamlama.
+
+    Döndürür: (çıkış kodu, metin, veri). Her adım kendi kanıtını kaydeder; bir adım
+    başarısız olursa sonraki adımlar çalışmaz ve görev tamamlanmış sayılmaz.
+    """
+    from agentnexus.cli_tasks import _guards_observed, _summary, _verify_approvals_for, _write_board
+
+    board = store.load()
+    task = board.get(task_id)
+    if task.state == COMPLETED:
+        return EXIT_ERROR, f"{task_id} is already completed", {"completed": False}
+    if task.state in ACTIVE:
+        board._check_owner(task, session)   # başka oturumun görevi: hiçbir adım (commit, test, birleştirme) atılmaz
+    if task.state not in ACTIVE:
+        return EXIT_ERROR, (f"{task_id} is {task.state}; only running, reviewing or testing tasks can "
+                            "be finished"), {"completed": False}
+    ws = ws_of(task)
+    ws_path = Path(ws["path"]) if ws and Path(ws.get("path", "")).is_dir() else None
+    out: list[str] = []
+    checkpoint: dict | None = None
+    if ws_path is not None:
+        checkpoint = workspace.checkpoint(ws_path, f"{task.id}: checkpoint (round {task.epoch})", settings)
+
+    # 1. Testler (gerekliyse ve aynı içerikte geçen bir koşu yoksa).
+    if run_tests and gates.tests_required(task, settings):
+        reused = _reusable_pass(task, settings, fingerprint(project, task))
+        if reused is None:
+            command = list(settings["quality_gates"].get("test_command") or [])
+            if not command:
+                last = next((e for e in reversed(task.evidence) if e.get("kind") == "test"), None)
+                command = list(last.get("command", [])) if last else []
+            if not command:
+                return EXIT_GATE, (f"{task_id}: no test command is pinned and none was run for this task. Pin one "
+                                   "('agentnexus config test-command -- <command>', user) or have the implementing "
+                                   f"agent run 'agentnexus task verify {task_id} -- <command>'"), {"completed": False}
+            task, entry = run_task_tests(project, store, task_id, session, command, timeout, settings)
+            if entry["exit_code"] != 0:
+                text = (f"{task_id}: tests FAILED (exit {entry['exit_code']}, {entry['id']}, "
+                        f"{entry['duration_s']}s)")
+                if entry.get("failing"):
+                    text += "\n  failing: " + ", ".join(entry["failing"][:10])
+                tail = (entry.get("tail") or "").strip().splitlines()[-12:]
+                if tail:
+                    text += "\n  " + "\n  ".join(tail)
+                if task.state == FAILED:
+                    return EXIT_LIMIT, text + ("\n  correction limit reached: task marked failed. Stop and report "
+                                               "the unresolved failure."), {"completed": False, "evidence": entry}
+                used = len(task.attempts)
+                limit = settings["self_healing"]["max_attempts"]
+                return EXIT_TESTS_FAILED, text + (
+                    f"\n  next: agentnexus task attempt {task_id} --agent debugger --note \"<hypothesis>\" "
+                    f"({used}/{limit} used), delegate the fix, then finish again"), {"completed": False,
+                                                                                    "evidence": entry}
+            out.append(f"  tests: {entry['id']} passed ({entry['duration_s']}s)")
+        else:
+            out.append(f"  tests: {reused['id']} still valid (content unchanged)")
+        task = store.load().get(task_id)
+
+    # 2. Kapılar (bütünleştirmeden önce): onay doğrulaması, kapsam, inceleme…
+    _verify_approvals_for(project, store, task_id)
+    task = store.load().get(task_id)
+    fp = fingerprint(project, task)
+    diff = changed(project, task)
+    observed = _guards_observed(project, task)
+    results = gates.evaluate(task, settings, fp, observed, diff)
+    if not gates.passed(results):
+        text = "\n".join([f"Cannot complete {task_id}:"] + _gate_lines(results))
+        failed = {r.gate for r in results if r.status == gates.FAIL}
+        if "review" in failed and failed <= {"review", "approval"}:
+            from agentnexus.cli_runtime import write_review_packet
+            packet = _short(project, str(write_review_packet(project, task)))
+            text += (f"\n  next: have nexus-reviewer read {packet} and record its verdict with 'agentnexus task "
+                     f"review {task_id} --reviewer nexus-reviewer --verdict …', then finish again")
+        return EXIT_GATE, text, {"completed": False, "gates": [r.to_dict() for r in results]}
+
+    # 3. Bütünleştirme (worktree kipinde): squash birleştirme + gerekirse yeniden doğrulama.
+    note: dict | None = None
+    if ws_path is not None and checkpoint is not None:
+        with git_lock(project):
+            try:
+                workspace.ensure_integration(project, settings)
+                merged = workspace.integrate(project, task.id, task.title, settings)
+            except IntegrationConflict as exc:
+                return EXIT_INTEGRATION, (
+                    f"{task_id}: {exc}.\n  next: agentnexus task attempt {task_id} --note \"merge conflict\"; have "
+                    f"the implementing agent run 'agentnexus task sync {task_id}' in its workspace, resolve the "
+                    "conflicts and finish again"), {"completed": False, "conflicts": exc.paths}
+            post: dict | None = None
+            if not merged["empty"] and merged["tree"] != checkpoint["tree"] and gates.tests_required(task, settings):
+                command = list(settings["quality_gates"].get("test_command") or [])
+                if not command:
+                    last = next((e for e in reversed(task.evidence)
+                                 if e.get("kind") == "test" and e.get("exit_code") == 0), None)
+                    command = list(last.get("command", [])) if last else []
+                if command:
+                    integ_path = workspace.integration_path(state.canonical_root(project))
+                    workspace.link_shared_paths(state.canonical_root(project), integ_path, settings)
+                    try:
+                        post = run_verification(command, integ_path, timeout)
+                    except VerifyError as exc:
+                        workspace.rollback_integration(project, merged["previous"])
+                        return EXIT_ERROR, f"{task_id}: could not verify the integrated result: {exc}", {
+                            "completed": False}
+                    if post["exit_code"] != 0:
+                        workspace.rollback_integration(project, merged["previous"])
+                        post.update({"phase": "integration", "fingerprint": merged["tree"]})
+                        with store.transaction(f"task finish {task_id} (integration tests failed)") as board:
+                            task = board.record_test(task_id, post,
+                                                     max_attempts=settings["self_healing"]["max_attempts"],
+                                                     now=now_utc(), session=session)
+                            _write_board(project, board)
+                        text = (f"{task_id}: passes alone but FAILS together with work integrated meanwhile "
+                                f"(exit {post['exit_code']}, {task.evidence[-1]['id']}); the merge was undone")
+                        if post.get("failing"):
+                            text += "\n  failing: " + ", ".join(post["failing"][:10])
+                        if task.state == FAILED:
+                            return EXIT_LIMIT, text + "\n  correction limit reached: task marked failed.", {
+                                "completed": False}
+                        return EXIT_TESTS_FAILED, text + (
+                            f"\n  next: agentnexus task attempt {task_id} --note \"fails after integration\"; have "
+                            f"the implementing agent run 'agentnexus task sync {task_id}', fix and finish again"), {
+                            "completed": False}
+            note = {"commit": merged["commit"], "tree": merged["tree"], "previous": merged["previous"],
+                    "source_commit": checkpoint["commit"], "empty": merged["empty"],
+                    "post_tests": ({"exit_code": post["exit_code"], "command": post["command"],
+                                    "duration_s": post["duration_s"]} if post else None)}
+
+            # 4. Tamamla (kapılar aynı girdilerle yeniden değerlendirilir).
+            try:
+                with store.transaction(f"task finish {task_id}") as board:
+                    board.record_note(task_id, "integration", note, now_utc())
+                    results = board.complete(task_id, settings, session=session, now=now_utc(), fingerprint=fp,
+                                             guards_observed=observed, changed=diff)
+                    current = board.get(task_id)
+                    current.workspace = {**(current.workspace or {}), "integrated": merged["commit"],
+                                         "tree": checkpoint["tree"], "changed": (diff or [])[:500]}
+                    _write_board(project, board)
+            except GateError:
+                if not merged["empty"]:
+                    workspace.rollback_integration(project, merged["previous"])
+                raise
+            applied = None
+            if settings["integration"]["apply"] == "auto":
+                applied = workspace.apply_to_user_branch(project, ws.get("base_branch"))
+            removed = False
+            if settings["workspace"]["cleanup"] == "on-complete":
+                removed = workspace.remove_workspace(project, ws_path)
+                if removed:
+                    with store.transaction(f"task finish {task_id} cleanup") as board:
+                        current = board.get(task_id)
+                        current.workspace = {**(current.workspace or {}), "removed": True}
+        out.append(f"  integrated: {merged['commit'][:10]} on {workspace.INTEGRATION_BRANCH}"
+                   + (" (already contained)" if merged["empty"] else "")
+                   + (f"; post-merge tests passed ({post['duration_s']}s)" if post else ""))
+        if applied is not None:
+            out.append("  applied to your branch (fast-forward)" if applied.get("applied") else
+                       f"  NOT applied to your branch: {applied.get('reason')} — run 'agentnexus integrate --apply' "
+                       "when ready")
+        else:
+            pending = workspace.pending_count(state.canonical_root(project))
+            if pending:
+                out.append(f"  {pending} integrated commit(s) wait on {workspace.INTEGRATION_BRANCH}; the user "
+                           "applies them with 'agentnexus integrate --apply'")
+    else:
+        with store.transaction(f"task finish {task_id}") as board:
+            results = board.complete(task_id, settings, session=session, now=now_utc(), fingerprint=fp,
+                                     guards_observed=observed, changed=diff)
+            _write_board(project, board)
+    task = store.load().get(task_id)
+    metrics.record(project, "task_completed", task=task.id, agent=task.agent, session=session)
+    warn = [r for r in results if r.status == gates.WARN]
+    summary = f"{task.id} completed: {task.title}"
+    try:
+        append_memory(project, "progress.md", summary + "\n" + "\n".join(
+            [line.strip() for line in out] + [f"{r.gate}: {r.detail}" for r in results if r.status != gates.SKIP]))
+    except OSError:
+        pass
+    shown = warn if run_tests else results   # `finish`: kısa çıktı; `complete`: tüm kapılar (v0.2.x biçimi)
+    text = "\n".join([f"Completed {task.id}:" if not run_tests else f"Completed {task.id}"] + out
+                     + _gate_lines(shown))
+    return EXIT_OK, text, {"completed": True, "task": _summary(task), "gates": [r.to_dict() for r in results],
+                           "integration": note}
+
+
+def finish(args: argparse.Namespace, store: TaskStore, session: str | None, run_tests: bool = True) -> int:
+    from agentnexus.cli_tasks import _emit
+
+    project = Path(args.project_dir)
+    settings = load_settings(project)
+    ids = list(getattr(args, "task_ids", None) or [args.task_id])
+    worst, texts, data = EXIT_OK, [], []
+    for task_id in ids:
+        try:
+            code, text, info = finish_one(project, store, task_id, session, settings, run_tests=run_tests,
+                                          timeout=getattr(args, "timeout", 1200.0))
+        except GateError as exc:
+            code, text = EXIT_GATE, "\n".join([f"Cannot complete {task_id}:"] + _gate_lines(exc.results))
+            info = {"completed": False, "gates": [r.to_dict() for r in exc.results]}
+        except AttemptLimitError as exc:
+            code, text, info = EXIT_LIMIT, f"agentnexus: {exc}", {"completed": False}
+        except VerifyError as exc:
+            code, text, info = EXIT_ERROR, f"agentnexus: verify: {exc}", {"completed": False}
+        except (TaskError, WorkspaceError, state.StateError) as exc:
+            code, text, info = EXIT_ERROR, f"{task_id}: {exc}", {"completed": False}
+        texts.append(text)
+        data.append({"id": task_id, "exit": code, **info})
+        worst = max(worst, code) if code != EXIT_OK else worst
+    payload = data[0] if len(data) == 1 and not getattr(args, "task_ids", None) else {"results": data}
+    _emit(args, payload, "\n".join(texts))
+    return worst
+
+
+# --- sync / waive --------------------------------------------------------------------
+
+def sync(args: argparse.Namespace, store: TaskStore) -> int:
+    project = Path(args.project_dir)
+    settings = load_settings(project)
+    task = store.load().get(args.task_id)
+    ws = ws_of(task)
+    if not ws or not Path(ws["path"]).is_dir():
+        print(f"{task.id} has no task workspace; nothing to sync")
+        return EXIT_OK
+    path = Path(ws["path"])
+    workspace.checkpoint(path, f"{task.id}: checkpoint before sync", settings)
+    with git_lock(project):
+        workspace.ensure_integration(project, settings)
+    conflicts = workspace.sync_task_branch(path, settings)
+    if conflicts:
+        print(f"{task.id}: merged {workspace.INTEGRATION_BRANCH} into the task branch with CONFLICTS in: "
+              + ", ".join(conflicts[:20]) + f"\n  resolve them in {path} (edit the files, remove the conflict "
+              "markers), then run the tests; AgentNexus commits the resolution when you verify")
+        return EXIT_INTEGRATION
+    print(f"{task.id}: task branch now contains the latest integrated work")
+    return EXIT_OK
+
+
+# --- brief ---------------------------------------------------------------------------
+
+def add_flow_parsers(sub: argparse._SubParsersAction) -> None:
+    p = sub.add_parser("brief", help="one compact snapshot for the orchestrator: project, tests, workspace, "
+                                     "interrupted/active/ready tasks")
+    p.add_argument("--project-dir", type=Path, default=None)
+    p.add_argument("--session", default=None)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("integrate", help="status of integrated work; --apply fast-forwards your branch to it")
+    p.add_argument("--project-dir", type=Path, default=None)
+    p.add_argument("--apply", action="store_true", help="fast-forward the current branch (never forces; your "
+                                                        "uncommitted changes are never overwritten)")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("workspace", help="task workspaces (git worktrees)")
+    wsub = p.add_subparsers(dest="workspace_command", required=True)
+    q = wsub.add_parser("list", help="task workspaces and their state")
+    q.add_argument("--project-dir", type=Path, default=None)
+    q.add_argument("--json", action="store_true")
+    q = wsub.add_parser("prune", help="remove CLEAN workspaces of completed tasks (branches are kept)")
+    q.add_argument("--project-dir", type=Path, default=None)
+
+
+def workspace_summary(project: Path, settings: dict) -> dict:
+    root = state.canonical_root(project)
+    wanted = settings["workspace"]["mode"]
+    reason = None if wanted == "shared" else workspace.unsupported_reason(root)
+    usable = wanted != "shared" and reason is None
+    info = {"mode": "worktree" if usable else "shared",
+            "reason": "workspace.mode is 'shared'" if wanted == "shared" else reason,
+            "apply": settings["integration"]["apply"], "pending": 0, "base_branch": None}
+    if usable:
+        info["base_branch"] = workspace.current_branch(root)
+        info["pending"] = workspace.pending_count(root)
+    return info
+
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    from datetime import timedelta
+
+    from agentnexus.cli_tasks import _line, _session, _summary, json_text, resolve_project_dir
+    from agentnexus.detect import detect
+
+    project = resolve_project_dir(args.project_dir)
+    args.project_dir = project
+    session = _session(args)
+    settings = load_settings(project)
+    board = TaskStore(project).load()
+    now = now_utc()
+    stale = timedelta(minutes=settings["recovery"]["stale_after_minutes"])
+    interrupted = board.interrupted(session, now, stale)
+    elsewhere = board.active_elsewhere(session, now, stale)
+    active = [t for t in board.active() if t not in interrupted and t not in elsewhere]
+    ready = board.parallel_batch()
+    counts: dict[str, int] = {}
+    for t in board.tasks.values():
+        counts[t.state] = counts.get(t.state, 0) + 1
+    ws = workspace_summary(project, settings)
+    cmd = settings["quality_gates"].get("test_command")
+    kind = detect(project).get("kind")
+    data = {"project": str(project), "kind": kind, "test_command": cmd, "workspace": ws, "counts": counts,
+            "interrupted": [_summary(t) for t in interrupted], "active_elsewhere": [_summary(t) for t in elsewhere],
+            "active": [_summary(t) for t in active], "ready": [_summary(t) for t in ready],
+            "max_attempts": settings["self_healing"]["max_attempts"]}
+    if args.json:
+        print(json_text(data))
+        return EXIT_OK
+    lines = [f"project: {project} ({kind})",
+             "tests: " + (f"`{shlex.join(cmd)}` (pinned)" if cmd else "NOT PINNED — the implementing agent runs "
+                          "'agentnexus task verify <ID> -- <command>'"),
+             "workspace: " + ("one git worktree per task" if ws["mode"] == "worktree"
+                              else f"shared project directory ({ws['reason']})")
+             + (f"; {ws['pending']} integrated commit(s) not yet applied to '{ws['base_branch']}' "
+                f"(apply={ws['apply']})" if ws["pending"] else ""),
+             "tasks: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none")]
+    for label, items in (("INTERRUPTED (verify before anything new: agentnexus task recover --apply)", interrupted),
+                         ("active in ANOTHER live session (do not touch)", elsewhere),
+                         ("active in this session", active), ("ready now (conflict-free batch)", ready)):
+        if items:
+            lines.append(f"{label}:")
+            lines += [_line(t) for t in items]
+    print("\n".join(lines))
+    return EXIT_OK
+
+
+def cmd_integrate(args: argparse.Namespace) -> int:
+    from agentnexus.cli_tasks import json_text, resolve_project_dir
+
+    project = resolve_project_dir(args.project_dir)
+    settings = load_settings(project)
+    root = state.canonical_root(project)
+    reason = workspace.unsupported_reason(root)
+    if reason is not None:
+        print(f"nothing to integrate: {reason}")
+        return EXIT_OK
+    branch = workspace.current_branch(root)
+    pending = workspace.pending_count(root, branch)
+    data: dict = {"branch": branch, "integration_branch": workspace.INTEGRATION_BRANCH, "pending": pending,
+                  "apply": settings["integration"]["apply"]}
+    if args.apply:
+        with git_lock(project):
+            result = workspace.apply_to_user_branch(root, branch)
+        data["result"] = result
+        if args.json:
+            print(json_text(data))
+        elif result.get("applied"):
+            print(f"applied {result['applied_commits']} commit(s) to '{branch}' (fast-forward)")
+        else:
+            print(f"not applied: {result.get('reason')}"
+                  + ("" if not pending else
+                     f"\n{pending} commit(s) remain on {workspace.INTEGRATION_BRANCH}; nothing in your working "
+                     "tree was changed"))
+        return EXIT_OK if (result.get("applied") or not pending) else EXIT_ERROR
+    if args.json:
+        print(json_text(data))
+    else:
+        print(f"{pending} integrated commit(s) on {workspace.INTEGRATION_BRANCH} not yet in '{branch}'"
+              + (" — apply with: agentnexus integrate --apply" if pending else ""))
+    return EXIT_OK
+
+
+def cmd_workspace(args: argparse.Namespace) -> int:
+    from agentnexus.cli_tasks import json_text, resolve_project_dir
+
+    project = resolve_project_dir(args.project_dir)
+    root = state.canonical_root(project)
+    store = TaskStore(project)
+    board = store.load()
+    rows = []
+    for task in board.tasks.values():
+        ws = ws_of(task)
+        if not ws:
+            continue
+        path = Path(ws.get("path", ""))
+        rows.append({"task": task.id, "state": task.state, "path": str(path), "branch": ws.get("branch"),
+                     "exists": path.is_dir(), "integrated": ws.get("integrated")})
+    if args.workspace_command == "list":
+        if args.json:
+            print(json_text({"workspaces": rows}))
+        else:
+            print("\n".join(f"  {r['task']} {r['state']:<9} {'present' if r['exists'] else 'removed'}  "
+                            f"{r['branch']}  {r['path']}" for r in rows) or "No task workspaces.")
+        return EXIT_OK
+    removed, kept = [], []
+    with git_lock(project):
+        for row in rows:
+            if row["state"] != COMPLETED or not row["exists"]:
+                continue
+            if workspace.remove_workspace(root, Path(row["path"])):
+                removed.append(row["task"])
+            else:
+                kept.append(row["task"])
+        if removed:
+            with store.transaction("workspace prune") as board:
+                for task_id in removed:
+                    task = board.get(task_id)
+                    task.workspace = {**(task.workspace or {}), "removed": True}
+    print(f"removed {len(removed)} clean workspace(s)" + (f": {', '.join(removed)}" if removed else "")
+          + (f"; kept (uncommitted changes): {', '.join(kept)}" if kept else ""))
+    return EXIT_OK

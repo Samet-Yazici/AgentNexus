@@ -54,6 +54,8 @@ DEFAULTS: dict = {
         "mode": "auto",
         # Her çalışma alanına bağlanacak izlenmeyen yollar (ör. node_modules, .venv).
         "link": [],
+        # Görev içeriği sayılmayacak ek yol kalıpları (git glob; yerleşik önbellek listesine eklenir).
+        "exclude": [],
         # on-complete: bütünleşen görevin TEMİZ worktree'si kaldırılır (dal kalır).
         "cleanup": "on-complete",
         # AgentNexus'un yerel commit'lerinde kullandığı, açıkça ayrı kimlik.
@@ -123,7 +125,8 @@ def validate_settings(raw: dict) -> dict:
                 if not isinstance(item, str) or not item.strip() or "\n" in item or len(item) > 200:
                     raise ConfigError(f"workspace.{key} must be a non-empty single-line string")
                 out[section][key] = item.strip()
-            elif (section, key) in (("workspace", "link"), ("quality_gates", "test_globs")):
+            elif (section, key) in (("workspace", "link"), ("workspace", "exclude"),
+                                    ("quality_gates", "test_globs")):
                 if not isinstance(item, list) or not all(isinstance(x, str) and x.strip() for x in item):
                     raise ConfigError(f"{section}.{key} must be a list of non-empty strings")
                 if key == "link":
