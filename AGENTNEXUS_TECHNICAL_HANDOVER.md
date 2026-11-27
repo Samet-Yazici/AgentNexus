@@ -354,7 +354,7 @@ five-hour window (read from the owner's own status line). Second batch
 | V2 | Guard trace refreshed only every 30 s → a task started right after another showed "guards not observed" although they ran (would wrongly fail a critical task) | Fixed (1 s) with regression test |
 | V3 | After answering the permission question in a *resumed* `-p` session, skill hooks were gone (Claude Code drops skill hooks on resume) → no automatic metrics for that session | By design of Claude Code; `metrics import-session` imported the three invocations afterwards. Not an issue when the user answers in the same interactive session. |
 | V4 | In the existing-project run the fix succeeded on the first try, so that run did not exercise a correction loop | The loop was exercised in the conflicting-tasks run and in the limit test |
-| V5 | Deleting generated test artifacts was blocked by Claude Code's permission system (no approval given at the prompt), again after the owner authorised it in writing | Left to the owner; exact paths in section 13 |
+| V5 | Deleting generated test artifacts was blocked by Claude Code's permission system (no approval given at the prompt), again after the owner authorised it in writing | Removed by the owner afterwards (section 13) |
 | V6 | Scenario B: the orchestrator delegated the fix without first recording the failing run (`failure_recorded_before_fix: false`). Nothing in v0.2.1 requires it. | Open. Addressed by the "red → green" gate in the v0.3.0 design (§9.2). |
 | V7 | The killed session of scenario D reports no cost. | Its budget cap ($6.00) is booked as a worst case; the real figure is unknown and lower. |
 
@@ -537,18 +537,14 @@ been created or pushed; this needs the owner's explicit approval.
 | Untracked | `uv.lock` (left as is) |
 | CI workflow | `permissions: contents: read`, no secrets, no Claude credentials, live tests skipped without `AGENTNEXUS_LIVE`; actions pinned by tag, not by commit id |
 
-### Left for the owner to delete (the removal command was not approved)
+### Cleanup of generated artifacts — done
 
-- `dist/` in the repository (two build artifacts, git-ignored)
-- the validation session's scratch directory (a per-session temporary directory)
-  (about 45 MB of temporary test projects, reviewer repro files and logs; the
-  evidence worth keeping was copied to `validation-evidence/`)
-- `validation-evidence/sbx/` (sandbox probe project) and `/tmp/an-unrelated`
-
-The owner authorised these four deletions in writing; the removal command was
-nevertheless declined at Claude Code's permission prompt three times and was
-not retried. New probe directories `validation-evidence/probe3/` and
-`probe4/` are evidence (git-ignored) and are not on the deletion list.
+Removed by the owner on 2026-11-27 (the assistant's own removal command had
+been declined at Claude Code's permission prompt three times and was not
+retried): `dist/` in the repository, the validation session's scratch
+directory, `validation-evidence/sbx/` and `/tmp/an-unrelated`. Verified
+afterwards: all four are gone; `validation-evidence/` (logs, hash inventories,
+`live-report.json`, `probe3/`, `probe4/`, `tools/`) and `uv.lock` are intact.
 
 ## 14. Recommended next phase
 
