@@ -149,3 +149,46 @@ def test_claude_dir_still_supported(claude_dir, project, cmd, capsys):
         assert data["installed"] and data["effective_scope"] == "explicit"
     else:
         assert any(c["name"] == "manifest[explicit]" and c["status"] == "ok" for c in data["checks"])
+
+
+# --- v0.2.1: kullanıcıya yönelik ek denetimler --------------------------------
+
+def test_doctor_reports_missing_cli_on_path(project, capsys, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    code, doc = doctor_json(capsys, "--project-dir", project)
+    check = next(c for c in doc["checks"] if c["name"] == "agentnexus-cli")
+    assert code == 0 and check["status"] == "warn" and "not on PATH" in check["detail"]
+
+
+def test_doctor_flags_outdated_installation(isolated_home, project, capsys, monkeypatch):
+    import agentnexus
+    monkeypatch.setattr("agentnexus.installer.__version__", "0.1.0")
+    run("install", "--project-dir", project)
+    # undo() KULLANMA: sahte HOME yalıtımını da geri alırdı.
+    monkeypatch.setattr("agentnexus.installer.__version__", agentnexus.__version__)
+    code, doc = doctor_json(capsys, "--project-dir", project)
+    check = next(c for c in doc["checks"] if c["name"] == "upgrade[user]")
+    assert check["status"] == "warn" and "v0.1.0" in check["detail"]
+
+
+@pytest.mark.parametrize("reported,status,word", [
+    ("2.0.10 (Claude Code)", "warn", "older"), ("2.1.332 (Claude Code)", None, None),
+    ("3.0.1 (Claude Code)", "ok", "newer"), ("unparseable", None, None),
+])
+def test_doctor_compares_claude_code_version(project, capsys, monkeypatch, reported, status, word):
+    from agentnexus.providers.base import DetectResult
+    monkeypatch.setattr("agentnexus.providers.claude_code.ClaudeCodeAdapter.detect",
+                        lambda self: DetectResult(True, f"/usr/bin/claude ({reported})"))
+    capsys.readouterr()
+    run("doctor", "--project-dir", project, "--json")
+    checks = {c["name"]: c for c in json.loads(capsys.readouterr().out)["checks"]}
+    if status is None:
+        assert "claude-code-version" not in checks
+    else:
+        assert checks["claude-code-version"]["status"] == status and word in checks["claude-code-version"]["detail"]
+
+
+def test_doctor_explains_guard_hook_scope_for_project_installs(project, capsys):
+    run("install", "--scope", "project", "--project-dir", project)
+    code, doc = doctor_json(capsys, "--project-dir", project)
+    assert any(c["name"] == "guard-hooks" and "trust" in c["detail"] for c in doc["checks"])

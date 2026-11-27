@@ -3,17 +3,28 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import sys
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
+from agentnexus import __version__
 from agentnexus.fsutil import UnsafePathError, safe_join, sha256_file
 from agentnexus.manifest import ManifestError, load_manifest
 from agentnexus.memory import MEMORY_FILES, ConfigError, load_config, memory_root
 from agentnexus.providers.base import ProviderAdapter
 
 OK, WARN, FAIL = "ok", "warn", "fail"
+
+# AgentNexus'un canlı testlerle doğrulandığı Claude Code sürümü.
+VERIFIED_CLAUDE_CODE = (2, 1, 332)
+
+
+def _parse_version(text: str) -> tuple[int, ...] | None:
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(int(g) for g in match.groups()) if match else None
 
 
 @dataclass
@@ -218,11 +229,40 @@ def run_checks(
     if detect:
         found = adapter.detect()
         checks.append(Check(OK if found.found else WARN, adapter.name, found.detail))
+        version = _parse_version(found.detail) if found.found else None
+        verified = ".".join(map(str, VERIFIED_CLAUDE_CODE))
+        if version is not None and version < VERIFIED_CLAUDE_CODE:
+            checks.append(Check(WARN, "claude-code-version",
+                                f"{'.'.join(map(str, version))} is older than {verified}, the version AgentNexus "
+                                "was verified with (nested subagents, skill hooks and --fallback-model may differ)"))
+        elif version is not None and version > VERIFIED_CLAUDE_CODE:
+            checks.append(Check(OK, "claude-code-version",
+                                f"{'.'.join(map(str, version))} is newer than the verified {verified}; hook and "
+                                "transcript behaviour is re-checked only by the live test suite"))
+
+    # Skill'ler ve koruyucu hook'lar `agentnexus` komutunu PATH'ten çağırır.
+    cli = shutil.which("agentnexus")
+    if cli is None:
+        checks.append(Check(WARN, "agentnexus-cli",
+                            "'agentnexus' is not on PATH: skills fall back to degraded mode and guard / metrics "
+                            "hooks cannot run inside Claude Code"))
+    else:
+        checks.append(Check(OK, "agentnexus-cli", cli))
 
     infos = [inspect_target(adapter, target, scope) for scope, target in targets]
     for info in infos:
         checks.extend(_target_checks(adapter, info))
     installed = [i for i in infos if i["installed"]]
+    for info in installed:
+        if info["version"] and info["version"] != __version__:
+            checks.append(Check(WARN, f"upgrade[{info['scope']}]",
+                                f"installed files are v{info['version']} but this is agentnexus v{__version__}; "
+                                "run 'agentnexus install' to upgrade (user-edited files are kept)"))
+    if installed and all(i["scope"] == "project" for i in installed):
+        checks.append(Check(OK, "guard-hooks",
+                            "project-scope agents: Claude Code runs their guard hooks only after you accept the "
+                            "workspace trust dialog, and never in 'claude -p' runs (use a user-scope install or "
+                            "'claude --agents \"$(agentnexus agents-json)\"' there)"))
     if len(infos) > 1 and not installed:
         checks.append(Check(WARN, "installation", "AgentNexus is not installed in any scope"))
     scopes = {i["scope"] for i in installed}

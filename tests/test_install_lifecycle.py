@@ -98,7 +98,9 @@ def test_upgrade_updates_managed_files_and_removes_stale_ones(user_config, tmp_p
     assert load_manifest(claude).version == "0.1.0"
     edited = claude / "agents" / "nexus-reviewer.md"
     edited.write_text(edited.read_text() + "\nmy extra rule\n", encoding="utf-8")
-    monkeypatch.undo()
+    # undo() KULLANMA: sahte HOME yalıtımını da geri alırdı.
+    monkeypatch.setattr("agentnexus.providers.claude_code.__version__", agentnexus.__version__)
+    monkeypatch.setattr(installer, "__version__", agentnexus.__version__)
 
     upgrade = plan(claude)
     assert len(upgrade.by_kind(UPDATE)) == TOTAL - 1            # sürüm başlığı değişti
