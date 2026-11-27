@@ -280,6 +280,7 @@ _GH = "gh" + "p_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 _AWS = "AK" + "IA" + "IOSFODNN7EXAMPLE"
 _PEM = "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END RSA " + "PRIVATE KEY-----"
 _JWT = "ey" + "JhbGciOiJIUzI1NiJ9." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+_DBURL = "postgres://admin:" + "s3cr3tpw" + "@db.internal"
 
 
 @pytest.mark.parametrize("text,leaked", [
@@ -288,7 +289,7 @@ _JWT = "ey" + "JhbGciOiJIUzI1NiJ9." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJ
     ("aws " + _AWS + " used", _AWS),
     ("Authorization: Bearer abcdef1234567890abcdef", "abcdef1234567890"),
     ('db_password = "hunter2-very-secret"', "hunter2"),
-    ("connecting to postgres://EXAMPLE-REMOVED@db.internal:5432/app", "s3cr3tpw"),
+    ("connecting to " + _DBURL + ":5432/app", "s3cr3tpw"),
     (_PEM, "MIIEvQIBADANBg"),
     ("jwt " + _JWT, "SflKxwRJSMeKKF2QT4"),
 ])
