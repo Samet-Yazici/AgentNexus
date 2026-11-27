@@ -413,3 +413,37 @@ def test_another_session_cannot_widen_an_active_tasks_scope():
     b.add_scope("T-0001", ["other.py"], at(3), session="s")              # görevi yürüten oturum
     b.add_scope("T-0001", ["third.py"], at(4))                           # oturumsuz: kullanıcının terminali
     assert b.get("T-0001").files == ["a.py", "other.py", "third.py"]
+
+
+# --- yeniden yazılan komutlar gerçek bir kabukta ---------------------------------------
+
+def _posix_shell() -> str | None:
+    """Claude Code'un Bash aracının arkasındaki türden bir kabuk: POSIX'te bash, Windows'ta Git Bash."""
+    if os.name == "nt":
+        found = shutil.which("git")
+        candidate = os.path.join(os.path.dirname(os.path.dirname(found)), "bin", "bash.exe") if found else ""
+        return candidate if os.path.isfile(candidate) else None
+    return shutil.which("bash")
+
+
+@needs_git
+@pytest.mark.skipif(_posix_shell() is None, reason="no POSIX shell (bash / Git Bash) available")
+def test_rewritten_commands_really_run_in_a_posix_shell(repo):
+    """Hook'un yeniden yazdığı komutlar kabukta gerçekten çalıştırılır (Windows'ta Git Bash ile):
+    yazan ajanın komutu görev çalışma alanında koşar, orkestratörün komutu kimliği görür."""
+    shell = _posix_shell()
+    start(repo, ("a", "src"))
+    spec = rewritten(hook(["guard-bash", "writer"], payload(repo, command="echo from-agent > marker.txt"), repo))
+    done = subprocess.run([shell, "-c", spec["updatedInput"]["command"]], cwd=repo, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert (ws(repo) / "marker.txt").read_text(encoding="utf-8").strip() == "from-agent"
+    assert not (repo / "marker.txt").exists()                               # ana proje dizinine yazılmadı
+
+    data = {"cwd": str(repo), "session_id": "s1", "agent_id": "orch-9", "agent_type": "nexus-orchestrator",
+            "tool_input": {"command": 'agentnexus --version; echo "id=$AGENTNEXUS_AGENT_ID type=$AGENTNEXUS_AGENT_TYPE"'}}
+    spec = rewritten(hook(["guard-bash", "orchestrator"], data, repo))
+    env = {**os.environ, "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")}
+    done = subprocess.run([shell, "-c", spec["updatedInput"]["command"]], cwd=repo, capture_output=True, text=True,
+                          env=env)
+    assert done.returncode == 0, done.stderr
+    assert "id=orch-9 type=nexus-orchestrator" in done.stdout and "agentnexus" in done.stdout

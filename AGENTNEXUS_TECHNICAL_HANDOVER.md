@@ -262,6 +262,16 @@ fast-forward).
 | 6 | + light hook path, auto-approval limited to `agentnexus` calls | **21 / 21 passed** |
 | 7 | + documentation, scope-ownership check, worktree cleanup (640 tests) | **21 / 21 passed** |
 
+A further job, *Claude Code presence* (Ubuntu and Windows), installs Claude
+Code itself without an account and checks that AgentNexus installs into its
+real configuration directory, that `doctor` finds and parses the installed
+version, and that uninstalling works. Result: not yet executed.
+
+The hook rewrites are also executed for real in CI: the command a guard hook
+returns for a writing agent is run in a POSIX shell (Git Bash on the Windows
+runners) and must land in the task workspace; the orchestrator's rewritten
+command must see the exported identity.
+
 Windows defects found by CI — all in the tests, none in the product: relative
 paths compared with `/` (3 tests), files read/written without an explicit
 UTF-8 encoding (cp1252 default), an unquoted Windows path inside a POSIX shell
@@ -368,8 +378,11 @@ booked, of which $6.0 was a worst-case placeholder for a killed session).
 | Hash inventory of `~/.claude` before/after (settings, `CLAUDE.md`, agents, skills, commands, hooks, scripts, manifest) | 492 files; **21 changed, all in AgentNexus' namespace** (20 assets + manifest); 0 added, 0 removed |
 | `agentnexus doctor` | python, claude-code 2.1.332, CLI on PATH, manifest v0.3.0 (9 agents, 11 skills): OK |
 | Real request with only the global installation | section 9.3 |
-| Upgrade path from v0.2.1 state | covered deterministically (`test_state.py`: validated, backed up, old files kept in `.agentnexus/legacy/`); not exercised on a real v0.2.1 project |
-| Build | sdist + wheel build in CI; wheel contains the 20 templates |
+| Upgrade from a real v0.2.1 installation (isolated home directory; v0.2.1 run from the git history, v0.3.0 from the built wheel) | `install`: `update=19, preserve=1` (a user-edited agent file was kept); `doctor` announced the pending state migration; the v0.2.1 project (one completed task, one running) was read, migrated on the first write (backup under the state directory, old files in `.agentnexus/legacy/`, `STATE.md` pointer), the running task was verified and completed by v0.3.0; `state check` clean |
+| Uninstall (same environment) | `remove=19, preserve=1`; the user's own `settings.json`, `CLAUDE.md`, agent and skill were byte-identical before and after; the state directory under `~/.agentnexus/` is left in place by design |
+| Install commands from the README | `uv tool install .` (real machine), `python -m pip install .` and installation from the sdist in clean virtual environments: all give `agentnexus 0.3.0` with the 20 templates. `pipx` is not installed on the development machine: **not executed** |
+| Release artifacts (`uv build`) | wheel 57 files (20 templates, entry point `agentnexus.entry:main`, no file outside the package); sdist 92 files (source, tests, README, LICENSE; no evidence, lock file or caches); neither contains a personal path, address or host |
+| Build in CI | sdist + wheel build job; wheel contains the 20 templates |
 
 Global Claude Code settings, permissions and sandbox configuration were not
 modified.
@@ -445,7 +458,21 @@ all protections are advisory there.
 4. Publishing decisions: repository visibility, PyPI, security contact.
 5. **15 live scenario group(s) not yet re-run on v0.3.0** (section 10).
 
-## 16. Repository and spending
+## 16. Final security and privacy audit (2026-11-27)
+
+| Check | Result |
+|---|---|
+| Remote references | only `refs/heads/main`; the local recovery reference was not pushed |
+| Visibility | private |
+| Commit identities on `main` | one: the owner's GitHub noreply address (author and committer of every commit) |
+| Full history scanned for personal paths, private addresses, hosts and key-shaped strings | no match (the only hit is the redaction pattern in `verify.py`) |
+| Tracked files | 97; none above 200 KB; no evidence, lock or build files |
+| E-mail-shaped strings at HEAD | none besides `example.invalid` test identities and the AgentNexus commit identity |
+| Release artifacts | section 11 |
+| CI | `permissions: contents: read`, no secrets, no Claude credentials |
+
+
+## 17. Repository and spending
 
 - Git history was rewritten before the first push: author e-mail replaced by
   the owner's GitHub noreply address, one personal file-system path and the
