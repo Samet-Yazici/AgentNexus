@@ -23,6 +23,9 @@ class AgentSpec:
     role: str
     description: str
     tools: tuple[str, ...]
+    # Ajan ön bilgisine eklenecek koruyucu PreToolUse hook'ları:
+    # "bash:<rol>" → `agentnexus hook guard-bash <rol>`, "write" → `agentnexus hook guard-write`.
+    guards: tuple[str, ...] = ()
 
 
 _READ = ("Read", "Grep", "Glob")
@@ -34,8 +37,10 @@ AGENTS: tuple[AgentSpec, ...] = (
         "understands the objective, plans a dependency-checked task graph, selects and delegates to the "
         "nexus-* specialists, resolves their conflicts, validates results and gives final approval. "
         "Does not write code itself.",
-        # Write/Edit bilinçli olarak yok: orkestratör iş yapmaz, devreder.
+        # Write/Edit bilinçli olarak yok: orkestratör iş yapmaz, devreder. Bash'i
+        # izin listesiyle sınırlanır (agentnexus + salt-okunur komutlar).
         ("Agent", "Read", "Grep", "Glob", "Bash"),
+        ("bash:orchestrator",),
     ),
     AgentSpec(
         "architect",
@@ -43,30 +48,37 @@ AGENTS: tuple[AgentSpec, ...] = (
         "technology trade-offs and turning goals into an ordered implementation plan. "
         "Records architecture and decisions in .agentnexus/memory.",
         _READ + ("Write", "Edit"),
+        ("write",),
     ),
     AgentSpec(
         "developer",
         "AgentNexus implementation engineer. Use to implement a planned task with small, "
         "tested changes that follow the project's existing conventions.",
         _READ + ("Write", "Edit", "Bash"),
+        ("bash:writer", "write"),
     ),
     AgentSpec(
         "debugger",
         "AgentNexus debugger. Use when a test fails, an error appears or behaviour diverges "
         "from expectations; reproduces, isolates the root cause, then applies a minimal fix.",
         _READ + ("Write", "Edit", "Bash"),
+        ("bash:writer", "write"),
     ),
     AgentSpec(
         "reviewer",
         "AgentNexus code reviewer. Use after changes to check correctness, edge cases, "
-        "readability and test coverage. Read-only; reports findings, does not edit code.",
-        _READ + ("Bash",),
+        "readability and test coverage. Read-only by tool restriction: it has no Bash, Write or Edit "
+        "tools and reports findings only.",
+        # Canlı doğrulandı: `tools` içindeki Bash(desen) kısıt değildir; salt-okunurluk
+        # ancak aracın hiç verilmemesiyle zorlanır.
+        _READ,
     ),
     AgentSpec(
         "security",
         "AgentNexus security auditor. Use to review code and configuration for injection, "
-        "secrets exposure, unsafe defaults, dependency and permission risks. Read-only.",
-        _READ + ("Bash",),
+        "secrets exposure, unsafe defaults, dependency and permission risks. Read-only by tool "
+        "restriction: it has no Bash, Write or Edit tools.",
+        _READ,
     ),
     AgentSpec(
         "researcher",
@@ -79,12 +91,14 @@ AGENTS: tuple[AgentSpec, ...] = (
         "AgentNexus database specialist. Use for schema design, migrations, query performance "
         "and data integrity questions.",
         _READ + ("Write", "Edit", "Bash"),
+        ("bash:writer", "write"),
     ),
     AgentSpec(
         "documentation",
         "AgentNexus technical writer. Use to write or update READMEs, guides, docstrings and "
         "changelogs so they match the actual code.",
         _READ + ("Write", "Edit"),
+        ("write",),
     ),
 )
 
@@ -165,6 +179,37 @@ _ORCHESTRATOR_MODES = {
 }
 
 
+_WRITE_MATCHER = "Write|Edit|MultiEdit|NotebookEdit"
+
+
+def guard_hooks(spec: AgentSpec) -> list[dict]:
+    """Ajanın PreToolUse koruyucu hook'ları (Claude Code hook yapısında)."""
+    out = []
+    for guard in spec.guards:
+        if guard.startswith("bash:"):
+            out.append({"matcher": "Bash", "hooks": [{
+                "type": "command", "command": f"agentnexus hook guard-bash {guard[5:]}", "timeout": 15}]})
+        elif guard == "write":
+            out.append({"matcher": _WRITE_MATCHER, "hooks": [{
+                "type": "command", "command": "agentnexus hook guard-write", "timeout": 15}]})
+    return out
+
+
+def _hooks_yaml(spec: AgentSpec) -> str:
+    entries = guard_hooks(spec)
+    if not entries:
+        return ""
+    lines = ["hooks:", "  PreToolUse:"]
+    for entry in entries:
+        lines.append(f"    - matcher: {_yaml_str(entry['matcher'])}")
+        lines.append("      hooks:")
+        for hook in entry["hooks"]:
+            lines.append("        - type: command")
+            lines.append(f"          command: {_yaml_str(hook['command'])}")
+            lines.append(f"          timeout: {hook['timeout']}")
+    return "\n".join(lines) + "\n"
+
+
 def orchestrator_mode(model: str) -> str:
     family = model_family(model)
     if family == "fable":
@@ -233,7 +278,8 @@ class ClaudeCodeAdapter(ProviderAdapter):
                 f"description: {_yaml_str(spec.description)}\n"
                 f"tools: {', '.join(spec.tools)}\n"
                 f"model: {model}\n"
-                "---\n\n"
+                + _hooks_yaml(spec)
+                + "---\n\n"
             )
             body = _template("agents", f"{spec.role}.md")
             if spec.role == ORCHESTRATOR:
@@ -251,6 +297,26 @@ class ClaudeCodeAdapter(ProviderAdapter):
             body = _template("skills", f"{name}.md")
             assets.append(Asset(f"skills/{name}/SKILL.md", front + header + body, "skill"))
         return assets
+
+    def agents_json(self, models: Mapping[str, str]) -> dict:
+        """`claude --agents '<json>'` için aynı ajan tanımları (araçlar, model, hook'lar dahil).
+
+        CLI'den verilen ajanlar güvenilir sayıldığından koruyucu hook'lar `-p`
+        modunda da çalışır; proje düzeyi ajan dosyalarında çalışmazlar.
+        """
+        out: dict = {}
+        bodies = {a.relpath: a.content for a in self.render_assets(models) if a.kind == "agent"}
+        for spec in AGENTS:
+            name = f"{NAMESPACE}{spec.role}"
+            content = bodies[f"agents/{name}.md"]
+            body = content.split("\n---\n", 1)[1].lstrip("\n")
+            entry: dict = {"description": spec.description, "prompt": body, "tools": list(spec.tools),
+                           "model": models[spec.role]}
+            hooks = guard_hooks(spec)
+            if hooks:
+                entry["hooks"] = {"PreToolUse": hooks}
+            out[name] = entry
+        return out
 
     def detect(self) -> DetectResult:
         exe = shutil.which("claude")

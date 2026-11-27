@@ -29,6 +29,10 @@ DEFAULTS: dict = {
         "test_command": None,
         # Bu önceliklerdeki görevler orkestratörün (Fable/Opus) ya da kullanıcının son onayını ister.
         "approval_priorities": ["critical"],
+        # Açık (varsayılan): orkestratör onayı ancak çalışma modeli transcript'ten
+        # doğrulanmışsa sayılır. Kapatılırsa yapılandırılmış modele güvenilir ve
+        # kapı sonucu bunu "NOT verified" diye yazar.
+        "require_verified_approval": True,
     },
     "self_healing": {
         "max_attempts": 3,
@@ -68,9 +72,9 @@ def validate_settings(raw: dict) -> dict:
         if unknown:
             raise ConfigError(f"'{section}': unknown key(s) {sorted(unknown)}")
         for key, item in value.items():
-            if section == "quality_gates" and key == "require_tests":
+            if section == "quality_gates" and key in ("require_tests", "require_verified_approval"):
                 if not isinstance(item, bool):
-                    raise ConfigError("quality_gates.require_tests must be true or false")
+                    raise ConfigError(f"quality_gates.{key} must be true or false")
                 out[section][key] = item
             elif section == "quality_gates" and key == "review_priorities":
                 out[section][key] = _check_list(section, key, item, PRIORITIES)

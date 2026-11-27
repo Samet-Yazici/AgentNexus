@@ -12,7 +12,6 @@ from dataclasses import dataclass
 
 from agentnexus.profiles import (
     APPROVER_ROLES,
-    ORCHESTRATOR,
     REVIEWER_ROLES,
     TEST_REQUIRED_ROLES,
     is_restricted_orchestrator,
@@ -49,6 +48,47 @@ def review_required(task, settings: dict) -> bool:
 def _latest(items: list[dict], kind: str, roles: frozenset[str] | None = None) -> dict | None:
     matching = [e for e in items if e.get("kind") == kind and (roles is None or e.get("reviewer") in roles)]
     return matching[-1] if matching else None
+
+
+_USER_ALTERNATIVE = "alternative: approve it yourself in a terminal with 'agentnexus task approve {id}'"
+
+
+def _user_confirmation(evidence: dict, gate: str) -> GateResult:
+    if evidence.get("verification_source") != "interactive-tty":
+        return GateResult(gate, FAIL, "user verdict was not confirmed interactively (use 'agentnexus task approve')")
+    return GateResult(gate, PASS, f"{evidence['id']}: approved by the user (interactive terminal, "
+                                  f"{evidence.get('verified_at')})")
+
+
+def _orchestrator_approval(task, evidence: dict, settings: dict) -> GateResult:
+    configured = evidence.get("configured_model") or evidence.get("orchestrator_model")
+    alternative = _USER_ALTERNATIVE.format(id=task.id)
+    if not settings["quality_gates"]["require_verified_approval"]:
+        # Açıkça gevşetilmiş ayar: yapılandırılmış modele güvenilir ve bu, sonuçta yazılır.
+        if is_restricted_orchestrator(configured or ""):
+            return GateResult("approval", FAIL, f"approval came from a restricted fallback orchestrator "
+                                                f"({configured or 'model unknown'}); needs Fable/Opus; {alternative}")
+        return GateResult("approval", PASS, f"{evidence['id']}: approved by orchestrator — configured model "
+                                            f"{configured}, runtime model NOT verified "
+                                            "(require_verified_approval is off)")
+    runtime = evidence.get("verified_runtime_model")
+    if not runtime:
+        return GateResult(
+            "approval", FAIL,
+            f"orchestrator approval {evidence['id']} is unverified: the runtime model could not be confirmed from "
+            f"the Claude Code session transcript (configured: {configured or 'unknown'}). Run 'agentnexus task "
+            f"verify-approval {task.id}' from the same machine, or {alternative}")
+    issuer = evidence.get("issuer_agent_type")
+    if issuer not in ("nexus-orchestrator", "main-session"):
+        return GateResult("approval", FAIL, f"the approval command was issued by '{issuer}', not by the "
+                                            f"orchestrator; {alternative}")
+    if is_restricted_orchestrator(runtime):
+        return GateResult("approval", FAIL, f"approval was given by a restricted fallback model ({runtime}, "
+                                            f"verified); needs Fable/Opus; {alternative}")
+    return GateResult("approval", PASS,
+                      f"{evidence['id']}: approved by {issuer} — runtime model {runtime} (verified from "
+                      f"{evidence.get('verification_source')} at {evidence.get('verified_at')}), configured "
+                      f"{configured}")
 
 
 def approval_required(task, settings: dict) -> bool:
@@ -97,6 +137,9 @@ def evaluate(task, settings: dict) -> list[GateResult]:
                                       f"{', '.join(sorted(REVIEWER_ROLES))} required"))
         elif latest.get("reviewer") == task.agent:
             results.append(GateResult("review", FAIL, "review was not independent (reviewer is the implementer)"))
+        elif latest.get("reviewer") == "user" and latest.get("verification_source") != "interactive-tty":
+            results.append(GateResult("review", FAIL, "user review was not confirmed interactively "
+                                                      "(use 'agentnexus task approve')"))
         elif last_attempt and latest["at"] <= last_attempt:
             results.append(GateResult("review", FAIL, "code was corrected after the last review"))
         elif latest.get("verdict") != "approve":
@@ -106,8 +149,10 @@ def evaluate(task, settings: dict) -> list[GateResult]:
     else:
         results.append(GateResult("review", SKIP, "not a significant change"))
 
-    # 3. Son onay: kritik görevlerde orkestratörün (kısıtlı yedek modda değilken)
-    #    ya da kullanıcının en son kararı "approve" olmalı.
+    # 3. Son onay: kritik görevlerde orkestratörün ya da kullanıcının en son kararı
+    #    "approve" olmalı. Orkestratör onayı, GERÇEK çalışma modeli Claude Code
+    #    transcript'inden doğrulanmış ve Fable/Opus ailesindense sayılır;
+    #    kullanıcı onayı yalnız etkileşimli terminalde verilmişse sayılır.
     if approval_required(task, settings):
         latest = _latest(task.evidence, "review", APPROVER_ROLES)
         last_attempt = task.attempts[-1]["at"] if task.attempts else ""
@@ -118,17 +163,10 @@ def evaluate(task, settings: dict) -> list[GateResult]:
             results.append(GateResult("approval", FAIL, f"latest final-approval verdict: {latest.get('verdict')}"))
         elif last_attempt and latest["at"] <= last_attempt:
             results.append(GateResult("approval", FAIL, "code was corrected after the final approval"))
-        elif latest.get("reviewer") == ORCHESTRATOR and is_restricted_orchestrator(
-                latest.get("orchestrator_model") or ""):
-            results.append(GateResult(
-                "approval", FAIL,
-                f"approval came from a restricted fallback orchestrator "
-                f"({latest.get('orchestrator_model') or 'model unknown'}); needs Fable/Opus or the user"))
+        elif latest.get("reviewer") == "user":
+            results.append(_user_confirmation(latest, "approval"))
         else:
-            who = latest.get("reviewer")
-            if who == ORCHESTRATOR:
-                who += f" ({latest.get('orchestrator_model')}, configured)"
-            results.append(GateResult("approval", PASS, f"{latest['id']}: approved by {who}"))
+            results.append(_orchestrator_approval(task, latest, settings))
     else:
         results.append(GateResult("approval", SKIP, "not a critical task"))
 

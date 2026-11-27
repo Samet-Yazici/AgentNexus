@@ -593,7 +593,16 @@ class Board:
         return task
 
     def record_review(self, task_id: str, *, reviewer: str, verdict: str, summary: str, now: datetime,
-                      orchestrator_model: str | None = None) -> Task:
+                      orchestrator_model: str | None = None, session: str | None = None,
+                      user_confirmed: bool = False) -> Task:
+        """Bir inceleme ya da onay kararı kaydeder.
+
+        * `orchestrator`: yapılandırılmış model ve oturum kimliği saklanır; gerçek
+          çalışma modeli sonradan transcript'ten doğrulanır (`approvals.py`).
+          Doğrulanana kadar `verified_runtime_model` boştur.
+        * `user`: yalnız etkileşimli terminal onayıyla (`user_confirmed`) kabul
+          edilir; bir ajanın kullanıcı adına onay yazması reddedilir.
+        """
         task = self.get(task_id)
         self._require_open(task)
         if verdict not in ("approve", "changes-requested"):
@@ -601,21 +610,57 @@ class Board:
         reviewer = reviewer.removeprefix("nexus-")
         if not _NAME_RE.match(reviewer):
             raise TaskError(f"invalid reviewer name {reviewer!r}")
-        task.evidence.append({
+        if reviewer == "user" and not user_confirmed:
+            raise TaskError("a user approval must be given interactively: run 'agentnexus task approve "
+                            f"{task_id}' in your own terminal")
+        entry = {
             "id": self._next_sub_id(task.evidence, "E"),
             "kind": "review",
+            "task_id": task.id,
             "at": iso(now),
             "source": "reported",
             "reviewer": reviewer,
             "verdict": verdict,
             "summary": summary.strip()[:2000],
-            # Yalnız orkestratör kararlarında: kayıt anındaki YAPILANDIRILMIŞ model
-            # (çalışma zamanı doğrulaması değildir).
-            **({"orchestrator_model": orchestrator_model} if reviewer == "orchestrator" else {}),
-        })
+        }
+        if reviewer == "orchestrator":
+            entry.update({
+                # YAPILANDIRILMIŞ model: ajan dosyasındaki değer; çalışma zamanı kanıtı değildir.
+                "configured_model": orchestrator_model,
+                "session": session,
+                # Transcript'ten doğrulanınca doldurulur; o zamana dek "doğrulanmamış".
+                "verified_runtime_model": None,
+                "issuer_agent_type": None,
+                "verification_source": None,
+                "verified_at": None,
+            })
+        elif reviewer == "user":
+            entry.update({"source": "interactive", "verification_source": "interactive-tty",
+                          "verified_at": iso(now)})
+        task.evidence.append(entry)
         task.updated_at = iso(now)
         if task.state == RUNNING:
             self._log(task, REVIEWING, f"review by {reviewer}", task.session, now)
+        return task
+
+    def add_scope(self, task_id: str, paths: list[str], now: datetime) -> Task:
+        """Görevin dosya kapsamını genişletir; aktifse diğer aktif görevlerle çakışamaz."""
+        task = self.get(task_id)
+        self._require_open(task)
+        new = [p.strip() for p in paths if p.strip()]
+        if not new:
+            raise TaskError("no path given")
+        for p in new:
+            normalize_scope(p)
+        old = list(task.files)
+        task.files = list(dict.fromkeys(old + new))
+        if task.state in ACTIVE:
+            clash = _conflicting(task, self.active())
+            if clash:
+                task.files = old
+                raise ConflictError(f"{task_id}: the wider scope would overlap running task(s): "
+                                    + ", ".join(c.id for c in clash))
+        task.updated_at = iso(now)
         return task
 
     def add_finding(self, task_id: str, *, severity: str, summary: str, agent: str | None, now: datetime) -> dict:

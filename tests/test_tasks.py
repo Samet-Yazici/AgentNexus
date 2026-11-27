@@ -565,11 +565,18 @@ def test_only_accepted_reviewers_count(reviewer):
     assert _gate(b, "T-0001")["review"] == gates.FAIL
 
 
-def test_user_approval_is_accepted():
+def test_user_approval_is_accepted_only_when_interactive():
+    """v0.2.1 sıkılaştırma: kullanıcı onayı ancak etkileşimli terminalde verilirse
+    kaydedilir; bir ajanın `--reviewer user` yazması reddedilir (v0.2.0'da kabul ediliyordu)."""
     b = board_with(("a", {"priority": "critical", "requires_tests": False}))
     b.start("T-0001", session="s", now=at())
-    b.record_review("T-0001", reviewer="user", verdict="approve", summary="looked at diff", now=at(1))
+    with pytest.raises(TaskError, match="interactively"):
+        b.record_review("T-0001", reviewer="user", verdict="approve", summary="agent pretending", now=at(1))
+    assert _gate(b, "T-0001")["review"] == gates.FAIL
+    b.record_review("T-0001", reviewer="user", verdict="approve", summary="looked at diff", now=at(1),
+                    user_confirmed=True)
     assert _gate(b, "T-0001")["review"] == gates.PASS
+    assert _gate(b, "T-0001")["approval"] == gates.PASS
 
 
 def test_configured_test_command_must_match():

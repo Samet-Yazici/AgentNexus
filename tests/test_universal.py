@@ -294,21 +294,28 @@ def test_fallback_refuses_user_edited_orchestrator(installed, capsys):
     assert path.read_text().endswith("my rule\n")
 
 
-def test_restricted_orchestrator_cannot_give_final_approval(installed, capsys):
+def test_restricted_orchestrator_cannot_give_final_approval(installed, capsys, isolated_home):
+    """v0.2.1: kısıtlılık artık YAPILANDIRILMIŞ modele değil, transcript'ten doğrulanan
+    çalışma modeline göre değerlendirilir (ayrıntılı testler: test_approvals.py)."""
+    from test_approvals import SESSION, write_transcript
+
     run("orchestrator", "use", "sonnet", "--project-dir", installed)
     run("task", "add", "core schema", "--priority", "critical", "--no-tests", "--project-dir", installed)
-    run("task", "start", "T-0001", "--project-dir", installed)
+    run("task", "start", "T-0001", "--project-dir", installed, "--session", SESSION)
     run("task", "review", "T-0001", "--reviewer", "nexus-reviewer", "--verdict", "approve",
         "--project-dir", installed)
     run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve",
-        "--project-dir", installed)
+        "--project-dir", installed, "--session", SESSION)
+    write_transcript(isolated_home, installed, model="claude-sonnet-5-5")
     code, data = out_json(capsys, "task", "gates", "T-0001", "--project-dir", installed, "--json")
     approval = next(g for g in data["gates"] if g["gate"] == "approval")
     assert approval["status"] == "fail" and "restricted" in approval["detail"]
-    # Fable geri geldiğinde, güvenli sınırda yeniden onay verilebilir.
+    assert run("task", "complete", "T-0001", "--project-dir", installed) == 3
+    # Fable geri geldiğinde, güvenli sınırda yeniden onay verilir ve doğrulanır.
     run("orchestrator", "use", "fable", "--project-dir", installed, "--force")
     run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve",
-        "--project-dir", installed)
+        "--project-dir", installed, "--session", SESSION)
+    write_transcript(isolated_home, installed, model="claude-fable-5-2", agent_id="orch2")
     assert run("task", "complete", "T-0001", "--project-dir", installed) == 0
 
 
@@ -318,7 +325,8 @@ def test_user_can_approve_critical_task_directly():
     b.add("x", now=now, priority="critical", requires_tests=False)
     b.start("T-0001", session="s", now=now)
     b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=now + timedelta(seconds=1))
-    b.record_review("T-0001", reviewer="user", verdict="approve", summary="", now=now + timedelta(seconds=2))
+    b.record_review("T-0001", reviewer="user", verdict="approve", summary="", now=now + timedelta(seconds=2),
+                    user_confirmed=True)
     results = {r.gate: r.status for r in gates.evaluate(b.get("T-0001"), DEFAULTS)}
     assert results["approval"] == gates.PASS and results["review"] == gates.PASS
 

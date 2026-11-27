@@ -11,7 +11,14 @@ from typing import Sequence
 
 from agentnexus import __version__
 from agentnexus import metrics
-from agentnexus.cli_runtime import add_runtime_parsers, cmd_detect, cmd_hook, cmd_models, cmd_orchestrator
+from agentnexus.cli_runtime import (
+    add_runtime_parsers,
+    cmd_agents_json,
+    cmd_detect,
+    cmd_hook,
+    cmd_models,
+    cmd_orchestrator,
+)
 from agentnexus.cli_tasks import add_task_parser, cmd_task
 from agentnexus.doctor import FAIL, inspect_target, memory_health, run_checks
 from agentnexus.installer import (
@@ -391,6 +398,7 @@ _COMMANDS = {
     "models": cmd_models,
     "orchestrator": cmd_orchestrator,
     "hook": cmd_hook,
+    "agents-json": cmd_agents_json,
 }
 
 

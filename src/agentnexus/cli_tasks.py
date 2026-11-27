@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shlex
+import sys
 from datetime import timedelta
 from pathlib import Path
 
@@ -109,9 +110,24 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
 
     p = common(tsub.add_parser("review", help="record an independent review verdict"))
     p.add_argument("task_id")
-    p.add_argument("--reviewer", required=True)
+    p.add_argument("--reviewer", required=True,
+                   help="reviewer, security or orchestrator (your own approval: 'agentnexus task approve')")
     p.add_argument("--verdict", required=True, choices=("approve", "changes-requested"))
     p.add_argument("--summary", default="")
+
+    p = common(tsub.add_parser("approve", help="YOUR approval, given interactively in your own terminal"),
+               json_flag=False)
+    p.add_argument("task_id")
+    p.add_argument("--verdict", choices=("approve", "changes-requested"), default="approve")
+    p.add_argument("--summary", default="")
+
+    p = common(tsub.add_parser("verify-approval", help="verify the runtime model of orchestrator approvals "
+                                                       "from the Claude Code session transcript"))
+    p.add_argument("task_id")
+
+    p = common(tsub.add_parser("scope", help="widen a task's declared file scope (conflict-checked)"))
+    p.add_argument("task_id")
+    p.add_argument("--add", action="append", default=[], metavar="PATH", required=True)
 
     p = common(tsub.add_parser("finding", help="record a review/audit finding"))
     p.add_argument("task_id")
@@ -249,6 +265,21 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if cmd == "verify":
         return _verify(args, store, session)
+    if cmd == "approve":
+        return _approve(args, store)
+    if cmd in ("complete", "verify-approval"):
+        # Onay doğrulaması ayrı işlemde: kapı reddetse bile doğrulama sonucu kalıcı olur.
+        verified = _verify_approvals(args, store, save=True)
+        if cmd == "verify-approval":
+            task = store.load().get(args.task_id)
+            rows = [e for e in task.evidence if e.get("kind") == "review" and e.get("reviewer") == "orchestrator"]
+            _emit(args, {"verified_now": verified, "approvals": rows},
+                  "\n".join([f"{args.task_id}: {verified} approval(s) verified now"] + [
+                      f"  {e['id']} {e['verdict']}: configured={e.get('configured_model')} "
+                      f"runtime={e.get('verified_runtime_model') or 'UNVERIFIED'} "
+                      f"issuer={e.get('issuer_agent_type') or '-'} source={e.get('verification_source') or '-'}"
+                      for e in rows] or [f"{args.task_id}: no orchestrator approvals recorded"]))
+            return EXIT_OK
 
     settings = load_settings(args.project_dir)
     max_attempts = settings["self_healing"]["max_attempts"]
@@ -308,9 +339,14 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
                 from agentnexus.cli_runtime import claude_home
                 orch_model = metrics.configured_models(args.project_dir, claude_home()).get("orchestrator")
             task = board.record_review(args.task_id, reviewer=args.reviewer, verdict=args.verdict,
-                                       summary=args.summary, now=now, orchestrator_model=orch_model)
+                                       summary=args.summary, now=now, orchestrator_model=orch_model,
+                                       session=session)
             result = {"task": _summary(task), "evidence": task.evidence[-1]}
             text = f"{task.id}: review {args.verdict} by {task.evidence[-1]['reviewer']} ({task.evidence[-1]['id']})"
+        elif cmd == "scope":
+            task = board.add_scope(args.task_id, args.add, now)
+            result = {"task": _summary(task)}
+            text = f"{task.id} scope: {', '.join(task.files)}"
         elif cmd == "finding":
             finding = board.add_finding(args.task_id, severity=args.severity, summary=args.summary,
                                         agent=args.agent, now=now)
@@ -413,6 +449,7 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
         _emit(args, data, text)
     elif cmd == "gates":
         t = board.get(args.task_id)
+        _verify_in_memory(args, t)  # salt-okunur komut: doğrulama yalnız bellekte
         results = gates.evaluate(t, load_settings(args.project_dir))
         _emit(args, {"passed": gates.passed(results), "gates": [r.to_dict() for r in results]},
               "\n".join(f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results))
@@ -443,7 +480,13 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
 
 def _verify(args: argparse.Namespace, store: TaskStore, session) -> int:
     settings = load_settings(args.project_dir)
-    command = list(args.cmd) or list(settings["quality_gates"].get("test_command") or [])
+    configured = list(settings["quality_gates"].get("test_command") or [])
+    command = list(args.cmd) or configured
+    if configured and command != configured:
+        # Yapılandırılmış test komutu varken başka komut çalıştırılmaz: hem kapı onu
+        # kabul etmezdi hem de `verify`, keyfî komut çalıştırma yolu olmamalı.
+        raise TaskError("this project pins its test command (quality_gates.test_command: "
+                        f"{shlex.join(configured)}); 'task verify' runs only that command")
     # Önce görevin uygun durumda olduğunu doğrula; komutu kilit dışında koştur.
     board = store.load()
     task = board.get(args.task_id)
@@ -469,3 +512,74 @@ def _verify(args: argparse.Namespace, store: TaskStore, session) -> int:
     if task.state == FAILED:
         return EXIT_LIMIT
     return EXIT_OK if passed else EXIT_TESTS_FAILED
+
+
+# --- onay doğrulama ve kullanıcı onayı ----------------------------------------
+
+def _projects_dir() -> Path:
+    from agentnexus.cli_runtime import claude_home
+    return claude_home() / "projects"
+
+
+def _verify_in_memory(args: argparse.Namespace, task: Task) -> int:
+    from agentnexus.approvals import verify_task_approvals
+    try:
+        return verify_task_approvals(task, Path(args.project_dir), _projects_dir(), now_utc())
+    except OSError:
+        return 0
+
+
+def _verify_approvals(args: argparse.Namespace, store: TaskStore, save: bool) -> int:
+    """Görevin bekleyen orkestratör onaylarını transcript'ten doğrular ve kaydeder."""
+    try:
+        pending = any(e.get("kind") == "review" and e.get("reviewer") == "orchestrator"
+                      and not e.get("verified_runtime_model") for e in store.load().get(args.task_id).evidence)
+    except TaskError:
+        return 0
+    if not pending:
+        return 0
+    with store.transaction() as board:
+        count = _verify_in_memory(args, board.get(args.task_id))
+    return count
+
+
+def _is_interactive() -> bool:
+    """Gerçek bir kullanıcı terminali mi? Claude Code'un araç alt süreçleri değildir."""
+    if os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return False
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _approve(args: argparse.Namespace, store: TaskStore) -> int:
+    """Kullanıcının kendi onayı. Bir ajanın kullanıcı adına onay vermesini önlemek
+    için yalnız etkileşimli terminalde ve görev kimliği elle yazılarak kabul edilir."""
+    if not _is_interactive():
+        print("agentnexus: 'task approve' records YOUR approval and must be run by you in your own terminal "
+              "(not from inside a Claude Code session, a script or a pipe).", file=sys.stderr)
+        return EXIT_ERROR
+    task = store.load().get(args.task_id)
+    settings = load_settings(args.project_dir)
+    print(f"{task.id} [{task.priority}] {task.title}  (state: {task.state}, agent: {task.agent or '-'})")
+    for e in task.evidence:
+        if e["kind"] == "test":
+            print(f"  {e['id']} test exit={e['exit_code']} `{shlex.join(e['command'])}`")
+        else:
+            runtime = f" runtime={e.get('verified_runtime_model') or 'UNVERIFIED'}" if e["reviewer"] == "orchestrator" else ""
+            print(f"  {e['id']} review {e['verdict']} by {e['reviewer']}{runtime}")
+    for f in task.findings:
+        print(f"  {f['id']} [{f['severity']}] {f['status']}: {f['summary']}")
+    for r in gates.evaluate(task, settings):
+        print(f"  [{r.status.upper():4}] {r.gate}: {r.detail}")
+    answer = input(f"Type the task id ({task.id}) to record '{args.verdict}', anything else cancels: ")
+    if answer.strip() != task.id:
+        print("Cancelled; nothing recorded.")
+        return EXIT_ERROR
+    with store.transaction() as board:
+        board.record_review(args.task_id, reviewer="user", verdict=args.verdict, summary=args.summary,
+                            now=now_utc(), user_confirmed=True)
+        _write_board(args.project_dir, board)
+    print(f"{task.id}: your verdict '{args.verdict}' was recorded.")
+    return EXIT_OK
