@@ -46,7 +46,11 @@ protected state store and hook-recorded reviews are **not** implemented).
 - **One writing agent per task and round.** The claim is bound to Claude
   Code's `agent_id`, taken from the hook input; a second agent instance is
   refused. A new round (correction attempt, change request, restart) releases
-  the claim. The journal records which agent ran each command.
+  the claim. The journal records the session of every change and, for the
+  orchestrator's commands, the agent that ran them; the claim records the
+  writing agent.
+- Widening the declared files of an active task (`task scope`) is limited to
+  the session that runs the task.
 
 ### Quality gates
 

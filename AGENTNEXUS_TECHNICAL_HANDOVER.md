@@ -6,7 +6,7 @@ checked against the source tree or a recorded run at the time of writing
 
 - Version: **0.3.0** — private GitHub repository `Samet-Yazici/AgentNexus`,
   branch `main`. Not public, not on PyPI.
-- Language/runtime: Python ≥ 3.10, standard library only, 9,192 lines in
+- Language/runtime: Python ≥ 3.10, standard library only, 9,223 lines in
   `src/agentnexus/` (v0.2.1: 6,403). External tool: `git` (optional).
 - Only provider: **Claude Code**, verified against 2.1.332. Placeholder
   provider names were removed; other providers are not on the roadmap.
@@ -84,7 +84,7 @@ src/agentnexus/
   installer.py, manifest.py, memory.py, settings.py, profiles.py, models.py,
   userauth.py, fsutil.py, providers/claude_code.py (agent and skill rendering)
   templates/claude_code/agents/*.md (9), skills/*.md (11)
-tests/                 22 deterministic modules (637 tests) + tests/live (23 tests, opt-in)
+tests/                 22 deterministic modules (640 tests) + tests/live (24 tests, opt-in)
 benchmarks/bench_cli.py  CLI and hook latency (no model calls)
 docs/                  ARCHITECTURE, CLAUDE-CODE, PLATFORMS, TROUBLESHOOTING, plans/
 .github/workflows/ci.yml
@@ -199,7 +199,7 @@ orchestrator (cheaper, and the session guard now works there).
 
 ## 6. Deterministic vs. prompt-dependent
 
-Deterministic (covered by the 637 tests): state machine, dependencies, file
+Deterministic (covered by the 640 tests): state machine, dependencies, file
 conflicts, journal and recovery, migration, workspace creation and mode
 decision, commits, scope gate, integration, re-verification, apply rules,
 ownership rules, all gates, guard decisions, installer.
@@ -237,9 +237,9 @@ Claude Code itself**.
 
 ## 8. Automated tests and CI
 
-Local: `python -m pytest -q` → **637 passed, 23 skipped** (the 23 are the live
-tests). New in v0.3.0: `test_state.py` (22), `test_workspace.py` (30, real git
-repositories), `test_ownership.py` (23), plus updated modules.
+Local: `python -m pytest -q` → **640 passed, 24 skipped** (the 24 are the live
+tests). New in v0.3.0: `test_state.py` (22), `test_workspace.py` (32, real git
+repositories), `test_ownership.py` (24), plus updated modules.
 
 ### GitHub Actions (private repository, run on every push to `main`)
 
@@ -343,6 +343,7 @@ The orchestrator's share of output tokens fell from about two thirds (v0.2.1: 54
 | F — project with its own Claude config | not run on v0.3.0 | user's CLAUDE.md, settings, agent and skill byte-identical; project rule followed |
 | D — killed and resumed | not run on v0.3.0 | completed tasks not repeated; interrupted task recovered with its work |
 | A — new application from an empty directory | not run on v0.3.0 | tasks completed with executed tests; independent test run passes |
+| workspace flow under the sandbox profile printed by `agentnexus sandbox-settings` | not run on v0.3.0 | worktree created, work committed, integrated and applied while Bash is confined to the project |
 | `/nexus` in an empty directory | not run on v0.3.0 | Fable orchestrator, nested specialists, metrics imported |
 | session recovery | not run on v0.3.0 | interrupted task verified instead of redone |
 | Fable → Opus fallback | not run on v0.3.0 | orchestrator runs on Opus; memory untouched |
@@ -352,7 +353,7 @@ The orchestrator's share of output tokens fell from about two thirds (v0.2.1: 54
 
 4 live checks have run on v0.3.0; every one that ran passed.
 
-Not yet re-run on v0.3.0 (the account's five-hour usage window reached the 60 % guard): C2 — two tasks declaring the same file; permission: developer; permission: orchestrator; permission: reviewer, security; attempt limit; F — project with its own Claude config; D — killed and resumed; A — new application from an empty directory; `/nexus` in an empty directory; session recovery; Fable → Opus fallback; specialist model; natural-language activation (2 tests); model probes (6 tests). They passed on v0.2.1; their v0.3.0 status is **unknown**, not assumed.
+Not yet re-run on v0.3.0 (the account's five-hour usage window reached the 60 % guard): C2 — two tasks declaring the same file; permission: developer; permission: orchestrator; permission: reviewer, security; attempt limit; F — project with its own Claude config; D — killed and resumed; A — new application from an empty directory; workspace flow under the sandbox profile printed by `agentnexus sandbox-settings`; `/nexus` in an empty directory; session recovery; Fable → Opus fallback; specialist model; natural-language activation (2 tests); model probes (6 tests). They passed on v0.2.1; their v0.3.0 status is **unknown**, not assumed.
 
 For comparison, all 23 live tests passed once on v0.2.1 (API-equivalent $17.0
 booked, of which $6.0 was a worst-case placeholder for a killed session).
@@ -441,7 +442,7 @@ all protections are advisory there.
 3. **No tamper-resistant state** (R1) and no stronger approval channel (R4);
    documented, not solved.
 4. Publishing decisions: repository visibility, PyPI, security contact.
-5. **14 live scenario group(s) not yet re-run on v0.3.0** (section 10).
+5. **15 live scenario group(s) not yet re-run on v0.3.0** (section 10).
 
 ## 16. Repository and spending
 

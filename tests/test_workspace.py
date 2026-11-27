@@ -315,6 +315,19 @@ def test_test_caches_are_neither_committed_nor_counted_as_changes(repo, capsys):
     assert run("task", "finish", "T-0001", "--project-dir", repo) == 0
     assert "still valid" in capsys.readouterr().out
     assert "__pycache__" not in git(repo, "ls-tree", "-r", "--name-only", "agentnexus/integration")
+    assert not ws(repo).exists()            # yalnız önbellek kalmıştı: worktree yine de kaldırıldı
+
+
+def test_a_workspace_with_uncommitted_task_content_is_never_removed(repo):
+    set_config(repo, workspace={"cleanup": "manual"})
+    add(repo, "a", "a.txt")
+    run("task", "begin", "T-0001", "--project-dir", repo)
+    (ws(repo) / "a.txt").write_text("a\n", encoding="utf-8")
+    run("task", "finish", "T-0001", "--project-dir", repo)
+    (ws(repo) / "later.txt").write_text("written after completion\n", encoding="utf-8")
+    assert workspace.remove_workspace(repo, ws(repo)) is False
+    assert run("workspace", "prune", "--project-dir", repo) == 0
+    assert (ws(repo) / "later.txt").read_text(encoding="utf-8") == "written after completion\n"
 
 
 def test_dependent_task_starts_from_the_integrated_result(repo, capsys):

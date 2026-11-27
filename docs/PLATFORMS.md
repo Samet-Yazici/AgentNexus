@@ -8,7 +8,7 @@ for that platform, CI job defined) or *not verified*.
 
 Two different things are verified, and they must not be confused:
 
-- **CLI** — the deterministic test suite (637 tests: task runtime, journal,
+- **CLI** — the deterministic test suite (640 tests: task runtime, journal,
   git worktrees and integration, guards, installer) plus a command-line smoke
   test, executed by GitHub Actions on every push.
 - **Claude Code live** — agents, skills and hooks running inside Claude Code.

@@ -554,7 +554,7 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                 applied = workspace.apply_to_user_branch(project, ws.get("base_branch"))
             removed = False
             if settings["workspace"]["cleanup"] == "on-complete":
-                removed = workspace.remove_workspace(project, ws_path)
+                removed = workspace.remove_workspace(project, ws_path, settings)
                 if removed:
                     with store.transaction(f"task finish {task_id} cleanup") as board:
                         current = board.get(task_id)
@@ -798,7 +798,7 @@ def cmd_workspace(args: argparse.Namespace) -> int:
         for row in rows:
             if row["state"] != COMPLETED or not row["exists"]:
                 continue
-            if workspace.remove_workspace(root, Path(row["path"])):
+            if workspace.remove_workspace(root, Path(row["path"]), load_settings(project)):
                 removed.append(row["task"])
             else:
                 kept.append(row["task"])

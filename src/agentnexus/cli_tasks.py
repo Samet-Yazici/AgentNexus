@@ -460,7 +460,7 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
             result = {"task": _summary(task), "evidence": task.evidence[-1]}
             text = f"{task.id}: review {args.verdict} by {task.evidence[-1]['reviewer']} ({task.evidence[-1]['id']})"
         elif cmd == "scope":
-            task = board.add_scope(args.task_id, args.add, now)
+            task = board.add_scope(args.task_id, args.add, now, session=session)
             result = {"task": _summary(task)}
             text = f"{task.id} scope: {', '.join(task.files)}"
         elif cmd == "finding":

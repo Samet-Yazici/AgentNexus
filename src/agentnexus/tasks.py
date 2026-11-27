@@ -805,10 +805,16 @@ class Board:
             task.epoch += 1
         return task
 
-    def add_scope(self, task_id: str, paths: list[str], now: datetime) -> Task:
-        """Görevin dosya kapsamını genişletir; aktifse diğer aktif görevlerle çakışamaz."""
+    def add_scope(self, task_id: str, paths: list[str], now: datetime, session: str | None = None) -> Task:
+        """Görevin dosya kapsamını genişletir; aktifse diğer aktif görevlerle çakışamaz.
+
+        Aktif bir görevin kapsamını yalnız onu yürüten oturum (ya da oturumsuz çağrı:
+        kullanıcının kendi terminali) genişletebilir.
+        """
         task = self.get(task_id)
         self._require_open(task)
+        if task.state in ACTIVE:
+            self._check_owner(task, session)
         new = [p.strip() for p in paths if p.strip()]
         if not new:
             raise TaskError("no path given")

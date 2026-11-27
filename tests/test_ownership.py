@@ -403,3 +403,13 @@ def test_sandbox_suggestion_allows_the_state_directory_and_protects_the_passphra
     fs = json.loads(capsys.readouterr().out)["sandbox"]["filesystem"]
     assert fs["allowWrite"] == [str(state.state_dir(project))]
     assert any(p.endswith("approval.json") for p in fs["denyWrite"])
+
+
+def test_another_session_cannot_widen_an_active_tasks_scope():
+    b = board_with_running()
+    with pytest.raises(OwnershipError):
+        b.add_scope("T-0001", ["other.py"], at(2), session="other-session")
+    assert b.get("T-0001").files == ["a.py"]
+    b.add_scope("T-0001", ["other.py"], at(3), session="s")              # görevi yürüten oturum
+    b.add_scope("T-0001", ["third.py"], at(4))                           # oturumsuz: kullanıcının terminali
+    assert b.get("T-0001").files == ["a.py", "other.py", "third.py"]

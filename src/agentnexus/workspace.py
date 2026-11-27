@@ -442,7 +442,18 @@ def apply_to_user_branch(root: Path, base_branch: str | None) -> dict:
     return {"applied": True, "pending": 0, "applied_commits": count, "head": _rev(root, "HEAD")}
 
 
-def remove_workspace(root: Path, path: Path) -> bool:
-    """Temiz bir worktree'yi kaldırır (dal kalır). Değişiklik içeriyorsa git reddeder → False."""
-    out = git(state.canonical_root(root), "worktree", "remove", str(path), check=False)
+def remove_workspace(root: Path, path: Path, settings: dict | None = None) -> bool:
+    """Görev içeriği commit'lenmiş bir worktree'yi kaldırır (dal kalır).
+
+    Commit'lenmemiş GÖREV içeriği varsa dokunulmaz (False). Yalnız test/derleme
+    önbellekleri (`ARTIFACT_GLOBS`) kalmışsa worktree onlarla birlikte kaldırılır:
+    bunlar yeniden üretilebilir ve görev commit'ine hiç girmemiştir.
+    """
+    root = state.canonical_root(root)
+    try:
+        if dirty_paths(path, None, settings):
+            return False
+    except WorkspaceError:
+        return False
+    out = git(root, "worktree", "remove", "--force", str(path), check=False)
     return out.returncode == 0
