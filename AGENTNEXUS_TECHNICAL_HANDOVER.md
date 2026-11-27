@@ -259,7 +259,8 @@ fast-forward).
 | 3 | + state layer | Windows: the same 1 test |
 | 4 | + ownership/gate core | **21 / 21 passed** |
 | 5 | + workspaces, batched flow, prompts | **21 / 21 passed** |
-| 6 | + light hook path, auto-approval limited to `agentnexus` calls, docs | **21 / 21 passed** |
+| 6 | + light hook path, auto-approval limited to `agentnexus` calls | **21 / 21 passed** |
+| 7 | + documentation, scope-ownership check, worktree cleanup (640 tests) | **21 / 21 passed** |
 
 Windows defects found by CI — all in the tests, none in the product: relative
 paths compared with `/` (3 tests), files read/written without an explicit
