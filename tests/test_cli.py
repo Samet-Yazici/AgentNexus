@@ -31,7 +31,7 @@ def test_full_lifecycle_in_temp_home(isolated_home, project, capsys):
     capsys.readouterr()
     assert run("status", "--project-dir", project, "--json") == 0
     status = json.loads(capsys.readouterr().out)
-    assert status["installed"] and status["profile"] == "economy" and status["file_count"] == 18
+    assert status["installed"] and status["profile"] == "economy" and status["file_count"] == 20
     assert status["project_memory"]["initialized"]
 
     assert run("doctor", "--project-dir", project, "--no-detect") == 0

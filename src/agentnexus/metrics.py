@@ -99,6 +99,7 @@ def parse_transcript(path: Path) -> dict:
     messages: dict[str, dict] = {}
     first = last = None
     skipped = 0
+    cwds: set[str] = set()
     with open(path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
@@ -108,6 +109,8 @@ def parse_transcript(path: Path) -> dict:
                 continue
             if not isinstance(item, dict):
                 continue
+            if isinstance(item.get("cwd"), str):
+                cwds.add(item["cwd"])
             ts = item.get("timestamp")
             if isinstance(ts, str):
                 first = ts if first is None or ts < first else first
@@ -150,7 +153,50 @@ def parse_transcript(path: Path) -> dict:
         "ended_at": last,
         "duration_s": duration,
         "unparsed_lines": skipped,
+        "cwds": sorted(cwds),
     }
+
+
+def _inside(path: str, root: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def import_transcript(
+    project_dir: Path,
+    transcript: Path,
+    *,
+    agent_type: str | None,
+    agent_id: str,
+    session: str | None,
+    configured: dict[str, str] | None = None,
+    dry_run: bool = False,
+) -> dict | None:
+    """Tek bir alt ajan transcript'ini içe alır.
+
+    Proje yalıtımı: transcript'teki çalışma dizinleri bu projenin dışındaysa
+    (başka bir projenin oturumu) hiçbir şey kaydedilmez ve None döner.
+    """
+    parsed = parse_transcript(transcript)
+    cwds = parsed.pop("cwds")
+    if not cwds or not all(_inside(c, project_dir) for c in cwds):
+        return None
+    role = agent_type.removeprefix("nexus-") if agent_type else None
+    entry = {
+        "event": "agent_invocation",
+        "source": TRANSCRIPT_SOURCE,
+        "agent": agent_type,
+        "agent_id": agent_id,
+        "session": session,
+        "configured_model": (configured or {}).get(role) if role else None,
+        **parsed,
+    }
+    if not dry_run:
+        record(project_dir, "agent_invocation", **{k: v for k, v in entry.items() if k != "event"})
+    return entry
 
 
 def find_session_dir(session_id: str, projects_dir: Path) -> Path:
@@ -196,21 +242,10 @@ def import_session(
             agent_type = None
         if not include_all and not (agent_type or "").startswith("nexus-"):
             continue
-        parsed = parse_transcript(transcript)
-        role = agent_type.removeprefix("nexus-") if agent_type else None
-        entry = {
-            "event": "agent_invocation",
-            "source": TRANSCRIPT_SOURCE,
-            "agent": agent_type,
-            "agent_id": agent_id,
-            "session": session_dir.name,
-            "configured_model": configured.get(role) if role else None,
-            **parsed,
-        }
-        out.append(entry)
-        if not dry_run:
-            fields = {k: v for k, v in entry.items() if k != "event"}
-            record(project_dir, "agent_invocation", **fields)
+        entry = import_transcript(project_dir, transcript, agent_type=agent_type, agent_id=agent_id,
+                                  session=session_dir.name, configured=configured, dry_run=dry_run)
+        if entry is not None:
+            out.append(entry)
     return out
 
 

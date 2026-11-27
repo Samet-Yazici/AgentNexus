@@ -11,6 +11,7 @@ from typing import Sequence
 
 from agentnexus import __version__
 from agentnexus import metrics
+from agentnexus.cli_runtime import add_runtime_parsers, cmd_detect, cmd_hook, cmd_models, cmd_orchestrator
 from agentnexus.cli_tasks import add_task_parser, cmd_task
 from agentnexus.doctor import FAIL, inspect_target, memory_health, run_checks
 from agentnexus.installer import (
@@ -30,7 +31,7 @@ from agentnexus.installer import (
 )
 from agentnexus.manifest import ManifestError, load_manifest
 from agentnexus.memory import ConfigError, init_project, load_config
-from agentnexus.profiles import DEFAULT_PROFILE, PROFILES, ProfileError, parse_override, resolve_models
+from agentnexus.profiles import DEFAULT_PROFILE, PROFILE_NAMES, ProfileError, parse_override, resolve_models
 from agentnexus.providers import (
     DEFAULT_PROVIDER,
     PLANNED,
@@ -86,14 +87,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="create .agentnexus/ project memory (never overwrites)")
     p_init.add_argument("--project-dir", type=Path, default=Path.cwd())
-    p_init.add_argument("--profile", choices=sorted(PROFILES), default=DEFAULT_PROFILE)
+    p_init.add_argument("--profile", choices=PROFILE_NAMES, default=DEFAULT_PROFILE)
     p_init.add_argument("--dry-run", action="store_true", help="show what would be created")
 
     p_install = sub.add_parser("install", help="install namespaced agents and skills")
     _add_target_args(p_install)
     p_install.add_argument(
         "--profile",
-        choices=sorted(PROFILES),
+        choices=PROFILE_NAMES,
         default=None,
         help="model profile (default: project config, else balanced)",
     )
@@ -120,6 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true", help="machine-readable output")
 
     add_task_parser(sub)
+    add_runtime_parsers(sub)
 
     p_metrics = sub.add_parser("metrics", help="local execution metrics (never estimated)")
     msub = p_metrics.add_subparsers(dest="metrics_command", required=True)
@@ -385,6 +387,10 @@ _COMMANDS = {
     "status": cmd_status,
     "task": cmd_task,
     "metrics": cmd_metrics,
+    "detect": cmd_detect,
+    "models": cmd_models,
+    "orchestrator": cmd_orchestrator,
+    "hook": cmd_hook,
 }
 
 

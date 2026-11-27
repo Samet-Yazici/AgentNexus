@@ -167,7 +167,7 @@ def _prune_empty_parents(path: Path, stop: Path) -> None:
     stop = stop.resolve()
     parent = path.resolve().parent
     while parent != stop and stop in parent.parents:
-        if parent.name.startswith("nexus-") or parent.name == "agentnexus":
+        if parent.name.startswith("nexus-") or parent.name in ("nexus", "agentnexus"):
             try:
                 parent.rmdir()
             except OSError:

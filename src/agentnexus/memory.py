@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agentnexus.fsutil import atomic_write_text, safe_join
-from agentnexus.profiles import DEFAULT_PROFILE, ProfileError, resolve_models, validate_override
+from agentnexus.profiles import DEFAULT_PROFILE, PROFILE_NAMES, ProfileError, validate_override
 
 MEMORY_DIRNAME = ".agentnexus"
 CONFIG_FILENAME = "config.json"
@@ -62,7 +62,8 @@ def default_config(profile: str = DEFAULT_PROFILE) -> dict:
 
 def init_project(project_dir: Path, profile: str = DEFAULT_PROFILE, dry_run: bool = False) -> InitResult:
     """Bellek dizinini oluşturur. Var olan dosyalara asla dokunmaz (idempotent)."""
-    resolve_models(profile)  # profil adını doğrula
+    if profile not in PROFILE_NAMES:  # profil adını doğrula
+        raise ProfileError(f"unknown profile {profile!r}; expected one of: {', '.join(PROFILE_NAMES)}")
     root = memory_root(project_dir)
     if root.is_symlink() or (root.exists() and not root.is_dir()):
         raise ConfigError(f"{root} exists and is not a regular directory")
@@ -101,7 +102,8 @@ def load_config(project_dir: Path) -> dict | None:
     if not isinstance(profile, str) or not isinstance(overrides, dict):
         raise ConfigError(f"{path}: 'profile' must be a string and 'model_overrides' an object")
     try:
-        resolve_models(profile)
+        if profile not in PROFILE_NAMES:
+            raise ProfileError(f"unknown profile {profile!r}; expected one of: {', '.join(PROFILE_NAMES)}")
         for role, model in overrides.items():
             validate_override(role, model)
     except ProfileError as exc:

@@ -592,7 +592,8 @@ class Board:
                 self.refresh(now)
         return task
 
-    def record_review(self, task_id: str, *, reviewer: str, verdict: str, summary: str, now: datetime) -> Task:
+    def record_review(self, task_id: str, *, reviewer: str, verdict: str, summary: str, now: datetime,
+                      orchestrator_model: str | None = None) -> Task:
         task = self.get(task_id)
         self._require_open(task)
         if verdict not in ("approve", "changes-requested"):
@@ -608,6 +609,9 @@ class Board:
             "reviewer": reviewer,
             "verdict": verdict,
             "summary": summary.strip()[:2000],
+            # Yalnız orkestratör kararlarında: kayıt anındaki YAPILANDIRILMIŞ model
+            # (çalışma zamanı doğrulaması değildir).
+            **({"orchestrator_model": orchestrator_model} if reviewer == "orchestrator" else {}),
         })
         task.updated_at = iso(now)
         if task.state == RUNNING:

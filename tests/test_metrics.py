@@ -21,9 +21,11 @@ def _assistant(mid, model, inp, out, ts, cache_read=0):
     }
 
 
-def make_session(root, session_id="11111111-2222-3333-4444-555555555555"):
+def make_session(root, cwd, session_id="11111111-2222-3333-4444-555555555555"):
+    """Gerçek transcript biçimine benzer oturum: her satırda çalışma dizini (cwd) bulunur."""
     sub = root / "projects" / "-tmp-proj" / session_id / "subagents"
     sub.mkdir(parents=True)
+    cwd = str(cwd)
     lines = [
         {"type": "user", "timestamp": "2026-11-27T10:00:00.000Z", "message": {"content": "do it"}},
         _assistant("m1", "claude-sonnet-5-5", 10, 5, "2026-11-27T10:00:05.000Z", cache_read=100),
@@ -31,37 +33,40 @@ def make_session(root, session_id="11111111-2222-3333-4444-555555555555"):
         _assistant("m1", "claude-sonnet-5-5", 10, 5, "2026-11-27T10:00:06.000Z", cache_read=100),
         _assistant("m2", "claude-sonnet-5-5", 20, 7, "2026-11-27T10:00:30.000Z"),
     ]
+    for x in lines:
+        x["cwd"] = cwd
     (sub / "agent-aaa.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\nnot json\n")
     (sub / "agent-aaa.meta.json").write_text(json.dumps({"agentType": "nexus-developer"}))
     (sub / "agent-bbb.jsonl").write_text(json.dumps(_assistant("x", "claude-haiku-5-5", 1, 1,
-                                                                "2026-11-27T10:01:00.000Z")) + "\n")
+                                                                "2026-11-27T10:01:00.000Z") | {"cwd": cwd}) + "\n")
     (sub / "agent-bbb.meta.json").write_text(json.dumps({"agentType": "general-purpose"}))
     # Kullanımsız transcript: token bilgisi "yok" olarak kalmalı, sıfır sayılmamalı.
-    (sub / "agent-ccc.jsonl").write_text(json.dumps({"type": "assistant", "message": {"id": "z"}}) + "\n")
+    (sub / "agent-ccc.jsonl").write_text(json.dumps({"type": "assistant", "cwd": cwd, "message": {"id": "z"}}) + "\n")
     (sub / "agent-ccc.meta.json").write_text(json.dumps({"agentType": "nexus-reviewer"}))
     return sub.parent
 
 
 def test_parse_transcript_dedupes_messages_and_keeps_no_content(tmp_path):
-    session = make_session(tmp_path)
+    session = make_session(tmp_path, tmp_path)
     parsed = parse_transcript(session / "subagents" / "agent-aaa.jsonl")
     assert parsed["messages"] == 2
     assert parsed["runtime_models"] == ["claude-sonnet-5-5"]
     assert parsed["tokens"] == {"input_tokens": 30, "output_tokens": 12,
                                 "cache_creation_input_tokens": 0, "cache_read_input_tokens": 100}
     assert parsed["duration_s"] == 30.0 and parsed["unparsed_lines"] == 1
+    assert parsed["cwds"] == [str(tmp_path)]
     assert "SECRET-CONTENT" not in json.dumps(parsed)
 
 
 def test_missing_usage_is_null_not_zero(tmp_path):
-    session = make_session(tmp_path)
+    session = make_session(tmp_path, tmp_path)
     parsed = parse_transcript(session / "subagents" / "agent-ccc.jsonl")
     assert parsed["tokens"] is None and parsed["runtime_models"] == [] and parsed["duration_s"] is None
 
 
 def test_import_session_only_nexus_agents_and_idempotent(project, tmp_path):
     init_project(project)
-    session = make_session(tmp_path)
+    session = make_session(tmp_path, project)
     entries = import_session(project, session, configured={"developer": "sonnet"})
     assert sorted(e["agent"] for e in entries) == ["nexus-developer", "nexus-reviewer"]
     dev = next(e for e in entries if e["agent"] == "nexus-developer")
@@ -75,13 +80,13 @@ def test_import_session_only_nexus_agents_and_idempotent(project, tmp_path):
 
 def test_import_dry_run_writes_nothing(project, tmp_path):
     init_project(project)
-    session = make_session(tmp_path)
+    session = make_session(tmp_path, project)
     assert len(import_session(project, session, dry_run=True)) == 2
     assert load_events(project) == ([], 0)
 
 
 def test_find_session_dir(tmp_path):
-    session = make_session(tmp_path)
+    session = make_session(tmp_path, tmp_path)
     assert find_session_dir(session.name, tmp_path / "projects") == session
     with pytest.raises(MetricsError):
         find_session_dir("../../etc", tmp_path / "projects")
@@ -96,7 +101,7 @@ def test_record_requires_initialized_memory(project):
 
 def test_summary_separates_verified_from_reported(project, tmp_path):
     init_project(project)
-    import_session(project, make_session(tmp_path))
+    import_session(project, make_session(tmp_path, project))
     record(project, "agent_invocation_reported", source="reported", agent="nexus-developer")
     events, _ = load_events(project)
     s = summarize(events, {"developer": "sonnet", "reviewer": "opus"})
@@ -109,7 +114,7 @@ def test_summary_separates_verified_from_reported(project, tmp_path):
 
 def test_metrics_cli(project, tmp_path, capsys, monkeypatch):
     claude_home = tmp_path / "claudehome"
-    session = make_session(claude_home)
+    session = make_session(claude_home, project)
     main(["init", "--project-dir", str(project)])
     main(["install", "--scope", "project", "--project-dir", str(project)])
     capsys.readouterr()
@@ -132,3 +137,22 @@ def test_metrics_cli(project, tmp_path, capsys, monkeypatch):
 
 def test_metrics_invocation_without_memory_fails(project, capsys):
     assert main(["metrics", "invocation", "--agent", "nexus-x", "--project-dir", str(project)]) == 1
+
+
+def test_other_projects_sessions_are_never_imported(tmp_path):
+    """Yalıtım: B projesinde çalışmış bir oturum A projesinin metriklerine girmez."""
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    init_project(a)
+    session = make_session(tmp_path / "home", b)
+    assert import_session(a, session) == []
+    assert load_events(a) == ([], 0)
+
+
+def test_subdirectory_of_project_is_accepted(tmp_path, project):
+    init_project(project)
+    (project / "src").mkdir()
+    session = make_session(tmp_path / "home", project / "src")
+    assert len(import_session(project, session)) == 2

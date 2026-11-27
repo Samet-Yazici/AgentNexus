@@ -27,6 +27,8 @@ DEFAULTS: dict = {
         # Ayarlanırsa test kapısı yalnız bu komutla yapılmış koşuyu kabul eder ve
         # `task verify ID` komutsuz çağrıldığında bu komut kullanılır.
         "test_command": None,
+        # Bu önceliklerdeki görevler orkestratörün (Fable/Opus) ya da kullanıcının son onayını ister.
+        "approval_priorities": ["critical"],
     },
     "self_healing": {
         "max_attempts": 3,
@@ -71,6 +73,8 @@ def validate_settings(raw: dict) -> dict:
                     raise ConfigError("quality_gates.require_tests must be true or false")
                 out[section][key] = item
             elif section == "quality_gates" and key == "review_priorities":
+                out[section][key] = _check_list(section, key, item, PRIORITIES)
+            elif section == "quality_gates" and key == "approval_priorities":
                 out[section][key] = _check_list(section, key, item, PRIORITIES)
             elif section == "quality_gates" and key == "blocking_severities":
                 out[section][key] = _check_list(section, key, item, SEVERITIES)

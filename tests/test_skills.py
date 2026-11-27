@@ -15,9 +15,12 @@ from agentnexus.providers.claude_code import ClaudeCodeAdapter
 
 from conftest import parse_frontmatter
 
-SKILLS = {a.relpath.split("/")[1]: a.content for a in ClaudeCodeAdapter().render_assets(resolve_models("balanced"))
-          if a.kind == "skill"}
-_CMD = re.compile(r"agentnexus (task|metrics) ([a-z-]+)((?:[^`\n])*)")
+_ASSETS = ClaudeCodeAdapter().render_assets(resolve_models("balanced"))
+SKILLS = {a.relpath.split("/")[1]: a.content for a in _ASSETS if a.kind == "skill"}
+AGENT_TEXT = {a.relpath.split("/")[1].removesuffix(".md"): a.content for a in _ASSETS if a.kind == "agent"}
+# CLI'ye atıf yapan her metin: skill'ler + orkestratör ajanı.
+CLI_TEXTS = dict(SKILLS) | {"agent:nexus-orchestrator": AGENT_TEXT["nexus-orchestrator"]}
+_CMD = re.compile(r"agentnexus (task|metrics|orchestrator|models|hook) ([a-z-]+)((?:[^`\n])*)")
 
 
 def _subparsers(parser):
@@ -34,7 +37,7 @@ def _options(parser):
 def test_every_referenced_cli_command_and_flag_exists():
     top = _subparsers(build_parser())
     checked = 0
-    for name, text in SKILLS.items():
+    for name, text in CLI_TEXTS.items():
         for group, sub, rest in _CMD.findall(text):
             group_cmds = _subparsers(top[group])
             assert sub in group_cmds, f"{name}: 'agentnexus {group} {sub}' does not exist"
@@ -45,12 +48,12 @@ def test_every_referenced_cli_command_and_flag_exists():
     assert checked > 30
 
 
-def test_brain_documents_enforcement_boundary_and_exit_codes():
-    brain = SKILLS["nexus-brain"]
+def test_orchestrator_documents_enforcement_boundary_and_exit_codes():
+    brain = AGENT_TEXT["nexus-orchestrator"]
     assert "Enforced by the `agentnexus` CLI" in brain and "Your judgement" in brain
     for code in ("`6` file-scope conflict", "`3` quality gate failed", "`4` correction limit", "`5` tests failed"):
         assert code in brain
-    assert "$ARGUMENTS" in brain
+    assert "$ARGUMENTS" in SKILLS["nexus"] and "$ARGUMENTS" in SKILLS["nexus-brain"]
 
 
 def test_skills_do_not_preapprove_tools():
@@ -60,9 +63,9 @@ def test_skills_do_not_preapprove_tools():
         assert "allowed-tools" not in parse_frontmatter(text), name
 
 
-@pytest.mark.parametrize("name", ["nexus-brain", "nexus-continue", "nexus-dev", "nexus-fix"])
+@pytest.mark.parametrize("name", ["agent:nexus-orchestrator", "nexus-continue", "nexus-dev", "nexus-fix"])
 def test_workflow_skills_forbid_fabricated_evidence_paths(name):
-    text = SKILLS[name]
+    text = CLI_TEXTS[name]
     assert "agentnexus task verify" in text or name == "nexus-continue"
     assert "agentnexus task start" in text
 

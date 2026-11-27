@@ -6,7 +6,7 @@ import pytest
 
 from agentnexus.cli import main
 
-TOTAL = 18
+TOTAL = 20
 
 
 def run(*args):
@@ -34,13 +34,13 @@ def test_project_scope_install_is_detected_without_flags(isolated_home, project,
     scopes = {i["scope"]: i for i in data["installations"]}
     assert scopes["user"]["installed"] is False
     assert scopes["project"]["installed"] is True
-    assert len(scopes["project"]["agents"]) == 8 and len(scopes["project"]["skills"]) == 10
+    assert len(scopes["project"]["agents"]) == 9 and len(scopes["project"]["skills"]) == 11
     assert "nexus-brain" in scopes["project"]["skills"]
     # İnsan okur çıktı da iki kapsamı ayrı gösterir.
     capsys.readouterr()
     run("status", "--project-dir", project)
     out = capsys.readouterr().out
-    assert "[user]" in out and "not installed" in out and "[project]" in out and "10 skills" in out
+    assert "[user]" in out and "not installed" in out and "[project]" in out and "11 skills" in out
 
 
 def test_user_scope_install_detected(isolated_home, project, capsys):

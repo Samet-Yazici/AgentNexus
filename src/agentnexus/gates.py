@@ -10,7 +10,13 @@ from __future__ import annotations
 import shlex
 from dataclasses import dataclass
 
-from agentnexus.profiles import REVIEWER_ROLES, TEST_REQUIRED_ROLES
+from agentnexus.profiles import (
+    APPROVER_ROLES,
+    ORCHESTRATOR,
+    REVIEWER_ROLES,
+    TEST_REQUIRED_ROLES,
+    is_restricted_orchestrator,
+)
 
 PASS, FAIL, SKIP = "pass", "fail", "skip"
 
@@ -40,9 +46,13 @@ def review_required(task, settings: dict) -> bool:
     return task.priority in settings["quality_gates"]["review_priorities"]
 
 
-def _latest(items: list[dict], kind: str) -> dict | None:
-    matching = [e for e in items if e.get("kind") == kind]
+def _latest(items: list[dict], kind: str, roles: frozenset[str] | None = None) -> dict | None:
+    matching = [e for e in items if e.get("kind") == kind and (roles is None or e.get("reviewer") in roles)]
     return matching[-1] if matching else None
+
+
+def approval_required(task, settings: dict) -> bool:
+    return task.priority in settings["quality_gates"]["approval_priorities"]
 
 
 def evaluate(task, settings: dict) -> list[GateResult]:
@@ -79,14 +89,12 @@ def evaluate(task, settings: dict) -> list[GateResult]:
     # 2. Bağımsız inceleme: önemli görevlerde uygulayıcıdan farklı bir ajanın
     #    en son kararı "approve" olmalı.
     if review_required(task, settings):
-        latest = _latest(task.evidence, "review")
+        latest = _latest(task.evidence, "review", REVIEWER_ROLES)
         last_attempt = task.attempts[-1]["at"] if task.attempts else ""
         if latest is None:
-            results.append(GateResult("review", FAIL, "significant change: independent review required"))
-        elif latest.get("reviewer") not in REVIEWER_ROLES:
             results.append(GateResult("review", FAIL,
-                                      f"reviewer {latest.get('reviewer')!r} is not an accepted independent reviewer "
-                                      f"({', '.join(sorted(REVIEWER_ROLES))})"))
+                                      "significant change: independent review by "
+                                      f"{', '.join(sorted(REVIEWER_ROLES))} required"))
         elif latest.get("reviewer") == task.agent:
             results.append(GateResult("review", FAIL, "review was not independent (reviewer is the implementer)"))
         elif last_attempt and latest["at"] <= last_attempt:
@@ -98,7 +106,33 @@ def evaluate(task, settings: dict) -> list[GateResult]:
     else:
         results.append(GateResult("review", SKIP, "not a significant change"))
 
-    # 3. Engelleyici bulgular: açık kritik (ya da yapılandırılmış) bulgu kalmamalı.
+    # 3. Son onay: kritik görevlerde orkestratörün (kısıtlı yedek modda değilken)
+    #    ya da kullanıcının en son kararı "approve" olmalı.
+    if approval_required(task, settings):
+        latest = _latest(task.evidence, "review", APPROVER_ROLES)
+        last_attempt = task.attempts[-1]["at"] if task.attempts else ""
+        if latest is None:
+            results.append(GateResult("approval", FAIL, "critical task: final approval by the orchestrator or the "
+                                                         "user required"))
+        elif latest.get("verdict") != "approve":
+            results.append(GateResult("approval", FAIL, f"latest final-approval verdict: {latest.get('verdict')}"))
+        elif last_attempt and latest["at"] <= last_attempt:
+            results.append(GateResult("approval", FAIL, "code was corrected after the final approval"))
+        elif latest.get("reviewer") == ORCHESTRATOR and is_restricted_orchestrator(
+                latest.get("orchestrator_model") or ""):
+            results.append(GateResult(
+                "approval", FAIL,
+                f"approval came from a restricted fallback orchestrator "
+                f"({latest.get('orchestrator_model') or 'model unknown'}); needs Fable/Opus or the user"))
+        else:
+            who = latest.get("reviewer")
+            if who == ORCHESTRATOR:
+                who += f" ({latest.get('orchestrator_model')}, configured)"
+            results.append(GateResult("approval", PASS, f"{latest['id']}: approved by {who}"))
+    else:
+        results.append(GateResult("approval", SKIP, "not a critical task"))
+
+    # 4. Engelleyici bulgular: açık kritik (ya da yapılandırılmış) bulgu kalmamalı.
     blocking = set(settings["quality_gates"]["blocking_severities"])
     open_blocking = [f for f in task.findings if f.get("status") == "open" and f.get("severity") in blocking]
     if open_blocking:

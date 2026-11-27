@@ -1,6 +1,6 @@
 import pytest
 
-from agentnexus.profiles import ROLES, resolve_models
+from agentnexus.profiles import ALL_ROLES, resolve_models
 from agentnexus.providers import (
     PLANNED,
     UnsupportedProviderError,
@@ -13,7 +13,7 @@ from conftest import parse_frontmatter
 
 EXPECTED_SKILLS = {
     "nexus-init", "nexus-scan", "nexus-plan", "nexus-dev", "nexus-fix",
-    "nexus-test", "nexus-audit", "nexus-continue", "nexus-status", "nexus-brain",
+    "nexus-test", "nexus-audit", "nexus-continue", "nexus-status", "nexus-brain", "nexus",
 }
 
 
@@ -38,12 +38,12 @@ def test_render_assets_agents_and_skills():
     assets = adapter.render_assets(resolve_models("balanced"))
     agents = [a for a in assets if a.kind == "agent"]
     skills = [a for a in assets if a.kind == "skill"]
-    assert len(agents) == 8 and len(skills) == 10
+    assert len(agents) == 9 and len(skills) == 11
 
     for a in agents:
         fm = parse_frontmatter(a.content)
         role = fm["name"].removeprefix("nexus-")
-        assert role in ROLES
+        assert role in ALL_ROLES
         assert a.relpath == f"agents/{fm['name']}.md"
         assert fm["model"] == resolve_models("balanced")[role]
         assert fm["description"] and fm["tools"]
@@ -77,6 +77,9 @@ def test_render_rejects_bad_model():
         ("settings.json", False),
         ("CLAUDE.md", False),
         ("skills/nexus-scan/other.md", False),
+        ("skills/nexus/SKILL.md", True),
+        ("skills/nexusx/SKILL.md", False),
+        ("skills/nexus/other.md", False),
     ],
 )
 def test_owns_path(path, owned):

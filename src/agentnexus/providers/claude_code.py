@@ -11,10 +11,11 @@ from pathlib import Path
 from typing import Mapping
 
 from agentnexus import __version__
-from agentnexus.profiles import ROLES, is_valid_model
+from agentnexus.profiles import ORCHESTRATOR, ROLES, is_valid_model, model_family
 from agentnexus.providers.base import Asset, DetectResult, ProviderAdapter
 
 NAMESPACE = "nexus-"
+ENTRY_SKILL = "nexus"
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,15 @@ class AgentSpec:
 _READ = ("Read", "Grep", "Glob")
 
 AGENTS: tuple[AgentSpec, ...] = (
+    AgentSpec(
+        ORCHESTRATOR,
+        "AgentNexus supreme orchestrator. Use for any non-trivial development request in a project: "
+        "understands the objective, plans a dependency-checked task graph, selects and delegates to the "
+        "nexus-* specialists, resolves their conflicts, validates results and gives final approval. "
+        "Does not write code itself.",
+        # Write/Edit bilinçli olarak yok: orkestratör iş yapmaz, devreder.
+        ("Agent", "Read", "Grep", "Glob", "Bash"),
+    ),
     AgentSpec(
         "architect",
         "AgentNexus software architect. Use for system design, module boundaries, "
@@ -79,6 +89,10 @@ AGENTS: tuple[AgentSpec, ...] = (
 )
 
 SKILLS: dict[str, str] = {
+    "nexus": "AgentNexus universal entry point. Use when the user describes development work to do in "
+    "the current project or directory — build, add, change, fix, test, refactor, continue or resume "
+    "work — or asks to start AgentNexus here. Detects the project type, initialises project memory "
+    "with permission and hands the request to the nexus-orchestrator agent.",
     "nexus-init": "Initialize AgentNexus project memory (.agentnexus/) in the current repository. "
     "Use when starting AgentNexus in a project for the first time.",
     "nexus-scan": "Scan the current repository and record its architecture, stack and conventions "
@@ -93,15 +107,64 @@ SKILLS: dict[str, str] = {
     ".agentnexus/memory/test-results.md.",
     "nexus-audit": "Run a security and code-quality audit with the nexus-security and "
     "nexus-reviewer agents and record findings.",
-    "nexus-brain": "AgentNexus central orchestrator. Use for any non-trivial development request: "
-    "selects the minimal set of specialist agents, builds a dependency-checked task graph, runs "
-    "independent tasks in parallel without file conflicts, validates results with quality gates and "
-    "bounded self-healing.",
+    "nexus-brain": "Hand a development request in an already initialised AgentNexus project straight "
+    "to the nexus-orchestrator agent (use /nexus for new or uninitialised directories).",
     "nexus-continue": "Resume work from AgentNexus project memory: detect interrupted tasks, verify "
     "existing work before repeating it, preserve completed tasks, then continue with the next step.",
     "nexus-status": "Summarize the project's AgentNexus memory: tasks, progress, decisions and "
     "latest test results.",
 }
+
+# Skill'e özgü ek ön bilgi (statik metin). `hooks`: Claude Code skill ön bilgisindeki
+# kapsamlı hook'lar — settings.json'a dokunmaz; skill çağrıldığında oturum için
+# kaydedilir. Komut yalnız nexus-* alt ajanlarının metriklerini içe alır ve her
+# zaman 0 ile çıkar (hiçbir işlemi engellemez).
+SKILL_EXTRA_FRONTMATTER: dict[str, str] = {
+    "nexus": (
+        'argument-hint: "[what you want to build, change, fix or continue]"\n'
+        "hooks:\n"
+        "  SubagentStop:\n"
+        "    - hooks:\n"
+        "        - type: command\n"
+        '          command: "agentnexus hook subagent-stop"\n'
+        "          timeout: 30\n"
+    ),
+    "nexus-brain": 'argument-hint: "[request]"\n',
+}
+
+_ORCHESTRATOR_MODES = {
+    "supreme": (
+        "## Mode: supreme\n\n"
+        "You run on the Fable tier. You hold final authority over strategy, critical architecture "
+        "decisions and final approval.\n\n"
+    ),
+    "fallback": (
+        "## Mode: fallback (Opus)\n\n"
+        "Fable is not configured for this orchestrator (it was unavailable or the profile chose Opus). "
+        "You hold full orchestration authority. Note in every critical approval summary that it was "
+        "given in fallback mode, so it can be re-examined when Fable is restored "
+        "(`agentnexus orchestrator use fable`).\n\n"
+    ),
+    "restricted": (
+        "## Mode: RESTRICTED fallback\n\n"
+        "Neither Fable nor Opus is configured for this orchestrator. Continue routine coordination "
+        "(planning normal-priority tasks, delegating, validating, self-healing) but do **not** approve "
+        "critical tasks or make critical architectural decisions: the CLI rejects an orchestrator "
+        "approval from a restricted model. Leave such tasks in `reviewing`, record why in "
+        "`decisions.md`, and tell the user they await approval by Fable/Opus or by the user "
+        "(`--reviewer user`).\n\n"
+    ),
+}
+
+
+def orchestrator_mode(model: str) -> str:
+    family = model_family(model)
+    if family == "fable":
+        return "supreme"
+    if family == "opus":
+        return "fallback"
+    return "restricted"
+
 
 _HEADER = (
     "<!-- Managed by AgentNexus v{version}. "
@@ -141,11 +204,12 @@ class ClaudeCodeAdapter(ProviderAdapter):
         if len(parts) == 2 and parts[0] == "agents":
             return parts[1].startswith(NAMESPACE) and parts[1].endswith(".md")
         if len(parts) == 3 and parts[0] == "skills":
-            return parts[1].startswith(NAMESPACE) and parts[2] == "SKILL.md"
+            # `nexus` evrensel giriş noktası + `nexus-*` skill'leri.
+            return (parts[1] == ENTRY_SKILL or parts[1].startswith(NAMESPACE)) and parts[2] == "SKILL.md"
         return False
 
     def render_assets(self, models: Mapping[str, str]) -> list[Asset]:
-        missing = [r for r in ROLES if r not in models]
+        missing = [s.role for s in AGENTS if s.role not in models]
         if missing:
             raise ValueError(f"no model configured for roles: {', '.join(missing)}")
         header = _HEADER.format(version=__version__)
@@ -164,13 +228,17 @@ class ClaudeCodeAdapter(ProviderAdapter):
                 "---\n\n"
             )
             body = _template("agents", f"{spec.role}.md")
+            if spec.role == ORCHESTRATOR:
+                title, _, rest = body.partition("\n\n")
+                body = title + "\n\n" + _ORCHESTRATOR_MODES[orchestrator_mode(model)] + rest
             assets.append(Asset(f"agents/{name}.md", front + header + body, "agent"))
         for name, description in SKILLS.items():
             front = (
                 "---\n"
                 f"name: {name}\n"
                 f"description: {_yaml_str(description)}\n"
-                "---\n\n"
+                + SKILL_EXTRA_FRONTMATTER.get(name, "")
+                + "---\n\n"
             )
             body = _template("skills", f"{name}.md")
             assets.append(Asset(f"skills/{name}/SKILL.md", front + header + body, "skill"))

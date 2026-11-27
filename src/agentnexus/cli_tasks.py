@@ -303,8 +303,12 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
             result = {"task": _summary(task)}
             text = f"{task.id} depends on: {', '.join(task.depends_on) or 'nothing'}"
         elif cmd == "review":
+            orch_model = None
+            if args.reviewer.removeprefix("nexus-") == "orchestrator":
+                from agentnexus.cli_runtime import claude_home
+                orch_model = metrics.configured_models(args.project_dir, claude_home()).get("orchestrator")
             task = board.record_review(args.task_id, reviewer=args.reviewer, verdict=args.verdict,
-                                       summary=args.summary, now=now)
+                                       summary=args.summary, now=now, orchestrator_model=orch_model)
             result = {"task": _summary(task), "evidence": task.evidence[-1]}
             text = f"{task.id}: review {args.verdict} by {task.evidence[-1]['reviewer']} ({task.evidence[-1]['id']})"
         elif cmd == "finding":

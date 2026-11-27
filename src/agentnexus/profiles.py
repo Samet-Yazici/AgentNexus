@@ -16,6 +16,11 @@ ROLES: tuple[str, ...] = (
     "documentation",
 )
 
+# Uzmanların üstündeki karar verici. Uzman listesinden (ROLES) ayrı tutulur:
+# kod yazmaz, görev atar, çatışmaları çözer, kritik işlere son onayı verir.
+ORCHESTRATOR = "orchestrator"
+ALL_ROLES: tuple[str, ...] = (ORCHESTRATOR,) + ROLES
+
 # Dosya yazmayan (salt-okunur) roller. Görev çakışma denetimi ve test kapısı
 # varsayılanları bu ayrıma dayanır; sağlayıcıdan bağımsızdır.
 READ_ONLY_ROLES: frozenset[str] = frozenset({"reviewer", "security", "researcher"})
@@ -23,11 +28,15 @@ READ_ONLY_ROLES: frozenset[str] = frozenset({"reviewer", "security", "researcher
 # Bağımsız inceleme kararı verebilecekler. "user" = insan onayı.
 REVIEWER_ROLES: frozenset[str] = frozenset({"reviewer", "security", "user"})
 
+# Kritik görevlere son onay verebilecekler.
+APPROVER_ROLES: frozenset[str] = frozenset({ORCHESTRATOR, "user"})
+
 # Varsayılan olarak test kanıtı isteyen roller (kod değiştiren roller).
 TEST_REQUIRED_ROLES: frozenset[str] = frozenset({"developer", "debugger", "database"})
 
 # Claude Code'un ajan ön bilgisinde kabul ettiği takma adlar.
-MODEL_ALIASES: frozenset[str] = frozenset({"haiku", "sonnet", "opus", "inherit"})
+# `fable`: Claude Code 2.1.332 `--model` yardımında ve alt ajan belgelerinde doğrulandı.
+MODEL_ALIASES: frozenset[str] = frozenset({"haiku", "sonnet", "opus", "fable", "inherit"})
 
 # Tam model kimliği: "claude-" ile başlar, yalnız küçük harf/rakam/tire/nokta,
 # isteğe bağlı "@tarih" ya da "[1m]" gibi son ek içermez (ön bilgiye enjeksiyonu önlemek için dar tutuldu).
@@ -44,13 +53,16 @@ PROFILES: dict[str, dict[str, str]] = {
         "database": "haiku",
         "documentation": "haiku",
     },
+    # Fable: orkestratör · Opus: teknik liderlik (mimari, güvenlik, karmaşık hata
+    # ayıklama) · Sonnet: geliştirme, inceleme, veritabanı · Haiku: belge, rutin
+    # araştırma, bellek bakımı, durum raporu.
     "balanced": {
         "architect": "opus",
         "developer": "sonnet",
-        "debugger": "sonnet",
+        "debugger": "opus",
         "reviewer": "sonnet",
         "security": "opus",
-        "researcher": "sonnet",
+        "researcher": "haiku",
         "database": "sonnet",
         "documentation": "haiku",
     },
@@ -66,7 +78,34 @@ PROFILES: dict[str, dict[str, str]] = {
     },
 }
 
+# Orkestratör modeli profil başına. economy premium modeli hiç kullanmaz.
+ORCHESTRATOR_MODELS: dict[str, str] = {"economy": "sonnet", "balanced": "fable", "maximum": "fable"}
+
+# Kullanıcı tanımlı atamalar: balanced üzerine model_overrides uygulanır; en az
+# bir geçersiz kılma şarttır (yoksa balanced'dan farkı olmazdı).
+CUSTOM_PROFILE = "custom"
+CUSTOM_BASE = "balanced"
+PROFILE_NAMES: tuple[str, ...] = ("economy", "balanced", "maximum", CUSTOM_PROFILE)
+
+# Orkestratör yedek zinciri: Fable yoksa Opus tercih edilir, Sonnet kısıtlı yedektir.
+FALLBACK_CHAIN: tuple[str, ...] = ("fable", "opus", "sonnet")
+
 DEFAULT_PROFILE = "balanced"
+
+
+def model_family(model: str) -> str | None:
+    """`fable` / `claude-fable-5-2` → "fable"; `inherit` ya da bilinmeyen → None."""
+    if model in ("haiku", "sonnet", "opus", "fable"):
+        return model
+    for family in ("fable", "opus", "sonnet", "haiku"):
+        if model.startswith(f"claude-{family}-"):
+            return family
+    return None
+
+
+def is_restricted_orchestrator(model: str) -> bool:
+    """Opus ve Fable dışındaki orkestratör modeli kısıtlı yedek moddadır."""
+    return model_family(model) not in ("fable", "opus")
 
 
 class ProfileError(ValueError):
@@ -88,8 +127,8 @@ def parse_override(text: str) -> tuple[str, str]:
 
 
 def validate_override(role: str, model: str) -> None:
-    if role not in ROLES:
-        raise ProfileError(f"unknown role {role!r}; expected one of: {', '.join(ROLES)}")
+    if role not in ALL_ROLES:
+        raise ProfileError(f"unknown role {role!r}; expected one of: {', '.join(ALL_ROLES)}")
     if not isinstance(model, str) or not is_valid_model(model):
         raise ProfileError(
             f"invalid model {model!r} for role {role!r}; use one of "
@@ -98,10 +137,18 @@ def validate_override(role: str, model: str) -> None:
 
 
 def resolve_models(profile: str, overrides: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Profil + geçersiz kılmalardan rol→model eşlemesi üretir."""
-    if profile not in PROFILES:
-        raise ProfileError(f"unknown profile {profile!r}; expected one of: {', '.join(PROFILES)}")
-    models = dict(PROFILES[profile])
+    """Profil + geçersiz kılmalardan rol→model eşlemesi üretir (orkestratör dahil)."""
+    if profile == CUSTOM_PROFILE:
+        if not overrides:
+            raise ProfileError("the custom profile needs at least one model override "
+                               "(--model ROLE=MODEL or model_overrides in .agentnexus/config.json)")
+        base = CUSTOM_BASE
+    elif profile in PROFILES:
+        base = profile
+    else:
+        raise ProfileError(f"unknown profile {profile!r}; expected one of: {', '.join(PROFILE_NAMES)}")
+    models = dict(PROFILES[base])
+    models[ORCHESTRATOR] = ORCHESTRATOR_MODELS[base]
     for role, model in (overrides or {}).items():
         validate_override(role, model)
         models[role] = model
