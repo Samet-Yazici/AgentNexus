@@ -32,16 +32,29 @@ Ordered from strongest to weakest. "Verified" means observed with Claude Code
 | A task belongs to one session | Session ownership checks in the CLI | Deterministic across sessions | Agents inside one Claude Code session share a session id and cannot be told apart. |
 | Writers do not run destructive commands | `guard-bash writer` denylist | Catches known patterns only | A denylist: `python -c`, scripts and uncommon commands pass. **Not a sandbox.** |
 
-**When do the guard hooks run?** Claude Code runs agent-frontmatter hooks for
-agents passed with `--agents` (verified) and for project agents after the
-workspace trust dialog (documented). It does **not** run them for project-level
-agent files in `claude -p` (verified). User-level agent files: not yet verified.
-`agentnexus doctor` prints which case applies. If `agentnexus` is not on `PATH`
-the hook command fails and Claude Code continues (fail open).
+**When do the guard hooks run?** Verified on Claude Code 2.1.332: for a
+user-scope installation they run in `claude -p`, in interactive sessions and in
+nested subagents; they run for agents passed with `--agents`; they do **not**
+run for project-level agent files in `claude -p`. If `agentnexus` is not on
+`PATH` the hook command fails and Claude Code continues.
 
-**For a real file-system boundary** enable Claude Code's own Bash sandbox in
-your settings. AgentNexus never edits settings, cannot enable it for you, and
-it is not available on native Windows.
+**Guards off is never silent.** Each guard call leaves a per-session trace.
+At completion the *enforcement* gate reports when no guard ran for the task's
+session, and for critical tasks (`quality_gates.enforce_guards_for`) it fails
+closed: the task completes only with your own approval.
+
+**Bash is not isolated by AgentNexus.** The Write/Edit guard is not
+file-system isolation: an agent's Bash can write anywhere in the project,
+including `.agentnexus/tasks.json`. Claude Code's own sandbox (tested) confines
+Bash to the project and protects paths you list, but cannot express per-task
+scopes and cannot protect `.agentnexus` state without breaking the `agentnexus`
+command. `agentnexus sandbox-settings` prints a recommended session profile;
+AgentNexus never edits your settings, and the sandbox is not available on
+native Windows.
+
+**User approval is not authentication** unless you set an approval passphrase
+(`agentnexus approval set-passphrase`); see docs/CLAUDE-CODE.md for the exact
+trust boundary.
 
 ## Security design
 

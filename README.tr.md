@@ -137,6 +137,8 @@ agentnexus uninstall
 | `models check [--live]` | Yapılandırılan modelleri doğrular; `--live` her modeli tek turluk istekle yoklar ve gerçek çalışma modelini raporlar (kullanım harcar). |
 | `hook …` | Claude Code hook'larının çağırdığı işleyiciler: `post-agent`, `stop-failure` (gözlem; her zaman 0), `guard-bash`, `guard-write` (2 ile çıkarsa araç çağrısı engellenir). |
 | `agents-json` | Ajan tanımlarını `claude --agents '…'` için yazdırır (koruyucu hook'lar `claude -p`'de de etkin kalır). |
+| `approval status\|set-passphrase\|clear` | Onay parolası: `task approve` için bilgi faktörü (terminalde bulunmak tek başına kimlik doğrulama değildir). |
+| `sandbox-settings` | `claude --settings "$(agentnexus sandbox-settings)"` için Claude Code sandbox profili yazdırır; ayarlarınıza asla yazılmaz. |
 | `config show\|test-command` | Ayarları gösterir; `task verify`'ın çalıştırabileceği tek komutu sabitler: `agentnexus config test-command -- pytest -q`. |
 | `memory append NOT --text …` | `progress`, `decisions` ya da `test-results` notuna kilitli, atomik, tarihli ekleme. |
 | `task …` | Görev grafiği, kalite kapıları, kendini onarma ve kurtarma (aşağıda). |
@@ -196,7 +198,11 @@ dosyalar son değişmeden önce alınmış kanıt sayılmaz.
    Code oturum transcript'inden doğrulamışsa** — ya da sizden, etkileşimli
    olarak (`task approve`). Yalnız yapılandırılmış model bu kapıyı asla
    geçirmez; doğrulanamayan onay açıklamasıyla reddedilir.
-4. **findings** — engelleyici önem derecesinde (varsayılan: critical) açık bulgu
+4. **enforcement** — AgentNexus'un koruyucu hook'ları görevin oturumunda
+   gerçekten çalıştı mı? Çalışmadıysa sonuç bunu açıkça yazar (`[WARN]`);
+   kritik görev o durumda yalnız sizin onayınızla tamamlanır. Claude Code ajan
+   hook'larını her kipte çalıştırmaz (bkz. docs/CLAUDE-CODE.md).
+5. **findings** — engelleyici önem derecesinde (varsayılan: critical) açık bulgu
    kalmamalı.
 
 **Test komutunu sabitleyin** (`agentnexus config test-command -- pytest -q`

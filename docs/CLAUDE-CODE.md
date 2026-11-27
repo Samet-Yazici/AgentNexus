@@ -13,7 +13,7 @@ real CLI on an authenticated account.
 | Model per agent | `model:` = `fable`, `opus`, `sonnet`, `haiku`, `inherit` or a full id | docs; all four aliases live |
 | Orchestrator delegating to specialists | Nested subagents: `nexus-orchestrator` has the `Agent` tool; nesting is allowed up to three layers below the main conversation | docs + live |
 | Entry point | Skill `skills/nexus/SKILL.md` → `/nexus <request>` | docs + live |
-| Natural-language activation | The skill's `description`; Claude decides whether to invoke it | live: with the current description Claude invoked `Skill(nexus)` on its own in 3 of 3 runs and completed the work end to end once permitted; with an earlier, weaker description 0 of 1. A measurement, not a guarantee |
+| Natural-language activation | The skill's `description`; Claude decides whether to invoke it | live, **unreliable**: in initialised projects (`.agentnexus/` present) Claude invoked the skill in every measured run; in uninitialised directories it did so in 1 of 3 runs ("start a new project" yes; small library and "tests fail, fix them" no — Claude did the work itself). A measurement, not a guarantee; `/nexus` is the reliable entry |
 | Parallel execution | Several Agent tool calls in one message | docs |
 | Runtime model verification | `claude -p --output-format json` → `modelUsage` keys (full model ids) | live |
 | Unavailable-model detection | `is_error: true`, `api_error_status: 404`, empty `modelUsage` | live |
@@ -51,7 +51,7 @@ Tested on 2.1.332 with throw-away agents before relying on any of it:
 | `permissionMode: plan` in a subagent | **Ignored** when the parent session is in `acceptEdits`/`auto`/`bypassPermissions` (documented and observed: the agent wrote files). | Not relied on. |
 | `PreToolUse` hook in agent frontmatter, agent supplied by `--agents` | **Blocks** the call (exit 2); held even with a permissive parent. Input carries `agent_type`, `cwd`, `tool_input`. | Used for the orchestrator's Bash allowlist, destructive-command denial and write-scope enforcement. |
 | Same hook in a **project-level** agent file under `claude -p` | **Does not run** (documented: project subagent hooks need the workspace trust dialog; `-p` does not count). | Guards are inactive in headless project-scope runs unless agents are passed with `--agents "$(agentnexus agents-json)"`. |
-| Same hook in a **user-level** agent file | Trust requirement not documented; **not verified** (needs a real `~/.claude` install). | Pending the approved global-install test. |
+| Same hook in a **user-level** agent file (`~/.claude/agents`) | **Runs** — verified with the real global installation in `claude -p`, in an interactive session, and for nested subagents (depth 2). | The intended deployment (one global install) has working guards. |
 | Bash sandbox | Session-level only; cannot be set per subagent; not supported on native Windows. | AgentNexus never writes sandbox settings; recommended to the user as the real file-system boundary. |
 | Agent identity inside Bash | No agent id/type/model variable exists; only `CLAUDE_CODE_SESSION_ID`. | Identity is taken from hook input and transcripts, never from the environment. |
 
@@ -91,6 +91,46 @@ bypasses in the first version (a `#` comment trick, `verify -- sh -c …`, a
 side project via `--project-dir`, `.AGENTNEXUS/…` spellings, `.git/hooks`):
 all are blocked in v0.2.1.
 
+### Where the guard hooks run (verified 2026-11-27, Claude Code 2.1.332)
+
+| Installation | `claude -p` | Interactive session | Nested subagent (orchestrator → specialist) |
+|---|---|---|---|
+| User scope (`~/.claude/agents`) | **runs** (verified) | **runs** (verified, transcript `entrypoint: cli`) | **runs** (verified: `bash-orchestrator:nexus-orchestrator`, `write:nexus-developer` recorded in one session) |
+| `--agents "$(agentnexus agents-json)"` | **runs** (verified) | not tested | **runs** (verified) |
+| Project scope (`<project>/.claude/agents`) | **does not run** (verified) | documented to run after the trust dialog; not tested | not tested |
+
+AgentNexus cannot ask Claude Code whether hooks are enabled, so every guard
+call leaves a trace for its session in `.agentnexus/guard-state.json`. At
+`task complete` the **enforcement gate** looks for a trace made in the task's
+session since the task started: found → pass; not found → the result says so
+(`[WARN]`), and for priorities in `quality_gates.enforce_guards_for` (default
+`critical`) completion **fails** unless you approve the task yourself. Nothing
+continues silently with guards off.
+
+### Claude Code's Bash sandbox: what it can and cannot do (tested)
+
+Tested with `claude -p --settings '<json>'` (session-only; no settings file was
+touched), macOS, a project outside the temp directory:
+
+| Attempt from the agent's Bash | Sandbox off | Sandbox on (`agentnexus sandbox-settings`) | Sandbox on + `denyWrite` on `.agentnexus` |
+|---|---|---|---|
+| write a file outside the project | succeeds | **blocked** | blocked |
+| write `.claude/settings.json`, `.git/hooks/*` (listed in `denyWrite`) | succeeds | **blocked** | blocked |
+| write another task's files inside the project | succeeds | succeeds | succeeds |
+| overwrite `.agentnexus/tasks.json` | succeeds | succeeds | **blocked** |
+| `agentnexus task add …` | works | works | **fails** ("Operation not permitted" on the lock file, even with `excludedCommands: ["agentnexus"]`) |
+
+Conclusions: the sandbox is session-level. It confines Bash to the project
+(plus the temp directory) and honours `denyWrite`, but it **cannot express
+per-task file scopes**, and no tested configuration protects `.agentnexus`
+state from Bash while leaving the `agentnexus` command usable by agents.
+`agentnexus sandbox-settings` therefore prints a profile for project
+confinement and protection of `.claude/`, `.git/hooks`, `.git/config` and the
+approval-passphrase directory — use it as `claude --settings "$(agentnexus
+sandbox-settings)"`. AgentNexus never writes it into your settings. The
+Write/Edit guard is **not** file-system isolation: Bash inside the project is
+limited only by the denylist.
+
 ## Critical approvals: configured vs. verified model
 
 A critical task (`approval_priorities`, default `critical`) needs a final
@@ -128,10 +168,23 @@ inside a Claude Code session, or when Claude Code is an ancestor process, and
 the guard hooks deny it to agents. (`agentnexus task review --reviewer user` is
 rejected.)
 
-Limits of this verification: it reads Claude Code's transcript files, whose
-format is not a documented contract, and a process with your file permissions
-and an unrestricted shell could forge them or edit `tasks.json` directly. It
-prevents silent or accidental false approvals; it is not cryptographic proof.
+**Approval passphrase (recommended).** Detecting "a terminal outside Claude
+Code" shows presence at a terminal; it is not authentication, and a process
+that detaches from Claude Code and drives a pseudo-terminal can imitate it.
+`agentnexus approval set-passphrase` adds a knowledge factor: only a salted
+PBKDF2 hash is stored (`~/.agentnexus/approval.json`, mode 600); `task approve`
+then asks for the passphrase and records `verification_source: passphrase`.
+An approval without it is labelled "interactive terminal only — presence at a
+terminal, not authentication", and `quality_gates.require_approval_passphrase`
+makes the passphrase mandatory for a project.
+
+**The actual trust boundary.** These mechanisms stop silent, accidental and
+replayed approvals and an agent that stays within its tools. They do not stop
+a process that runs with your user's file permissions and an unrestricted
+shell: it can edit `.agentnexus/tasks.json`, forge transcript files, or — when
+the sandbox is off — replace the passphrase hash. Confining Bash with the
+sandbox protects the passphrase file and everything outside the project, but
+not `tasks.json`. None of this is cryptographic proof of who approved.
 
 ## Model hierarchy
 
@@ -244,6 +297,10 @@ AGENTNEXUS_LIVE=1 pytest tests/live -v
 # with a total spend cap and an evidence report:
 AGENTNEXUS_LIVE=1 AGENTNEXUS_LIVE_BUDGET=40 AGENTNEXUS_LIVE_REPORT=live-report.json pytest tests/live -v
 ```
+
+Results of the v0.2.1 validation run are in `AGENTNEXUS_TECHNICAL_HANDOVER.md`
+(section 9); not every live test could be executed within the account's usage
+window.
 
 `test_live_claude.py` covers models, fallback, `/nexus`, natural-language
 activation and recovery. `test_live_scenarios.py` (v0.2.1) covers permission

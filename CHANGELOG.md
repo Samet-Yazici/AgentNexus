@@ -93,20 +93,25 @@ and live experiments against Claude Code 2.1.332.
 - The orchestrator can no longer run `agentnexus task verify -- <command>`.
 - Conflict exit code is 6; `orchestrator use` exits 8 while tasks are active.
 
+### Added during final validation
+
+- **Enforcement gate:** guard hooks leave a per-session trace; when none is
+  found the result says so, and critical tasks then complete only with the
+  user's approval (`quality_gates.enforce_guards_for`).
+- **Approval passphrase** (`agentnexus approval set-passphrase`): a knowledge
+  factor for `task approve`; `quality_gates.require_approval_passphrase`.
+- `agentnexus sandbox-settings`: a Claude Code sandbox profile to pass with
+  `claude --settings`; never written to settings.
+- Entry-skill description covers new projects in empty directories.
+
 ### Verification record
 
-- Deterministic suite: 545 passed, 23 live tests skipped (macOS 27 arm64,
+- Final validation (2026-11-27): real user-scope installation (472 existing
+  files unchanged), real user workflow with only the global install, hook
+  matrix, sandbox tests and part of the live suite — see
+  `AGENTNEXUS_TECHNICAL_HANDOVER.md` section 9, including what was **not** run.
+- Deterministic suite: 560 passed, 23 live tests skipped (macOS 27 arm64,
   Python 3.13.9), inside and outside a Claude Code environment.
-- Live, Claude Code 2.1.332: permission experiments (tool omission, Bash
-  patterns, `permissionMode`, agent hooks via project files and `--agents`),
-  and the AgentNexus guards themselves with real agents — including the
-  bypasses reported by the security review — were executed and are described
-  in `docs/CLAUDE-CODE.md`. The extended live scenarios
-  (`tests/live/test_live_scenarios.py`: self-healing, parallel development,
-  scenarios A–F) and the real user-scope installation are written but **had not
-  been executed when this entry was written**; see
-  `AGENTNEXUS_TECHNICAL_HANDOVER.md` for their status.
-
 ## 0.2.0 — unreleased — Intelligence Layer, Claude Code native
 
 ### Added — Claude Code orchestration

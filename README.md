@@ -135,6 +135,8 @@ nexus-orchestrator` (spends Fable on every turn — usually not what you want).
 | `models check [--live]` | Validate configured models; `--live` probes each with a one-turn request and reports the actual runtime model (uses quota). |
 | `hook …` | Handlers called by Claude Code hooks: `post-agent`, `stop-failure` (observe, always exit 0); `guard-bash`, `guard-write` (exit 2 blocks a tool call). |
 | `agents-json` | Print the agent definitions for `claude --agents '…'` (keeps guard hooks active in `claude -p`). |
+| `approval status\|set-passphrase\|clear` | Approval passphrase: a knowledge factor for `task approve` (terminal presence alone is not authentication). |
+| `sandbox-settings` | Print a Claude Code sandbox profile for `claude --settings "$(agentnexus sandbox-settings)"`; never written to your settings. |
 | `config show\|test-command` | Show settings; pin the only command `task verify` may run: `agentnexus config test-command -- pytest -q`. |
 | `memory append NOTE --text …` | Locked, atomic dated append to `progress`, `decisions` or `test-results`. |
 | `task …` | Task graph, gates, self-healing and recovery (below). |
@@ -195,7 +197,11 @@ round, or taken before those files last changed, does not count.
    Fable or Opus model — or by you, interactively (`task approve`). The
    configured model alone never satisfies this gate; an unverified approval
    fails with an explanation.
-4. **findings** — no open finding at a blocking severity (default: critical).
+4. **enforcement** — did AgentNexus' guard hooks actually run in the task's
+   session? If not, the result says so (`[WARN]`); a critical task then
+   completes only with your approval. Claude Code does not run agent hooks in
+   every mode (see docs/CLAUDE-CODE.md).
+5. **findings** — no open finding at a blocking severity (default: critical).
 
 **Pin the test command** (`agentnexus config test-command -- pytest -q`, or
 let `/nexus` do it after you confirm): the tests gate then accepts only that

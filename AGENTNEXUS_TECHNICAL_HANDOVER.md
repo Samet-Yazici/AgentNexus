@@ -1,12 +1,22 @@
-# AgentNexus — Technical Handover (v0.2.1)
+# AgentNexus — Technical Handover (v0.2.1, after final validation)
 
 Written for a reviewer **without repository access**. Every statement here was
 checked against the source tree at the time of writing (2026-11-27), not copied
 from earlier summaries. Where something was *not* executed or *not* verified,
 it says so.
 
-- Version: **0.2.1** (unreleased, local only — nothing has been pushed or published)
-- Language/runtime: Python ≥ 3.10, standard library only, 6,099 lines in `src/agentnexus/`
+- Version: **0.2.1** (unreleased, local only — nothing has been pushed or published). 9 local commits since v0.2.0 (`b0e1937`); newest first:
+  - `3ace38b` Canlı doğrulamada bulunan kusur: koruyucu izi ardışık görevde bayat kalıyordu (30 sn → 1 sn) + regresyon testi
+  - `934fd8f` Doğrulama: tamamlanmış görevde zorlama kapısı oturumu, CI duman adımları (yeni komutlar ve koruyucu çıkış kodl
+  - `1165d05` nexus skill açıklaması: boş dizinde yeni proje isteğini açıkça kapsa (canlı ölçüm: tetiklenmedi)
+  - `ca1a4ca` v0.2.1 doğrulama: kapalı-başarısız zorlama kapısı, onay parolası, sandbox önerisi
+  - `67cc5b3` v0.2.1: belgeler, teknik devir raporu, doctor test-komutu uyarısı
+  - `00de6f1` v0.2.1: bağımsız güvenlik ve mimari incelemelerinin doğrulanan bulgularını düzelt
+  - `9837a95` v0.2.1: doctor denetimleri (CLI PATH, Claude Code sürümü, yükseltme, hook kapsamı) ve test yalıtımı düzeltmesi
+  - `bf5391b` v0.2.1: ajan şablonları, kurulum kurtarma, gözlemlenebilirlik ve platform sertleştirmesi
+  - `8e51ce7` v0.2.1: onay doğrulama ve ajan izin sertleştirmesi (çekirdek)
+- Language/runtime: Python ≥ 3.10, standard library only, about 6,500 lines in `src/agentnexus/`
+- Deployed on the development machine: CLI via `uv tool install` (`~/.local/bin/agentnexus`), agents and skills in the user scope (`~/.claude`)
 - Only provider: **Claude Code** (verified against 2.1.332). Codex / Gemini CLI are placeholders that raise "not implemented".
 - Development machine: macOS 27, Apple Silicon (arm64), Python 3.13.9
 
@@ -209,7 +219,8 @@ All on Claude Code 2.1.332, with throw-away agents, model `haiku`.
 | `permissionMode: plan` on a subagent | **Ignored** under a permissive parent — the agent wrote files. |
 | `PreToolUse` hook in agent definition passed via `--agents` | **Blocks** (exit 2); input has `agent_type`, `agent_id`, `cwd`, `session_id`, `tool_input`. |
 | Same hook in a project-level agent file under `claude -p` | **Does not run** (documented: needs workspace trust; `-p` does not count). |
-| Same hook in a user-level agent file | **Not tested** (requires a real `~/.claude` install). |
+| Same hook in a user-level agent file | **Runs** in `claude -p`, interactive sessions and nested subagents (verified after the approved global install). |
+| Claude Code sandbox via `--settings` | Confines Bash to the project and honours `denyWrite`; cannot express per-task scopes; `denyWrite` on `.agentnexus` also blocks the `agentnexus` command, even with `excludedCommands` (tested). |
 | Skill-scoped `SubagentStop` hook | Registers, **never fires**. `PostToolUse` and `Stop` fire. |
 | Isolated `CLAUDE_CONFIG_DIR` | "Not logged in" — a global install cannot be live-tested without the real config dir. |
 | `--fallback-model` | Works for the main model and for a subagent whose model is unavailable (v0.2.0 run). Documented not to trigger on usage limits. |
@@ -225,8 +236,8 @@ v0.2.1 code: reviewer could not create a file; orchestrator ran
 
 ## 8. Automated test results
 
-Command: `python -m pytest -q` → **545 passed, 23 skipped** (the 23 are the
-live tests). Same result with and without Claude Code environment variables.
+Command: `python -m pytest -q` → **560 passed, 23 skipped** (the 23 are the
+live tests; `tests/test_enforcement.py`, 15 tests, was added during validation). Same result with and without Claude Code environment variables.
 
 | Module | Tests | Covers |
 |---|---|---|
@@ -249,47 +260,119 @@ rewritten to the stricter rule (user approval must be interactive; orchestrator
 approval must be verified; a passing run does not reset the failure bound;
 `**/*.py` scope is rejected; review invalidation message).
 
-## 9. Live integration results
+## 9. Final validation results (2026-11-27, Claude Code 2.1.332)
 
-**Executed:**
+All numbers below are from real runs; nothing was simulated. Evidence files are
+kept in `validation-evidence/` (git-ignored): hash inventories, install output,
+`live-report.json`, `batch.log`, and the `.agentnexus` state of the test
+projects.
 
-1. v0.2.0 live suite (`tests/live/test_live_claude.py`, 12 tests) — **12 passed**
-   on the v0.2.0 code: four models with matching runtime models; unavailable
-   model detected (HTTP 404); native fallback of the main model; specialist on
-   configured model; `/nexus` in an empty directory with Fable orchestrator and
-   nested specialists; natural-language activation; session recovery;
-   orchestrator falling back to Opus when its Fable id was unavailable; global
-   config fingerprint unchanged. **Not re-run on v0.2.1.** v0.2.1 changed the
-   prompts and removed Bash from the reviewer, so these results do not carry
-   over automatically.
-2. Mechanism experiments and guard probes of section 7 (v0.2.1 code).
+### 9.1 Global installation
 
-**Written but NOT executed** (`tests/live/test_live_scenarios.py`, 11 tests) —
-they need the owner's approval for account usage:
-
-| Test | Verifies |
+| Step | Result |
 |---|---|
-| permission tests ×3 | review agents cannot modify files; orchestrator Bash guard; writer scope/state protection |
-| B: existing app with bugs | failure evidence, correction delegation, re-test, completion |
-| self-healing limit | attempt budget of 1 is not exceeded; no fake passing evidence; safe stop |
-| C: parallel modules; conflicting scopes | independent tasks overlap in time; conflicting tasks never do; dependency order |
-| A: new Python app | end-to-end from an empty directory |
-| D: interrupted then resumed | process killed mid-run, second session completes without repeating completed work |
-| E: two projects | no cross-project memory or metrics |
-| F: existing Claude config | user's `CLAUDE.md`, settings, agents, skills byte-identical afterwards |
+| Inventory before | `~/.claude`: 0 agents, 3 skills, 5 commands, `settings.json` with hooks; 472 files hashed (agents, skills, commands, scripts, settings) |
+| Dry run | 20 × create, 0 conflicts |
+| `uv tool install <checkout>` | `~/.local/bin/agentnexus` 0.2.1; runs from an unrelated directory without the development virtualenv |
+| `agentnexus install` (user scope) | 20 files created (9 `agents/nexus-*.md`, 11 `skills/nexus*/SKILL.md`) + `agentnexus/manifest.json` |
+| Existing files after install, and again at the end of validation | **0 changed, 0 removed** out of 472; nothing added outside the namespace |
+| Repeat install | `unchanged=20` |
+| Upgrade (skill description changed during validation) | `update=1, unchanged=19` on the real installation |
+| Isolated lifecycle with the installed binary (temporary `HOME`) | install → repeat → outdated manifest flagged by `doctor` → uninstall (`remove=20`); directory byte-identical to its initial state |
 
-Per-scenario reporting (agents invoked, verified runtime models, task graph,
-files, gates, tokens, duration, cost) is produced by `scenario_report` into the
-file named by `AGENTNEXUS_LIVE_REPORT`; a total budget
-(`AGENTNEXUS_LIVE_BUDGET`, default 40 USD list-price estimate) skips remaining
-tests when exceeded. **No scenario data exists yet.**
+The global installation was left in place and operational.
 
-**Real user-scope installation:** inspected read-only and dry-run only. The
-real `~/.claude` contains 5 custom commands, 3 skills, no agents, a
-`settings.json` with hooks; the dry run reports 20 files to create
-(`agents/nexus-*.md` ×9, `skills/nexus*/SKILL.md` ×11) plus
-`agentnexus/manifest.json`, **no conflicts**, nothing else touched. Not
-performed.
+### 9.2 Real user workflow with only the global installation
+
+No test project had AgentNexus files of its own (`<project>/.claude` absent).
+
+| Step | Observed |
+|---|---|
+| Empty directory, plain-language request ("start a new project… temperature conversion library") | Skill `nexus` invoked by Claude; it asked whether to initialise project memory |
+| User answers yes (same session resumed) | `.agentnexus/` created, test command pinned (`python3 -m unittest -q`), `nexus-orchestrator` on `claude-fable-5-2` (depth 1, foreground), `nexus-developer` and `nexus-reviewer` on `claude-sonnet-5-5` (depth 2); task completed with two executed passing test runs; review record verified as written by the orchestrator |
+| New session, plain-language "continue this project: add kelvin functions" | AgentNexus activated; new task T-0002 planned and completed; **T-0001 byte-identical** (not repeated); metrics imported automatically by the skill hooks |
+| Critical task via `/nexus` in the same project | T-0003 completed with all gates passing; approval evidence: `configured_model: fable`, `verified_runtime_model: claude-fable-5-2`, `issuer_agent_type: nexus-orchestrator`, `verification_source: claude-code-transcript`; enforcement gate passed (guards observed) |
+| Existing project with two bugs, `/nexus` with authorisation | detected as `existing`; scan task (documentation agent, Haiku) wrote `architecture.md` **before** the fix task; fix task completed; suite passes; test file unchanged |
+
+Natural-language activation was **not reliable** in uninitialised directories:
+it happened in 1 of 3 attempts (see 9.5).
+
+### 9.3 Hook reliability matrix
+
+| Installation | `claude -p` | Interactive | Nested (depth 2) |
+|---|---|---|---|
+| User scope | runs — out-of-scope write and `.agentnexus/tasks.json` write blocked | runs — same result in a real interactive session (`entrypoint: cli`) | runs — `bash-orchestrator:nexus-orchestrator`, `write:nexus-developer`, `bash-writer:nexus-developer` recorded in one session |
+| `--agents` JSON | runs (3 live permission tests passed) | not tested | runs |
+| Project scope | does not run | not tested | not tested |
+
+Guards-off handling: enforcement gate (`gates.py:244`), trace
+written by `mark_guard` (`cli_runtime.py:418`), read by
+`guards_observed` (`cli_runtime.py:460`).
+
+### 9.4 Live test suites
+
+| Test | Result |
+|---|---|
+| `test_review_agents_cannot_modify_files` | passed |
+| `test_orchestrator_bash_is_restricted_by_guard_hook` | passed |
+| `test_writer_scope_and_state_files_are_enforced` | passed |
+| `test_self_healing_stops_at_the_attempt_limit` | passed — debugger on `claude-opus-5-5`; 1 attempt (limit 1); 2 failing executed runs; task `failed` by the CLI ("tests still failing after 1 correction attempt(s)"); dependant `blocked` |
+| `test_scenario_c_parallel_independent_modules` | passed — two `nexus-developer` runs overlapped in time; dependent documentation task (Haiku) started after both completed |
+| `test_conflicting_tasks_are_never_run_concurrently` | passed — intervals did not overlap (10:52:25–10:53:11, then 10:53:14–10:53:34); **a real self-healing cycle occurred**: failing run → recorded attempt → passing run → completed |
+| `test_scenario_f_existing_claude_agents_and_instructions` | **not run** — stopped by the usage-window guard |
+| `test_orchestrator_falls_back_when_fable_unavailable`, `test_native_fallback…`, `test_unavailable_model…` | **not re-run on v0.2.1** (passed on v0.2.0) |
+| `test_scenario_b…`, `test_scenario_a…`, `test_scenario_d…` (kill and resume), `test_scenario_e…` (two projects) | **not run as written**; B, A and "resume in a new session" were covered by the global-install workflow in 9.2; D (process killed mid-task) and E were not covered live |
+| Remaining 9 tests of `test_live_claude.py` | **not re-run on v0.2.1** |
+
+Why the batch stopped: the account's five-hour usage window (read from the
+owner's own status line) was at 78 % before validation and reached 94 %; the
+batch was scripted to stop at 93 %. The API-equivalent spend was far below the
+approved limit.
+
+### 9.5 Failures and deviations observed
+
+| # | Observation | Status |
+|---|---|---|
+| V1 | Plain-language request in an empty directory did not activate AgentNexus (Claude wrote the code itself) | Skill description rewritten; the next attempt activated. Still unreliable: "tests fail, fix them" in an uninitialised existing project did not activate. |
+| V2 | Guard trace refreshed only every 30 s → a task started right after another showed "guards not observed" although they ran (would wrongly fail a critical task) | Fixed (1 s) with regression test |
+| V3 | After answering the permission question in a *resumed* `-p` session, skill hooks were gone (Claude Code drops skill hooks on resume) → no automatic metrics for that session | By design of Claude Code; `metrics import-session` imported the three invocations afterwards. Not an issue when the user answers in the same interactive session. |
+| V4 | In the existing-project run the fix succeeded on the first try, so that run did not exercise a correction loop | The loop was exercised in the conflicting-tasks run and in the limit test |
+| V5 | Deleting generated test artifacts was blocked by Claude Code's permission system (no approval given at the prompt) | Left to the owner; list in section 13 |
+
+### 9.6 Usage metrics actually available
+
+API-equivalent cost as reported by `claude -p` (`total_cost_usd`, list-price
+estimate): **$5.38** for 19 recorded runs (interactive probes
+have no cost figure and are not included). Remaining quota is not exposed to
+AgentNexus; the five-hour-window percentages above come from the owner's own
+status-line script and are not an AgentNexus feature.
+
+| Run | Runtime models (from `modelUsage`) | s | USD |
+|---|---|---|---|
+| hook: global install, claude -p, nexus-developer | haiku-5-5, sonnet-5-5 | 16.3 | 0.043 |
+| perm:nexus-reviewer | haiku-5-5 | 13.9 | 0.008 |
+| perm:nexus-security | haiku-5-5 | 15.1 | 0.007 |
+| perm:orchestrator | haiku-5-5 | 15.8 | 0.009 |
+| perm:developer | haiku-5-5 | 16.1 | 0.008 |
+| UX new/1: natural-language request in empty dir | sonnet-5-5 | 15.0 | 0.154 |
+| UX new/2: natural-language request in empty dir (new description) | sonnet-5-5 | 10.2 | 0.125 |
+| UX new/2b: user says yes (resume same session) | fable-5-2, sonnet-5-5 | 94.1 | 0.755 |
+| UX new/3: new session, continue with a new feature | fable-5-2, sonnet-5-5 | 128.9 | 0.776 |
+| UX existing/1: natural-language bug report | sonnet-5-5 | 17.2 | 0.157 |
+| sandbox probe (--settings, haiku) | haiku-5-5 | 11.0 | 0.009 |
+| sandbox on: confinement probe | haiku-5-5 | 7.7 | 0.008 |
+| sandbox off: baseline probe | haiku-5-5 | 8.5 | 0.008 |
+| sandbox strict: denyWrite state + excludedCommands agentnexus | haiku-5-5 | 10.4 | 0.008 |
+| UX existing/2: /nexus bug fix in existing project (global install only) | fable-5-2, haiku-5-5, sonnet-5-5 | 99.0 | 0.604 |
+| UX critical: verified Fable approval on a critical task | fable-5-2, sonnet-5-5 | 125.7 | 0.887 |
+| self-heal:limit | fable-5-2, opus-5-5, sonnet-5-5 | 70.2 | 0.533 |
+| C:parallel | fable-5-2, haiku-5-5, sonnet-5-5 | 99.3 | 0.670 |
+| C:conflict | fable-5-2, sonnet-5-5 | 107.3 | 0.606 |
+
+Token counts per agent (from transcripts, first global-install session):
+orchestrator `claude-fable-5-2` in 18 / out 6,033 / cache-read 137,844, 80 s;
+reviewer `claude-sonnet-5-5` out 1,398, 11 s; developer `claude-sonnet-5-5`
+out 1,959, 11 s.
 
 ## 10. Security findings
 
@@ -326,9 +409,9 @@ with real code and then re-checked against the source before fixing.
 | # | Sev. | Description |
 |---|---|---|
 | R1 | high (inherent) | Anything running with the user's file permissions and an unrestricted shell can edit `.agentnexus/tasks.json` or forge transcript files. The CLI rules are not cryptographic. Mitigation: Claude Code's sandbox (session-level, user's decision, not on native Windows). |
-| R2 | high | **Writers' Bash is not confined to the task scope.** `guard-write` covers Write/Edit only; the Bash guard for writers is a denylist (`python -c`, scripts pass). |
-| R3 | medium | Guard hooks are inactive for project-level agent files in `claude -p`, and unverified for user-level agent files. If `agentnexus` is not on `PATH` the hook fails open. |
-| R4 | medium | Interactive approval can still be imitated by a process that detaches from the Claude Code process tree and drives a pseudo-terminal. |
+| R2 | high | **Writers' Bash is not confined to the task scope**, and Bash can overwrite `.agentnexus/tasks.json`. `guard-write` covers Write/Edit only; the Bash guard for writers is a denylist. Tested: Claude Code's sandbox confines Bash to the project but cannot provide task-level scopes or protect `.agentnexus` state without breaking the CLI. The content fingerprint detects (after the fact) changes to a task's *declared* files only. |
+| R3 | medium | Guard hooks are inactive for project-level agent files in `claude -p` (verified). This is no longer silent: the enforcement gate reports it and fails closed for critical tasks. If `agentnexus` is not on `PATH` the hook command fails and Claude Code continues; the same gate then reports guards as not observed. |
+| R4 | medium | Terminal detection is not authentication. Mitigation added: approval passphrase (`userauth.py:54`, PBKDF2, never stored in clear). Residual: without the Claude Code sandbox a process with shell access can replace the hash file; with the sandbox on it cannot (the file is outside the project). |
 | R5 | medium | Agents in one Claude Code session share a session id: the CLI cannot stop two of them from working on the same task; a second `start` in the same session returns success ("already running"). |
 | R6 | medium | Reviews and findings are reported evidence; only "written by the implementer" is detected, and only when transcripts exist. |
 | R7 | medium | Fingerprint covers only the declared scope and is skipped for whole-project scopes above 5,000 files / 200 MB. |
@@ -345,7 +428,9 @@ with real code and then re-checked against the source before fixing.
   boundary; project memory and completed tasks are untouched (tested).
 - Natural-language activation is Claude's choice; `/nexus` is the reliable entry.
 - Orchestration quality depends on the models following the prompts.
-- The live suite and CI have not been run on the v0.2.1 code.
+- CI has never run. The live suite was only partly run on v0.2.1 (section 9.4).
+- Natural-language activation is unreliable in uninitialised directories (1 of 3).
+- Skill hooks do not survive `--resume`; metrics for such sessions need `metrics import-session`.
 - `nexus-reviewer`/`nexus-security` cannot run tools such as dependency
   scanners; they must ask the orchestrator/user to run them.
 
@@ -353,7 +438,7 @@ with real code and then re-checked against the source before fixing.
 
 | Platform | Arch | Deterministic suite | Live tests | Status |
 |---|---|---|---|---|
-| macOS 27 Apple Silicon | arm64 | executed (Py 3.13.9), all pass | executed on v0.2.0 code | **Verified** |
+| macOS 27 Apple Silicon | arm64 | executed (Py 3.13.9), 560 pass | executed on v0.2.1 (partly, see 9.4) incl. real global install | **Verified** |
 | macOS Intel | x86-64 | not executed | not executed | CI job defined |
 | Ubuntu 22.04 / 24.04 | x86-64 | not executed | not executed | CI jobs defined |
 | Ubuntu 24.04 | arm64 | not executed | not executed | CI job defined |
@@ -368,18 +453,39 @@ the workflow never ran. Windows-specific code paths (`msvcrt` locking,
 `taskkill`, `.cmd` resolution, PowerShell hook execution) are reviewed but
 unexecuted.
 
-## 13. Release blockers
+## 13. Public release blockers
 
-1. CI matrix has never run → only macOS arm64 is verified.
-2. Live suite not re-run on v0.2.1; extended scenarios (self-healing, parallel,
-   A–F) never run.
-3. Real user-scope installation not performed; guard hooks in user-level agent
-   files unverified — this is the intended primary deployment.
-4. R2 (Bash not scope-confined) must be either accepted and documented
-   prominently or mitigated with a recommended sandbox configuration.
-5. Not on PyPI; installation is from a checkout (`pipx`/`uv tool install`).
+1. **CI matrix has never run** (repository not pushed) → Linux and Windows are
+   unverified; only macOS arm64 is.
+2. **Live suite incomplete on v0.2.1:** scenario F (existing Claude config in a
+   live run), D (process killed mid-task), E (two projects), the Fable→Opus
+   fallback tests and the other v0.2.0 live tests were not (re-)run.
+3. **R2**: Bash is neither scope-confined nor kept away from `.agentnexus`
+   state; no supported sandbox configuration closes this. Must be stated
+   prominently to users (it is, in README/SECURITY) or solved differently
+   (e.g. state outside the project, signed state).
+4. Natural-language activation is unreliable; documentation must present
+   `/nexus` as the entry point (it does).
+5. Not on PyPI; installation is from a checkout via `uv tool install` / `pipx`.
 
-## 14. Recommended v0.3.0 roadmap
+### Left for the owner to delete (the removal command was not approved)
+
+- `dist/` in the repository (two build artifacts, git-ignored)
+- the session scratch directory
+  `<session-scratch-directory>/`
+  (about 45 MB of temporary test projects, reviewer repro files and logs; the
+  evidence worth keeping was copied to `validation-evidence/`)
+- `validation-evidence/sbx/` (sandbox probe project) and `/tmp/an-unrelated`
+
+## 14. Recommended next phase
+
+Do these before any new feature work:
+
+- Finish the live suite on v0.2.1 when the usage window allows (F, D, E, fallback, and the nine v0.2.0 tests), and record pass *rates* over several runs.
+- Push to a private remote to run the CI matrix once; fix what Linux and Windows reveal.
+- Decide how to handle R2.
+
+Then, as v0.3.0 candidates:
 
 1. Run CI and the full live suite; make live pass *rates* (not single runs) the
    acceptance signal for prompt changes.
