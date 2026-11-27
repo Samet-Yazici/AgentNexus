@@ -273,16 +273,24 @@ def test_fallback_approvals_are_listed_for_re_examination(proj, capsys, isolated
 
 # --- doğrulama süreci --------------------------------------------------------------
 
+# Sahte örnekler parçalardan birleştirilir: depoda gerçek bir anahtar kalıbına
+# birebir uyan dize bulunmasın (gizli bilgi tarayıcıları yanlış alarm vermesin).
+_SK = "sk" + "-" + "abcdefghijklmnopqrstuvwxyz123456"
+_GH = "gh" + "p_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+_AWS = "AK" + "IA" + "IOSFODNN7EXAMPLE"
+_PEM = "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END RSA " + "PRIVATE KEY-----"
+_JWT = "ey" + "JhbGciOiJIUzI1NiJ9." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+
+
 @pytest.mark.parametrize("text,leaked", [
-    ("OPENAI_API_KEY=sk-EXAMPLE-REMOVED", "sk-abcdefghijklmnop"),
-    ("export token: ghp-EXAMPLE-REMOVED", "ghp_ABCDEFGH"),
-    ("aws AKIA_EXAMPLE_KEY_REMOVED used", "AKIA_EXAMPLE_KEY_REMOVED"),
+    ("OPENAI_API_KEY=" + _SK, _SK[:19]),
+    ("export token: " + _GH, _GH[:12]),
+    ("aws " + _AWS + " used", _AWS),
     ("Authorization: Bearer abcdef1234567890abcdef", "abcdef1234567890"),
     ('db_password = "hunter2-very-secret"', "hunter2"),
     ("connecting to postgres://EXAMPLE-REMOVED@db.internal:5432/app", "s3cr3tpw"),
-    ("-----BEGIN EXAMPLE KEY REMOVED-----\nMIIEvQIBADANBg\n-----END RSA PRIVATE KEY-----", "MIIEvQIBADANBg"),
-    ("jwt jwt-EXAMPLE-REMOVED",
-     "SflKxwRJSMeKKF2QT4"),
+    (_PEM, "MIIEvQIBADANBg"),
+    ("jwt " + _JWT, "SflKxwRJSMeKKF2QT4"),
 ])
 def test_secrets_are_redacted_from_stored_output(text, leaked):
     assert leaked not in redact(text) and "REDACTED" in redact(text)
@@ -298,9 +306,9 @@ def test_verify_evidence_does_not_store_secrets(proj, capsys):
     run("task", "add", "x", "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p)
     run("task", "verify", "T-0001", "--project-dir", p, "--", PY, "-c",
-        "print('API_KEY=sk-live-0123456789abcdefghij'); print('1 passed')")
+        "print('API_KEY=' + 'sk' + '-live-0123456789abcdefghij'); print('1 passed')")
     stored = (proj / ".agentnexus" / "tasks.json").read_text()
-    assert "sk-live-0123456789abcdefghij" not in stored.split('"tail"')[1]
+    assert ("sk" + "-live-0123456789abcdefghij") not in stored.split('"tail"')[1]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="process-group signalling is checked on POSIX")

@@ -471,8 +471,7 @@ unexecuted.
 ### Left for the owner to delete (the removal command was not approved)
 
 - `dist/` in the repository (two build artifacts, git-ignored)
-- the session scratch directory
-  `<session-scratch-directory>/`
+- the validation session's scratch directory (a per-session temporary directory)
   (about 45 MB of temporary test projects, reviewer repro files and logs; the
   evidence worth keeping was copied to `validation-evidence/`)
 - `validation-evidence/sbx/` (sandbox probe project) and `/tmp/an-unrelated`

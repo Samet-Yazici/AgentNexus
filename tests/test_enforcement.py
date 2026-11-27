@@ -5,6 +5,7 @@ bıraktığı izden bilir; iz yoksa bu SESSİZCE geçilmez.
 """
 
 import json
+import os
 
 import pytest
 
@@ -131,7 +132,8 @@ def test_passphrase_is_never_stored_and_verifies(proj, tmp_path):
     stored = path.read_text()
     assert "correct horse" not in stored and json.loads(stored)["scheme"] == "pbkdf2-sha256"
     assert userauth.verify("correct horse battery") and not userauth.verify("wrong passphrase")
-    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    if os.name == "posix":   # Windows'ta POSIX izin bitleri yoktur
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
     with pytest.raises(ValueError):
         userauth.set_passphrase("short")
     path.write_text("{corrupt")
