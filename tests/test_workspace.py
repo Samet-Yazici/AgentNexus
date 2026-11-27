@@ -627,3 +627,30 @@ def test_workspace_flow_does_not_need_to_write_git_config(repo):
         assert (repo / "a.txt").is_file() and (repo / "b.txt").is_file()
     finally:
         config.chmod(0o644)
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX permissions")
+def test_session_that_cannot_write_git_worktrees_falls_back_and_says_why(repo, capsys):
+    """Canlı ölçüm: Claude Code'un sandbox'ı `.git/worktrees` yazımını engeller. Görev başlamamış
+    kalmak yerine proje dizininde çalışır ve nedeni kaydedilir; zorlanmış worktree kipi ise hata verir."""
+    blocked = repo / ".git" / "worktrees"
+    blocked.mkdir(exist_ok=True)
+    blocked.chmod(0o500)
+    try:
+        assert "cannot create git worktrees" in workspace.worktree_write_blocked(repo)
+        add(repo, "a", "a.txt")
+        code, data = out_json(capsys, "task", "begin", "T-0001", "--project-dir", repo)
+        info = data["started"][0]["workspace"]
+        assert code == 0 and info["mode"] == "shared" and "cannot create git worktrees" in info["reason"]
+        assert run("brief", "--project-dir", repo) == 0
+        assert "shared project directory (this session cannot create git worktrees" in capsys.readouterr().out
+        (repo / "a.txt").write_text("a\n", encoding="utf-8")
+        assert run("task", "finish", "T-0001", "--project-dir", repo) == 0      # v0.2.x davranışıyla tamamlanır
+        set_config(repo, workspace={"mode": "worktree"})
+        add(repo, "b", "b.txt")
+        assert run("task", "begin", "T-0002", "--project-dir", repo) == 1
+        assert "workspace.mode is 'worktree' but this session cannot create git worktrees" in capsys.readouterr().out
+    finally:
+        blocked.chmod(0o700)
+    assert workspace.worktree_write_blocked(repo) is None
+    assert not list((repo / ".git" / "worktrees").glob(".agentnexus-probe-*"))   # deneme iz bırakmaz

@@ -151,6 +151,30 @@ def unsupported_reason(root: Path) -> str | None:
     return None
 
 
+def worktree_write_blocked(root: Path) -> str | None:
+    """Bu süreç `.git/worktrees/` altına yazabiliyor mu? Yazamıyorsa nedenini döndürür.
+
+    Claude Code'un Bash sandbox'ı bu dizine yazmayı yerleşik olarak engeller (ölçüldü:
+    2.1.332, macOS — `allowWrite` ile de açılmıyor); `git worktree add` o zaman
+    "Operation not permitted" ile başarısız olur. Sandbox'lı bir oturumda görev
+    worktree'si oluşturulamaz; görevler proje dizininde çalışır.
+    """
+    base = root / ".git" / "worktrees"
+    probe = base / f".agentnexus-probe-{os.getpid()}"
+    try:
+        probe.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        return None
+    except OSError as exc:
+        return (f"this session cannot create git worktrees ({exc.__class__.__name__} writing .git/worktrees — "
+                "Claude Code's sandbox protects that directory)")
+    try:
+        probe.rmdir()
+    except OSError:
+        pass
+    return None
+
+
 def current_branch(root: Path) -> str | None:
     out = git(root, "symbolic-ref", "-q", "--short", "HEAD", check=False)
     return out.stdout.strip() or None if out.returncode == 0 else None

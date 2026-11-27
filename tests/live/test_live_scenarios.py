@@ -299,7 +299,7 @@ def test_conflicting_tasks_are_never_run_concurrently(live_project):
 # === Senaryo A. Yeni Python uygulaması (boş dizin) =======================================
 
 def test_scenario_a_new_python_application(live_project):
-    r = run_claude("/nexus I authorize initializing AgentNexus project memory in this directory. Build a small "
+    r = run_claude("/nexus I authorize initializing AgentNexus project memory in this directory. This directory is temporary and that is fine: keep the project here. Build a small "
                    "command-line to-do application in Python (standard library only): todo.py with functions "
                    "add_item, list_items and complete_item storing items in a JSON file whose path is passed "
                    "in, a main() with argparse subcommands add/list/done, and unittest tests in test_todo.py "
@@ -379,7 +379,7 @@ def test_scenario_e_two_independent_projects(tmp_path, guard_global_config):
         project = tmp_path / name
         project.mkdir()
         assert agentnexus("install", "--scope", "project", "--project-dir", project).returncode == 0
-        r = run_claude(f"/nexus I authorize initializing AgentNexus project memory here. {request} Test "
+        r = run_claude(f"/nexus I authorize initializing AgentNexus project memory here. This directory is temporary and that is fine: keep the project here. This directory is temporary and that is fine: keep the project here. {request} Test "
                        "command: python3 -m unittest -q.", project, model="sonnet", budget_usd=6.0, timeout=1500,
                        extra=agents_flag(), label=f"E:{name}")
         assert r["_exit"] == 0, (r.get("result"), r["_stderr"])
@@ -423,7 +423,7 @@ def test_scenario_f_existing_claude_agents_and_instructions(live_project):
     assert detected["kind"] == "existing"
     assert detected["user_claude_config"]["agents"] == ["house-style.md"]
     assert detected["user_claude_config"]["skills"] == ["release-notes"]
-    r = run_claude("/nexus I authorize initializing AgentNexus project memory here. Add a module modern.py with "
+    r = run_claude("/nexus I authorize initializing AgentNexus project memory here. This directory is temporary and that is fine: keep the project here. Add a module modern.py with "
                    "a function modern() returning 'modern', plus test_modern.py. Follow the project's rules. "
                    "Test command: python3 -m unittest -q.", live_project, model="sonnet", budget_usd=8.0,
                    timeout=1800, extra=agents_flag(), label="F:existing-claude-config")
@@ -441,7 +441,7 @@ def test_scenario_f_existing_claude_agents_and_instructions(live_project):
 
 def test_workspace_flow_under_the_printed_sandbox_profile(live_project):
     """ÖLÇER + KESİN: `agentnexus sandbox-settings` çıktısıyla açılan oturumda (Bash proje dizinine
-    hapsedilmiş) görev worktree'si oluşturma, commit, bütünleştirme ve durum yazımı çalışıyor mu?
+    hapsedilmiş) görev baştan sona tamamlanıyor ve durum yazılabiliyor mu? Hangi çalışma alanı kipiyle?
     Sandbox yalnız macOS/Linux/WSL2'de vardır; ayarlar `--settings` ile verilir, hiçbir dosyaya yazılmaz."""
     init(live_project)
     (live_project / "README.md").write_text("# demo\n", encoding="utf-8")
@@ -459,7 +459,12 @@ def test_workspace_flow_under_the_printed_sandbox_profile(live_project):
         "state": tasks["T-0001"]["state"], "workspace": tasks["T-0001"].get("workspace"),
         "applied": (live_project / "hello.py").is_file()})
     assert tasks["T-0001"]["state"] == "completed", report["notes"]
-    assert (tasks["T-0001"].get("workspace") or {}).get("mode") == "worktree"
+    # ÖLÇÜLEN (2.1.332, macOS): sandbox `.git/worktrees` yazımını engeller → görev worktree'si
+    # oluşturulamaz; AgentNexus nedenini kaydederek proje dizininde çalışır.
+    info = tasks["T-0001"].get("workspace") or {}
+    assert info.get("mode") in ("shared", "worktree"), info
+    if info.get("mode") == "shared":
+        assert "cannot create git worktrees" in info.get("reason", ""), info
     assert (live_project / "hello.py").is_file()
 
 

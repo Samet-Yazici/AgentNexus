@@ -68,7 +68,7 @@ def test_slash_nexus_in_empty_directory(live_project):
     """Kanıtlar: /nexus boş dizini algılayıp (verilen izinle) belleği başlatıyor,
     Fable orkestratörü çalışıyor ve işi bir uzmana devrediyor; görev grafiği
     kalıcı. Kanıtlamaz: her istekte aynı ajan seçimi (prompt-güdümlü)."""
-    prompt = ("/nexus I authorize initializing AgentNexus project memory in this directory. "
+    prompt = ("/nexus I authorize initializing AgentNexus project memory in this directory. This directory is temporary and that is fine: keep the project here. "
               "Create hello.py with a function hello() returning 'hello', and test_hello.py using unittest. "
               "Test command: python3 -m unittest -q. Keep it minimal.")
     r = run_claude(prompt, live_project, model="sonnet", budget_usd=6.0, timeout=1500)

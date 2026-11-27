@@ -122,6 +122,8 @@ def resolve_mode(project: Path, task: Task, settings: dict) -> tuple[str, str]:
         return "shared", "workspace.mode is 'shared'"
     root = state.canonical_root(project)
     reason = workspace.unsupported_reason(root)
+    if reason is None and not Path(workspace.task_path(root, task.id)).is_dir():
+        reason = workspace.worktree_write_blocked(root)   # ör. sandbox'lı oturum: worktree oluşturulamaz
     if reason is None:
         dirty = workspace.dirty_paths(root, scopes, settings)
         if dirty:
@@ -829,10 +831,14 @@ def add_flow_parsers(sub: argparse._SubParsersAction) -> None:
     q.add_argument("--project-dir", type=Path, default=None)
 
 
-def workspace_summary(project: Path, settings: dict) -> dict:
+def workspace_summary(project: Path, settings: dict, probe: bool = False) -> dict:
+    """`probe`: bu sürecin worktree oluşturup oluşturamayacağını da dene (`.git/worktrees` altında
+    anlık bir dizin oluşturup kaldırır). Salt-okunur komutlar (status, doctor) denemez."""
     root = state.canonical_root(project)
     wanted = settings["workspace"]["mode"]
     reason = None if wanted == "shared" else workspace.unsupported_reason(root)
+    if probe and wanted != "shared" and reason is None:
+        reason = workspace.worktree_write_blocked(root)
     usable = wanted != "shared" and reason is None
     info = {"mode": "worktree" if usable else "shared",
             "reason": "workspace.mode is 'shared'" if wanted == "shared" else reason,
@@ -863,7 +869,7 @@ def cmd_brief(args: argparse.Namespace) -> int:
     counts: dict[str, int] = {}
     for t in board.tasks.values():
         counts[t.state] = counts.get(t.state, 0) + 1
-    ws = workspace_summary(project, settings)
+    ws = workspace_summary(project, settings, probe=True)
     cmd = settings["quality_gates"].get("test_command")
     kind = detect(project).get("kind")
     if kind != "initialized":
