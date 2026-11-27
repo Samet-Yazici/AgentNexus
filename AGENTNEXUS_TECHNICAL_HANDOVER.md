@@ -6,7 +6,7 @@ checked against the source tree or a recorded run at the time of writing
 
 - Version: **0.3.0** — private GitHub repository `Samet-Yazici/AgentNexus`,
   branch `main`. Not public, not on PyPI.
-- Language/runtime: Python ≥ 3.10, standard library only, 9,340 lines in
+- Language/runtime: Python ≥ 3.10, standard library only, 9,697 lines in
   `src/agentnexus/` (v0.2.1: 6,403). External tool: `git` (optional).
 - Only provider: **Claude Code**, verified against 2.1.332. Placeholder
   provider names were removed; other providers are not on the roadmap.
@@ -84,7 +84,7 @@ src/agentnexus/
   installer.py, manifest.py, memory.py, settings.py, profiles.py, models.py,
   userauth.py, fsutil.py, providers/claude_code.py (agent and skill rendering)
   templates/claude_code/agents/*.md (9), skills/*.md (11)
-tests/                 22 deterministic modules (650 tests) + tests/live (24 tests, opt-in)
+tests/                 22 deterministic modules (673 tests) + tests/live (25 tests, opt-in)
 benchmarks/bench_cli.py  CLI and hook latency (no model calls)
 docs/                  ARCHITECTURE, CLAUDE-CODE, PLATFORMS, TROUBLESHOOTING, plans/
 .github/workflows/ci.yml
@@ -199,7 +199,7 @@ orchestrator (cheaper, and the session guard now works there).
 
 ## 6. Deterministic vs. prompt-dependent
 
-Deterministic (covered by the 650 tests): state machine, dependencies, file
+Deterministic (covered by the 673 tests): state machine, dependencies, file
 conflicts, journal and recovery, migration, workspace creation and mode
 decision, commits, scope gate, integration, re-verification, apply rules,
 ownership rules, all gates, guard decisions, installer.
@@ -237,9 +237,10 @@ Claude Code itself**.
 
 ## 8. Automated tests and CI
 
-Local: `python -m pytest -q` → **650 passed, 24 skipped** (the 24 are the live
+Local: `python -m pytest -q` → **673 passed, 25 skipped** (the 25 are the live
 tests). New in v0.3.0: `test_state.py` (24), `test_workspace.py` (38, real git
-repositories), `test_ownership.py` (26), plus updated modules.
+repositories), `test_ownership.py` (26), `test_desktop.py` (11), 5 Desktop approval tests in
+`test_approvals.py`, plus updated modules.
 
 ### GitHub Actions (private repository, run on every push to `main`)
 
@@ -262,6 +263,7 @@ fast-forward).
 | 6 | + light hook path, auto-approval limited to `agentnexus` calls | **21 / 21 passed** |
 | 7 | + documentation, scope-ownership check, worktree cleanup (640 tests) | **21 / 21 passed** |
 | 8 | + release gate: real-shell execution of rewritten commands; 2 new *Claude Code presence* jobs (23 jobs) | **23 / 23 passed** |
+| 9 | + fixes for the independent security review (650 tests; 23 jobs) | **23 / 23 passed** |
 
 A further job, *Claude Code presence* (Ubuntu and Windows), installs Claude
 Code itself without an account and checks that AgentNexus installs into its
@@ -327,15 +329,17 @@ that session: `bash-orchestrator`, `bash-session`, `bash-writer`, `read` and
 
 ### 9.4 Agent usage in the v0.3.0 live runs
 
-Over the 4 scenario reports recorded on v0.3.0 (from session transcripts):
+Over the 5 scenario reports recorded on v0.3.0 (from session transcripts):
 
 | Agent | Invocations | Runtime model(s) | Model calls | Output tokens | Cache-read tokens |
 |---|---|---|---|---|---|
-| nexus-orchestrator | 4 | claude-fable-5-2 | 20 | 6,098 | 205,103 |
-| nexus-developer | 5 | claude-sonnet-5-5 | 19 | 5,155 | 144,990 |
+| nexus-orchestrator | 5 | claude-fable-5-2 | 26 | 8,546 | 264,765 |
+| nexus-developer | 6 | claude-sonnet-5-5 | 22 | 6,007 | 161,080 |
 | nexus-documentation | 1 | claude-haiku-5-5 | 6 | 2,519 | 42,437 |
+| nexus-security | 1 | claude-opus-5-5 | 4 | 1,412 | 19,793 |
 | nexus-researcher | 1 | claude-haiku-5-5 | 4 | 1,380 | 20,037 |
-| nexus-architect, nexus-security, nexus-database, nexus-debugger, nexus-reviewer | 0 | — | — | — | — |
+| nexus-reviewer | 1 | claude-sonnet-5-5 | 2 | 693 | 4,537 |
+| nexus-architect, nexus-database, nexus-debugger | 0 | — | — | — | — |
 
 The orchestrator's share of output tokens fell from about two thirds (v0.2.1: 54,469 of 79,088 over nine scenarios) to the figures above. Agents with zero invocations were not needed by these scenarios; that is no evidence about their value.
 
@@ -355,6 +359,7 @@ The orchestrator's share of output tokens fell from about two thirds (v0.2.1: 54
 | F — project with its own Claude config | not run on v0.3.0 | user's CLAUDE.md, settings, agent and skill byte-identical; project rule followed |
 | D — killed and resumed | not run on v0.3.0 | completed tasks not repeated; interrupted task recovered with its work |
 | A — new application from an empty directory | not run on v0.3.0 | tasks completed with executed tests; independent test run passes |
+| critical task, verified orchestrator approval (Desktop regression) | **passed** | completed without a user approval; approval bound to its own command, runtime model Fable, issued by the orchestrator; memory files written by the CLI |
 | workspace flow under the sandbox profile printed by `agentnexus sandbox-settings` | not run on v0.3.0 | worktree created, work committed, integrated and applied while Bash is confined to the project |
 | `/nexus` in an empty directory | not run on v0.3.0 | Fable orchestrator, nested specialists, metrics imported |
 | session recovery | not run on v0.3.0 | interrupted task verified instead of redone |
@@ -363,12 +368,36 @@ The orchestrator's share of output tokens fell from about two thirds (v0.2.1: 54
 | natural-language activation (2 tests) | not run on v0.3.0 | measured, not guaranteed |
 | model probes (6 tests) | not run on v0.3.0 | runtime model ids; unavailable model detected |
 
-4 live checks have run on v0.3.0; every one that ran passed.
+5 live checks have run on v0.3.0; every one that ran passed.
 
 Not yet re-run on v0.3.0 (the account's five-hour usage window reached the 60 % guard): C2 — two tasks declaring the same file; permission: developer; permission: orchestrator; permission: reviewer, security; attempt limit; F — project with its own Claude config; D — killed and resumed; A — new application from an empty directory; workspace flow under the sandbox profile printed by `agentnexus sandbox-settings`; `/nexus` in an empty directory; session recovery; Fable → Opus fallback; specialist model; natural-language activation (2 tests); model probes (6 tests). They passed on v0.2.1; their v0.3.0 status is **unknown**, not assumed.
 
 For comparison, all 23 live tests passed once on v0.2.1 (API-equivalent $17.0
 booked, of which $6.0 was a worst-case placeholder for a killed session).
+
+## 10b. Claude Desktop compatibility (macOS)
+
+Source: one real project built by the owner in the Claude desktop app on
+2026-11-27 with the global v0.3.0 installation — a calculator application,
+eleven tasks, orchestrator on `claude-fable-5-1` started three times as a
+background agent (`requestShape: background`), 34 agent invocations. Only that
+session's records were examined (its AgentNexus state directory, its project
+memory and its Claude Code transcripts).
+
+| # | Defect observed in that session | Root cause | Fix | Evidence |
+|---|---|---|---|---|
+| P0-1 | The orchestrator's approval of the critical task stayed `UNVERIFIED` although metrics showed `claude-fable-5-1` | The orchestrator chained the reviewer's, the security reviewer's and its own `task review` in **one** Bash call; verification bound one record per tool call, so the first record consumed the call. The model name was recognised correctly | Binding unit = one command inside the call (`…:<call id>#<position>`); legacy records keep blocking their command | Read-only re-run on the real session: 4 more records verified, approval bound to command #3, runtime `claude-fable-5-1`, gate `pass`. 5 regression tests incl. replay, look-alike model names, configured-only Fable. Live test `test_critical_task_completes_with_verified_orchestrator_approval`: **passed**. |
+| P0-2 | The user had to approve in a terminal; the desktop app's terminal panel and `!` commands were refused, three attempts were needed | Consequence of P0-1, plus an instruction that did not say *which* terminal | With P0-1 fixed no manual step is needed. When it is, gate and `task finish` print the full command with `--project-dir` and name a terminal application outside Claude. Terminal check, ancestry check and passphrase are unchanged | regression test; live test above asserts `user_approvals == 0` |
+| P0-3 | `architecture.md` remained the template, `test-results.md` empty after 20 test runs | Both were left to agents | CLI appends every test run to `test-results.md` (no output text) and maintains a generated block in `architecture.md` at begin and completion; text outside the block is preserved | 3 regression tests; live test asserts both files |
+| P1-4 | About 20 findings stayed open on completed tasks although later tasks fixed them | `task resolve` refused completed tasks and nothing linked a fix to a finding | `task add --fixes T:F` (closed on completion with test id and commit) and `task resolve --by` | 3 regression tests |
+| P1-5 | Orchestrator runs in the background; the skill assumed foreground | Skill text; no deterministic duplicate protection inside one session | Skills wait for the notification and never start a second orchestrator; `task begin` refuses a task already held by an agent in this round; `brief` shows holders | regression test. A background launch cannot be produced with `claude -p`: **not re-verified live** |
+| P1-6 | Project silently created in `…/Claude/scratch-workspaces/…` | No detection | `detect`/`brief` report it; `init` refuses there without `--allow-temporary`; `/nexus` asks | 2 regression tests; `detect` on the real path reports `desktop-scratch` |
+| P1-7 | `metrics summary` showed only input and output tokens | The data (cache tokens, message count, duration) was imported but not printed | Summary prints model calls, input, output, cache-read, cache-write, agent time, totals; cost and quota `unknown` | regression test; on the real session: 190 model calls, 160,294 output, 2,837,288 cache-read, 618,429 cache-write tokens |
+
+Remaining Desktop limits: the fixes were re-verified against the recorded
+session and by tests, **not by a second run inside the desktop app**; Windows
+and Linux desktop builds are unverified; skill-scoped hooks are dropped when a
+conversation is resumed.
 
 ## 11. Installation verification
 
@@ -503,7 +532,7 @@ removal.
   `validation-evidence/recovery/` exist; neither was pushed. Only
   `refs/heads/main` exists on the remote.
 - Remote: private. Actions: `contents: read`, no secrets.
-- Live API-equivalent cost booked so far: $18.67 (v0.2.1 validation $17.03 incl. a $6.00 worst-case placeholder; v0.3.0 so far $1.64) of the approved $40.
+- Live API-equivalent cost booked so far: $19.20 (v0.2.1 validation $17.03 incl. a $6.00 worst-case placeholder; v0.3.0 so far $2.17) of the approved $40.
   Remaining quota is not known to AgentNexus; the five-hour usage window was
   read from the owner's status line and live batches stop at 60 %.
 - Evidence (git-ignored): `validation-evidence/` — CI logs, hash inventories,

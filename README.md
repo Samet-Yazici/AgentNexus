@@ -88,7 +88,7 @@ one call finishes them) and one-line delegation prompts — every task gets a
 | Location | Content |
 |---|---|
 | `<project>/.agentnexus/config.json` | profile, model overrides, gate / workspace / integration settings |
-| `<project>/.agentnexus/memory/*.md` | `architecture`, `decisions`, `progress`, `test-results`, generated `task-board` |
+| `<project>/.agentnexus/memory/*.md` | `architecture` (with a block generated from the real project layout and completed tasks), `decisions`, `progress` and `test-results` (both written by the CLI at every completion / test run), generated `task-board` |
 | `<project>/.agentnexus/packets/`, `reviews/` | task packets and review packets (generated) |
 | `<project>/.agentnexus/worktrees/<task>/` | task workspaces (git worktrees; self-ignoring directory) |
 | `~/.agentnexus/projects/<id>/` | **task state**: snapshot `tasks.json`, append-only `journal.jsonl`, metrics, guard trace, backups |
@@ -140,7 +140,7 @@ automatically: `agentnexus config set integration.apply auto`.
 
 | Command | Description |
 |---------|-------------|
-| `init [--git] [--profile P]` | Create `.agentnexus/` (never overwrites). `--git`: also create a repository if there is none. |
+| `init [--git] [--profile P]` | Create `.agentnexus/` (never overwrites). `--git`: also create a repository if there is none. In a temporary scratch workspace of the Claude desktop app it refuses unless `--allow-temporary` is given. |
 | `install` / `uninstall` | Install or remove the namespaced agents and skills. `--dry-run` shows the plan. |
 | `status`, `doctor` | Installations, project memory, task state, workspace mode, integrity checks. |
 | `brief` | One compact snapshot: pinned tests, workspace mode, interrupted / active / ready tasks. |
@@ -152,7 +152,7 @@ automatically: `agentnexus config set integration.apply auto`.
 | `memory append NOTE --text …` | Locked, atomic dated append to `progress`, `decisions` or `test-results`. |
 | `orchestrator status\|fallback\|restore\|use` | Orchestrator model; step Fable → Opus → Sonnet and back at a safe task boundary. |
 | `models check [--live]` | Validate configured models; `--live` probes the account. |
-| `metrics summary\|import-session` | Local metrics read from Claude Code session data; nothing is estimated. |
+| `metrics summary\|import-session` | Model calls, input / output / cache-read / cache-write tokens and agent time per agent, read from Claude Code session data; nothing is estimated, cost and quota are reported as unknown. |
 | `approval …`, `task approve` | Your own approval, in your own terminal. |
 | `sandbox-settings` | Print (never write) a Claude Code sandbox profile that works with AgentNexus. |
 | `detect`, `agents-json`, `hook …` | Directory classification; agent definitions for `claude --agents`; hook handlers. |
@@ -162,6 +162,7 @@ automatically: `agentnexus config set integration.apply auto`.
 ```bash
 agentnexus task add "Add user model" --agent developer --files src/models --files tests/test_models.py --key plan:auth:1
 agentnexus task add "Fix token expiry" --agent debugger --kind fix --files src/auth --files tests/test_auth.py
+agentnexus task add "Handle empty input" --agent developer --files src/cli.py --fixes T-0001:F-2   # closes that finding when it completes
 agentnexus task begin                 # start the conflict-free ready batch: workspaces, baseline, packets
 agentnexus task finish T-0001 T-0002  # commit, test, gates, integrate, complete
 agentnexus integrate --apply          # fast-forward your branch (unless integration.apply=auto)

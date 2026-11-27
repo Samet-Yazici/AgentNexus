@@ -192,12 +192,12 @@ approval. Each approval record in the task state contains:
 | `verification_source`, `verified_at` | `claude-code-transcript` / `interactive-tty` / `passphrase`, and when |
 | `fingerprint` | the content the approval was given for (the git tree of the task commit in a workspace) |
 
-Verification binds each record to exactly one tool call: the command must
+Verification binds each record to exactly one command of one tool call: the command must
 start with `agentnexus`, name the task as its positional argument, have been
 issued in this project shortly before the record, and not already have been
 used to verify another record — so one genuine approval cannot be "replayed"
 to validate a later one, and an `echo`-ed or summarised command is not an
-approval. The matched call id is stored as `issuer_tool_use_id`.
+approval. The matched command's id is stored as `issuer_tool_use_id`.
 
 The gate passes only if the runtime model was verified, belongs to the Fable or
 Opus family, and the issuer was the orchestrator (or the main session). An
@@ -232,6 +232,32 @@ sandbox is off — replace the passphrase hash. The sandbox profile protects the
 passphrase file and everything else outside the project, but it has to leave
 the state directory writable. None of this is cryptographic proof of who
 approved.
+
+**Binding unit.** A verified record is bound to one `agentnexus task review`
+*command*, identified as `<transcript file>:<tool call id>#<position in the
+command line>`. A Bash call that chains several review commands therefore
+verifies several records — one each — and no command can verify a second
+record. (Until v0.3.0 the unit was the whole tool call, which left the
+orchestrator's approval unverified whenever it was chained after other
+verdicts.)
+
+## Claude desktop app
+
+Verified with one real project built from the desktop app on macOS
+(2026-11-27; orchestrator on `claude-fable-5-1`, eleven tasks, global
+installation). What differs from the terminal client, and how AgentNexus
+handles it:
+
+| Desktop behaviour (observed) | Handling |
+|---|---|
+| The `Agent` tool starts the orchestrator as a **background** agent (`requestShape: background`) and returns at once, whatever the skill asks for | Skills invoke the orchestrator once and wait for its completion notification; they never start a second one. `task begin` refuses a task an agent already holds in the current round; `agentnexus brief` shows progress and who holds what. Subagent transcripts have the same structure as in the terminal client, so metrics import and approval verification work unchanged |
+| The orchestrator ran on `claude-fable-5-1` | Any `claude-fable-*` runtime model read from the transcript counts as Fable; a name that merely resembles it does not |
+| The orchestrator chained several `task review` commands in one Bash call | Each command in the call verifies its own record (see *Critical approvals*) |
+| The working directory was a scratch workspace under `…/Claude/scratch-workspaces/…` | Reported as `temporary_workspace` by `detect` and `brief`; `init` refuses there without `--allow-temporary`; `/nexus` asks the user where the project should live. Nothing is moved or deleted |
+| The built-in terminal panel and `!` commands run inside Claude | `task approve` and `approval set-passphrase` refuse to run there by design; the printed instruction names a terminal application outside Claude and the full command with `--project-dir` |
+
+Not verified in the desktop app: Windows and Linux builds; what happens to a
+scratch workspace when its conversation is deleted.
 
 ## Model hierarchy
 

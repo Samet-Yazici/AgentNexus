@@ -99,6 +99,55 @@ protected state store and hook-recorded reviews are **not** implemented).
 - New `config set` (user only) for `integration.apply`, `workspace.mode`,
   `workspace.cleanup`.
 
+### Claude Desktop compatibility
+
+A real project built in the Claude desktop app (macOS, orchestrator on
+`claude-fable-5-1`, eleven tasks) exposed the defects below. All are fixed with
+regression tests modelled on that session (`tests/test_desktop.py`,
+`tests/test_approvals.py`).
+
+- **Approval verification (P0).** The orchestrator recorded the reviewer's,
+  the security reviewer's and its own verdict in one chained shell command.
+  Verification bound one record to one *tool call*, so the first record used
+  the call up and the orchestrator's approval stayed unverified — the user had
+  to approve in a terminal. The binding unit is now the single command inside
+  the call (`<transcript>:<call id>#<position>`): each `task review` command
+  still verifies exactly one record, so replay protection is unchanged, and a
+  verified Fable or Opus approval completes a critical task without manual
+  steps. Records verified by older versions keep blocking reuse of their
+  command.
+- **Approval instructions.** When the user's own approval really is needed,
+  the gate and `task finish` print the full command with `--project-dir` and
+  say that it must be run in a terminal application outside Claude (the
+  desktop app's terminal panel and `!` commands run inside Claude and are
+  refused).
+- **Project memory (P0).** `test-results.md` received nothing and
+  `architecture.md` stayed a template, because writing them was left to agents.
+  The CLI now appends every test run (task, result, duration, command, failing
+  test names — never test output) and rewrites a generated block in
+  `architecture.md` (layout, test command, workspace mode, what each completed
+  task changed) when tasks begin and complete. Text outside the generated
+  block is preserved. Memory notes are never committed by AgentNexus.
+- **Findings of completed tasks.** `task add --fixes T-0001:F-3` links a
+  corrective task to a finding; the finding is closed, with that task's test
+  and commit as evidence, when the corrective task passes its gates.
+  `task resolve … --by <task>` does the same for an already completed
+  corrective task. Without such evidence a finding of a completed task cannot
+  be closed; the original task's evidence and approvals are not touched.
+- **Background orchestrator.** The desktop app starts the orchestrator as a
+  background agent. Skills no longer assume foreground execution and never
+  start a second orchestrator; `task begin` refuses to hand out a task that an
+  agent already works on in the current round (exit 6); `brief` shows who
+  holds each active task.
+- **Temporary workspaces.** `detect` and `brief` report a Claude Desktop
+  scratch workspace or a system temporary directory. `init` refuses to create
+  a project in a Desktop scratch workspace without `--allow-temporary`;
+  `/nexus` explains the risk and lets the user choose a permanent directory.
+  Nothing is moved or deleted.
+- **Metrics.** `metrics summary` reports model calls, input, output,
+  cache-read and cache-write tokens and agent time separately, with totals;
+  cost and remaining quota are stated as unknown.
+
 ### Pre-release security review
 
 An independent review of the v0.3.0 code found seven defects; all are fixed,

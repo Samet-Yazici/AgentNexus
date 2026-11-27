@@ -127,3 +127,13 @@ to your projects: project memory (`.agentnexus/`), the task state under
 worktrees. AgentNexus never deletes branches; `agentnexus workspace prune`
 removes clean worktrees of completed tasks, the rest is yours to keep or
 remove with git.
+
+## Claude desktop app
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| `init` says "temporary scratch workspace … Nothing was created" | The conversation's working directory is one of the desktop app's scratch workspaces | Open a permanent folder in the app and run `/nexus` there, or keep the project where it is with `agentnexus init --allow-temporary` |
+| `task approve` / `approval set-passphrase` answer "must be run by you in your own terminal" although you typed it yourself | The app's terminal panel and `!` commands run inside Claude | Open Terminal, iTerm or PowerShell and run the command there, with `--project-dir "<project path>"` |
+| A critical task waits for approval although the orchestrator approved it | The approving command could not be found in the session transcript, or it was issued by a restricted fallback model | `agentnexus task verify-approval <ID>` shows what was found per record; if it stays unverified, approve it yourself as above |
+| `/nexus` returns immediately saying the work is running | The app runs the orchestrator in the background | Wait for the completion message; `agentnexus brief` shows progress. Do not start the request again |
+| Findings stay open on finished tasks | A finding of a completed task is closed only by a corrective task | Add the fix with `--fixes T-xxxx:F-n`, or `agentnexus task resolve T-xxxx F-n --by <completed task> --note "…"` |
