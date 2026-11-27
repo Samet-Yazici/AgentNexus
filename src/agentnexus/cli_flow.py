@@ -363,17 +363,23 @@ def run_task_tests(project: Path, store: TaskStore, task_id: str, session: str |
         board._check_owner(task, session)
         board._touch(task, now_utc())  # uzun test koşusu boyunca görev "kesintiye uğramış" görünmesin
     ws = ws_of(task)
-    commit = None
+    tested: dict | None = None
     if ws and Path(ws["path"]).is_dir():
-        commit = workspace.checkpoint(Path(ws["path"]), f"{task.id}: checkpoint (round {task.epoch})",
-                                      settings)["commit"]
+        tested = workspace.checkpoint(Path(ws["path"]), f"{task.id}: checkpoint (round {task.epoch})", settings)
     evidence = run_verification(command, work_dir(project, task), timeout)
     with store.transaction(f"task verify {task_id}") as board:
         current = board.get(task_id)
-        # Koşu bittikten sonraki içerik: tamamlanırken aynı olmalı.
-        evidence["fingerprint"] = fingerprint(project, current)
-        if commit:
-            evidence["commit"] = commit
+        if tested is not None:
+            # Kanıt TEST EDİLEN commit'in ağacına bağlanır. Koşu sırasında dal ilerlediyse ya da
+            # commit'lenmemiş görev içeriği oluştuysa kanıt hiçbir commit'le eşleşmez (yeniden koşulur).
+            path = Path(ws["path"])
+            unchanged = workspace.tree_of(path, "HEAD") == tested["tree"] \
+                and not workspace.dirty_paths(path, None, settings)
+            evidence["fingerprint"] = tested["tree"] if unchanged else f"changed-during-test:{now_utc().isoformat()}"
+            evidence["commit"] = tested["commit"]
+        else:
+            # Ortak ağaç: koşu bittikten sonraki içerik; tamamlanırken aynı olmalı.
+            evidence["fingerprint"] = fingerprint(project, current)
         task = board.record_test(task_id, evidence, max_attempts=settings["self_healing"]["max_attempts"],
                                  now=now_utc(), session=session)
         entry = task.evidence[-1]
@@ -470,6 +476,9 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
     _verify_approvals_for(project, store, task_id)
     task = store.load().get(task_id)
     fp = fingerprint(project, task)
+    if ws_path is not None:
+        # Bütünleşecek olan, kapıların baktığı İÇERİĞİN commit'idir (dalın sonradan ilerleyen ucu değil).
+        checkpoint = {"commit": workspace._rev(ws_path, "HEAD"), "tree": workspace.tree_of(ws_path, "HEAD")}
     diff = changed(project, task)
     observed = _guards_observed(project, task)
     results = gates.evaluate(task, settings, fp, observed, diff)
@@ -489,7 +498,7 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
         with git_lock(project):
             try:
                 workspace.ensure_integration(project, settings)
-                merged = workspace.integrate(project, task.id, task.title, settings)
+                merged = workspace.integrate(project, task.id, task.title, settings, commit=checkpoint["commit"])
             except IntegrationConflict as exc:
                 return EXIT_INTEGRATION, (
                     f"{task_id}: {exc}.\n  next: agentnexus task attempt {task_id} --note \"merge conflict\"; have "
@@ -508,11 +517,11 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                     try:
                         post = run_verification(command, integ_path, timeout)
                     except VerifyError as exc:
-                        workspace.rollback_integration(project, merged["previous"])
+                        workspace.rollback_integration(project, merged["previous"], settings)
                         return EXIT_ERROR, f"{task_id}: could not verify the integrated result: {exc}", {
                             "completed": False}
                     if post["exit_code"] != 0:
-                        workspace.rollback_integration(project, merged["previous"])
+                        workspace.rollback_integration(project, merged["previous"], settings)
                         post.update({"phase": "integration", "fingerprint": merged["tree"]})
                         with store.transaction(f"task finish {task_id} (integration tests failed)") as board:
                             task = board.record_test(task_id, post,
@@ -545,9 +554,11 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                     current.workspace = {**(current.workspace or {}), "integrated": merged["commit"],
                                          "tree": checkpoint["tree"], "changed": (diff or [])[:500]}
                     _write_board(project, board)
-            except GateError:
+            except Exception:
+                # Görev tamamlanmadıysa (kapı, kilit, sahiplik… hangi nedenle olursa olsun) birleştirme de
+                # kalmaz: tamamlanmamış işin commit'i bütünleştirme dalında bekleyip kullanıcıya uygulanamaz.
                 if not merged["empty"]:
-                    workspace.rollback_integration(project, merged["previous"])
+                    workspace.rollback_integration(project, merged["previous"], settings)
                 raise
             applied = None
             if settings["integration"]["apply"] == "auto":

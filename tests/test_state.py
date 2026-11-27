@@ -313,3 +313,44 @@ def test_location_change_moves_state_and_keeps_the_old_copy(proj, monkeypatch, c
     assert run("task", "list", "--project-dir", proj, "--json") == 0
     assert [t["title"] for t in json.loads(capsys.readouterr().out)["tasks"]] == ["a", "b"]
     assert run("state", "check", "--project-dir", proj) == 0
+
+
+# --- bağımsız güvenlik incelemesinin bulguları (regresyon) ------------------------------
+
+def test_location_round_trip_does_not_bring_back_old_state(proj, monkeypatch, capsys):
+    """YÜKSEK: kullanıcı → proje → kullanıcı taşımasında hedefte kalan eski günlük yeniden oynatılıyor,
+    arada eklenen görev sessizce kayboluyordu."""
+    monkeypatch.setattr("agentnexus.cli_tasks._is_interactive", lambda: True)
+    for title in ("A", "A2", "A3"):
+        run("task", "add", title, "--project-dir", proj)
+    assert run("state", "location", "project", "--project-dir", proj) == 0
+    run("task", "add", "B", "--project-dir", proj)
+    assert run("state", "location", "user", "--project-dir", proj) == 0
+    run("task", "add", "C", "--project-dir", proj)
+    capsys.readouterr()
+    assert run("task", "list", "--project-dir", proj, "--json") == 0
+    assert [t["title"] for t in json.loads(capsys.readouterr().out)["tasks"]] == ["A", "A2", "A3", "B", "C"]
+    store = TaskStore(proj)
+    assert run("state", "check", "--project-dir", proj) == 0
+    assert not list(store.dir.glob("journal.corrupt-*"))                     # zincir hiç bozulmadı
+    assert list(store.dir.glob("journal.jsonl.before-move-*"))              # eski kopya arşivlendi, silinmedi
+
+
+def test_crash_right_after_journal_rotation_keeps_the_newest_state(proj, monkeypatch):
+    """Döndürmeden sonra, anlık görüntü yazılmadan süreç ölürse yeni günlük esas alınmalı."""
+    monkeypatch.setattr(state, "JOURNAL_ROTATE_BYTES", 1500)
+    store = TaskStore(proj)
+    add(store, "first", 0)
+    snapshot_before = store.path.read_bytes()
+    for i in range(1, 8):
+        before = store.path.read_bytes()
+        add(store, f"task number {i}", i)
+        if list(store.dir.glob("journal-*.jsonl")):
+            snapshot_before = before                                         # döndürmeyi tetikleyen yazımdan önceki hâl
+            break
+    assert list(store.dir.glob("journal-*.jsonl")), "journal should have rotated"
+    expected = sorted(store.load().tasks)
+    store.path.write_bytes(snapshot_before)                                  # çökme: anlık görüntü eski kaldı
+    assert sorted(TaskStore(proj).load().tasks) == expected
+    records, _ = state.read_journal(store.journal_path)
+    assert records[0]["seq"] > 1                                             # sıra numarası arşivden sürüyor

@@ -6,7 +6,7 @@ checked against the source tree or a recorded run at the time of writing
 
 - Version: **0.3.0** — private GitHub repository `Samet-Yazici/AgentNexus`,
   branch `main`. Not public, not on PyPI.
-- Language/runtime: Python ≥ 3.10, standard library only, 9,223 lines in
+- Language/runtime: Python ≥ 3.10, standard library only, 9,340 lines in
   `src/agentnexus/` (v0.2.1: 6,403). External tool: `git` (optional).
 - Only provider: **Claude Code**, verified against 2.1.332. Placeholder
   provider names were removed; other providers are not on the roadmap.
@@ -84,7 +84,7 @@ src/agentnexus/
   installer.py, manifest.py, memory.py, settings.py, profiles.py, models.py,
   userauth.py, fsutil.py, providers/claude_code.py (agent and skill rendering)
   templates/claude_code/agents/*.md (9), skills/*.md (11)
-tests/                 22 deterministic modules (640 tests) + tests/live (24 tests, opt-in)
+tests/                 22 deterministic modules (650 tests) + tests/live (24 tests, opt-in)
 benchmarks/bench_cli.py  CLI and hook latency (no model calls)
 docs/                  ARCHITECTURE, CLAUDE-CODE, PLATFORMS, TROUBLESHOOTING, plans/
 .github/workflows/ci.yml
@@ -199,7 +199,7 @@ orchestrator (cheaper, and the session guard now works there).
 
 ## 6. Deterministic vs. prompt-dependent
 
-Deterministic (covered by the 640 tests): state machine, dependencies, file
+Deterministic (covered by the 650 tests): state machine, dependencies, file
 conflicts, journal and recovery, migration, workspace creation and mode
 decision, commits, scope gate, integration, re-verification, apply rules,
 ownership rules, all gates, guard decisions, installer.
@@ -237,9 +237,9 @@ Claude Code itself**.
 
 ## 8. Automated tests and CI
 
-Local: `python -m pytest -q` → **640 passed, 24 skipped** (the 24 are the live
-tests). New in v0.3.0: `test_state.py` (22), `test_workspace.py` (32, real git
-repositories), `test_ownership.py` (24), plus updated modules.
+Local: `python -m pytest -q` → **650 passed, 24 skipped** (the 24 are the live
+tests). New in v0.3.0: `test_state.py` (24), `test_workspace.py` (38, real git
+repositories), `test_ownership.py` (26), plus updated modules.
 
 ### GitHub Actions (private repository, run on every push to `main`)
 
@@ -261,11 +261,12 @@ fast-forward).
 | 5 | + workspaces, batched flow, prompts | **21 / 21 passed** |
 | 6 | + light hook path, auto-approval limited to `agentnexus` calls | **21 / 21 passed** |
 | 7 | + documentation, scope-ownership check, worktree cleanup (640 tests) | **21 / 21 passed** |
+| 8 | + release gate: real-shell execution of rewritten commands; 2 new *Claude Code presence* jobs (23 jobs) | **23 / 23 passed** |
 
 A further job, *Claude Code presence* (Ubuntu and Windows), installs Claude
 Code itself without an account and checks that AgentNexus installs into its
 real configuration directory, that `doctor` finds and parses the installed
-version, and that uninstalling works. Result: not yet executed.
+version, and that uninstalling works. Result: passed on `ubuntu-24.04` and `windows-2025` (run 8). This shows installation and version detection next to a real Claude Code; it makes no model call and says nothing about hooks or agents inside a session.
 
 The hook rewrites are also executed for real in CI: the command a guard hook
 returns for a writing agent is run in a POSIX shell (Git Bash on the Windows
@@ -470,7 +471,28 @@ all protections are advisory there.
 | E-mail-shaped strings at HEAD | none besides `example.invalid` test identities and the AgentNexus commit identity |
 | Release artifacts | section 11 |
 | CI | `permissions: contents: read`, no secrets, no Claude credentials |
+**Independent code review of the v0.3.0 additions** (separate reviewer, Opus,
+read-only, with reproductions in temporary repositories): 7 findings, 2 high.
+All fixed before release, each with a regression test
+(`test_workspace.py`, `test_state.py`, `test_ownership.py`).
 
+| Sev. | Finding | Fix |
+|---|---|---|
+| high (reproduced) | integration worktree replaced by a symlink to the main checkout → AgentNexus' `reset --hard` + `clean` destroyed the user's uncommitted work | `workspace.verify_worktree` before every reset, clean, add, commit, merge and removal: not a symlink, top level of its own linked worktree, expected branch |
+| high (reproduced) | `state location` there and back replayed an old journal at the destination; a task added in between vanished | destination's existing journal and snapshot are archived before the move |
+| medium (reproduced) | an agent holding one task could claim a second by writing into its workspace | refused in `hooks._agent_task` |
+| medium (reproduced) | tests can depend on untracked/ignored files that are not part of the commit; the merged result is not re-tested when its tree equals the tested one | **documented, not changed** (SECURITY.md): re-testing every merge in a clean checkout would fail every project whose dependencies are not in git |
+| medium | evidence bound to the content after the run, not to the tested commit; merge took the branch tip | evidence = tree of the tested commit, void if the workspace changed during the run; that exact commit is merged |
+| medium | printed sandbox profile left `.git/config` writable | added to `denyWrite`; the workspace flow is tested with a read-only `.git/config` |
+| low | non-gate failure during completion left the merge commit behind | rollback on any exception |
+| — | crash right after journal rotation preferred the older snapshot; junctions under `git clean` on Windows | sequence numbers continue across rotation; links are unlinked before clean/remove |
+
+Areas the reviewer tried and found sound: the orchestrator allowlist and its
+auto-approval, command and argument injection (ids, paths, identity values,
+link settings), `guard-read`, fail-closed ownership on lock timeout, path
+tricks (prefix collisions, case variants, symlinks into the main checkout),
+fast-forward-only updates of the user's branch, `init --git`, workspace
+removal.
 
 ## 17. Repository and spending
 

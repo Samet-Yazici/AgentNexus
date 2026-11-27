@@ -190,7 +190,7 @@ def test_two_parallel_tasks_of_one_role_are_told_apart_by_the_first_path(repo):
     tasks = TaskStore(repo).load().tasks
     assert tasks["T-0002"].claim["agent_id"] == "a1" and tasks["T-0001"].claim["agent_id"] == "b2"
     crossed = hook(["guard-write"], payload(repo, agent="a1", file_path=str(ws(repo, "T-0001") / "src" / "a.py")), repo)
-    assert crossed.returncode == 2 and b"another agent instance" in crossed.stderr
+    assert crossed.returncode == 2 and b"stay in your own task workspace" in crossed.stderr
     mine = rewritten(hook(["guard-bash", "writer"], payload(repo, agent="a1", command="ls"), repo))
     assert str(ws(repo, "T-0002")) in mine["updatedInput"]["command"]
 
@@ -403,6 +403,7 @@ def test_sandbox_suggestion_allows_the_state_directory_and_protects_the_passphra
     fs = json.loads(capsys.readouterr().out)["sandbox"]["filesystem"]
     assert fs["allowWrite"] == [str(state.state_dir(project))]
     assert any(p.endswith("approval.json") for p in fs["denyWrite"])
+    assert any(p.replace("\\", "/").endswith(".git/config") for p in fs["denyWrite"])
 
 
 def test_another_session_cannot_widen_an_active_tasks_scope():
@@ -447,3 +448,17 @@ def test_rewritten_commands_really_run_in_a_posix_shell(repo):
                           env=env)
     assert done.returncode == 0, done.stderr
     assert "id=orch-9 type=nexus-orchestrator" in done.stdout and "agentnexus" in done.stdout
+
+
+@needs_git
+def test_an_agent_cannot_take_a_second_task_by_writing_into_its_workspace(repo):
+    """İnceleme bulgusu: T-0001'i yürüten ajan, T-0002'nin çalışma alanına yazarak onu da üstlenip
+    asıl ajanını dışarıda bırakabiliyordu."""
+    start(repo, ("a", "src/a.py"), ("b", "src/b.py"))
+    assert hook(["guard-write"], payload(repo, agent="a1", file_path=str(ws(repo, "T-0001") / "src" / "a.py")),
+                repo).returncode == 0
+    grab = hook(["guard-write"], payload(repo, agent="a1", file_path=str(ws(repo, "T-0002") / "src" / "b.py")), repo)
+    assert grab.returncode == 2 and b"you are working on T-0001" in grab.stderr
+    assert TaskStore(repo).load().get("T-0002").claim is None               # üstlenilmedi
+    assert hook(["guard-write"], payload(repo, agent="b2", file_path=str(ws(repo, "T-0002") / "src" / "b.py")),
+                repo).returncode == 0                                        # asıl ajan çalışabiliyor

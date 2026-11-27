@@ -630,8 +630,11 @@ def cmd_sandbox_settings(args: argparse.Namespace) -> int:
     from agentnexus.cli_tasks import resolve_project_dir
 
     root = resolve_project_dir(args.project_dir).resolve()
+    # `.git/config`: bir ajan oraya `core.fsmonitor`, takma ad ya da sayfalayıcı yazarsa, kullanıcı
+    # sandbox DIŞINDA bir git komutu çalıştırdığında devreye girerdi. Görev akışı bu dosyaya yazmaz
+    # (test: test_workspace_flow_does_not_need_to_write_git_config).
     filesystem = {"denyWrite": [str(root / ".claude"), str(root / ".git" / "hooks"),
-                                str(userauth.user_dir() / "approval.json")]}
+                                str(root / ".git" / "config"), str(userauth.user_dir() / "approval.json")]}
     if state.location(root) == "user":
         filesystem["allowWrite"] = [str(state.state_dir(root))]
     print(json.dumps({"sandbox": {"enabled": True, "filesystem": filesystem}}, indent=2))

@@ -276,6 +276,12 @@ def _agent_task(root: Path, data: dict, target: Path | None = None, claim: bool 
         chosen = next((t for t in mine if t.id == hit[0]), None)
         if chosen is None:
             raise _L.Denied(f"{hit[1]} is not the workspace of a task that is active in this session")
+        held = [t for t in board.claimed_by(agent_id) if t.id != chosen.id]
+        if held and (board.current_claim(chosen) or {}).get("agent_id") != agent_id:
+            # Bir ajan örneği bir turda tek görev yürütür: başka bir görevin çalışma alanına
+            # yazarak onu da üstlenemez (o görevin asıl ajanını dışarıda bırakırdı).
+            raise _L.Denied(f"{hit[1]} is the workspace of {chosen.id}, but you are working on {held[0].id}; "
+                            "stay in your own task workspace")
     if chosen is None:
         held = board.claimed_by(agent_id)
         if len(held) == 1:

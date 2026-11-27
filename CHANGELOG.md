@@ -99,6 +99,33 @@ protected state store and hook-recorded reviews are **not** implemented).
 - New `config set` (user only) for `integration.apply`, `workspace.mode`,
   `workspace.cleanup`.
 
+### Pre-release security review
+
+An independent review of the v0.3.0 code found seven defects; all are fixed,
+each with a regression test.
+
+- **High** — if the integration worktree directory was replaced by a symbolic
+  link to the main checkout (possible with an agent's shell), AgentNexus' own
+  `reset --hard` / `clean` ran in the user's checkout and destroyed uncommitted
+  work. Every destructive or committing git operation now first verifies that
+  its directory is AgentNexus' own linked worktree on the expected branch.
+- **High** — moving the state location back and forth (`state location`)
+  replayed an old journal left at the destination and silently dropped tasks
+  added in between. The destination's old copy is now archived first.
+- **Medium** — an agent that already worked on one task could claim a second
+  one by writing into its workspace, locking out that task's own agent.
+- **Medium** — evidence was bound to the content found *after* the test run;
+  it is now bound to the commit that was tested, and exactly that commit is
+  merged.
+- **Medium** — the printed sandbox profile left `.git/config` writable.
+- **Low** — a failure while completing a task (other than a gate) left the
+  merge commit on the integration branch.
+- A crash right after a journal rotation could prefer the older snapshot.
+- Linked dependency directories are unlinked before any clean or removal, so
+  that a directory junction can never lead a deletion into the real directory.
+- Known and documented, not changed: tests run in the task workspace, where
+  untracked and ignored files also exist (SECURITY.md).
+
 ### Platforms
 
 - GitHub Actions matrix executed and green: Windows Server 2022 / 2025 and

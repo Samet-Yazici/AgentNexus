@@ -518,3 +518,112 @@ def test_brief_says_when_the_project_is_not_initialised(tmp_path, capsys):
     plain.mkdir()
     assert run("brief", "--project-dir", plain) == 1
     assert "not initialised" in capsys.readouterr().out
+
+
+# --- bağımsız güvenlik incelemesinin bulguları (regresyon) ------------------------------
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_swapped_integration_directory_never_resets_the_users_checkout(repo, capsys):
+    """YÜKSEK: `_integration` dizini ana kopyayı gösteren bir sembolik bağla değiştirilirse
+    `reset --hard` + `clean` kullanıcının commit'lenmemiş işini siliyordu."""
+    add(repo, "a", "a.txt")
+    run("task", "begin", "T-0001", "--project-dir", repo)
+    (ws(repo) / "a.txt").write_text("a\n", encoding="utf-8")
+    (repo / "README.md").write_text("# demo\nunsaved user work\n", encoding="utf-8")
+    (repo / "untracked.txt").write_text("mine\n", encoding="utf-8")
+    integration = repo / ".agentnexus" / "worktrees" / "_integration"
+    os.replace(integration, repo / ".agentnexus" / "worktrees" / "moved-away")
+    os.symlink(repo, integration, target_is_directory=True)
+    capsys.readouterr()
+    assert run("task", "finish", "T-0001", "--project-dir", repo) == 1
+    assert "symbolic link" in capsys.readouterr().out
+    assert (repo / "README.md").read_text(encoding="utf-8") == "# demo\nunsaved user work\n"
+    assert (repo / "untracked.txt").read_text(encoding="utf-8") == "mine\n"
+    add(repo, "b", "b.txt")
+    assert run("task", "begin", "T-0002", "--project-dir", repo) == 1         # yeni görev de başlamaz
+    assert (repo / "untracked.txt").is_file()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_swapped_task_workspace_never_commits_in_the_users_checkout(repo, capsys):
+    """Görev worktree'si ana kopyaya bağlanırsa "checkpoint" kullanıcının dalına commit atmamalı."""
+    add(repo, "a", "a.txt")
+    run("task", "begin", "T-0001", "--project-dir", repo)
+    os.replace(ws(repo), repo / ".agentnexus" / "worktrees" / "elsewhere")
+    os.symlink(repo, ws(repo), target_is_directory=True)
+    (repo / "README.md").write_text("# demo\nunsaved\n", encoding="utf-8")
+    head = git(repo, "rev-parse", "main")
+    capsys.readouterr()
+    assert run("task", "finish", "T-0001", "--project-dir", repo) == 1
+    assert git(repo, "rev-parse", "main") == head                              # kullanıcının dalına commit atılmadı
+    assert "M README.md" in git(repo, "status", "--porcelain")                 # değişikliği hâlâ commit'lenmemiş
+
+
+def test_verify_worktree_accepts_only_real_agentnexus_worktrees(repo):
+    add(repo, "a", "a.txt")
+    run("task", "begin", "T-0001", "--project-dir", repo)
+    workspace.verify_worktree(repo, ws(repo), "agentnexus/T-0001")
+    with pytest.raises(workspace.WorkspaceError, match="expected 'agentnexus/other'"):
+        workspace.verify_worktree(repo, ws(repo), "agentnexus/other")
+    with pytest.raises(workspace.WorkspaceError, match="not an AgentNexus worktree directory"):
+        workspace.verify_worktree(repo, repo, None)
+    plain = repo / ".agentnexus" / "worktrees" / "plain"
+    plain.mkdir()
+    with pytest.raises(workspace.WorkspaceError, match="not the top level of its own git worktree"):
+        workspace.verify_worktree(repo, plain, None)
+
+
+def test_evidence_does_not_cover_content_that_appeared_during_the_test_run(repo, capsys):
+    """ORTA: kanıt, koşu bittikten sonraki içeriğe bağlanıyordu; koşu sırasında oluşan içerik
+    test edilmemiş olduğu hâlde "geçti" sayılabiliyordu."""
+    (repo / "check.py").write_text("open('written_by_the_test.txt', 'w').write('x')\n" + CHECK, encoding="utf-8")
+    git(repo, "commit", "-q", "-am", "the test run leaves a file behind")
+    add(repo, "a", "a.txt", "written_by_the_test.txt")
+    run("task", "begin", "T-0001", "--project-dir", repo)
+    (ws(repo) / "a.txt").write_text("a\n", encoding="utf-8")
+    assert run("task", "verify", "T-0001", "--project-dir", repo) == 0
+    entry = TaskStore(repo).load().get("T-0001").evidence[-1]
+    assert entry["fingerprint"].startswith("changed-during-test:")            # o içerikte test edilmedi
+    capsys.readouterr()
+    assert run("task", "finish", "T-0001", "--project-dir", repo) == 0        # commit edilip yeniden test edilir
+    assert "passed" in capsys.readouterr().out
+    tests = [e for e in TaskStore(repo).load().get("T-0001").evidence if e["kind"] == "test"]
+    assert len(tests) == 2 and tests[-1]["fingerprint"] == git(repo, "rev-parse", "agentnexus/T-0001^{tree}")
+
+
+def test_integration_is_undone_when_completion_fails_for_any_reason(repo, monkeypatch, capsys):
+    """DÜŞÜK: kapı dışı bir hatada (kilit, sahiplik…) birleştirme commit'i dalda kalıyordu."""
+    from agentnexus.tasks import Board, TaskError
+    add(repo, "a", "a.txt")
+    run("task", "begin", "T-0001", "--project-dir", repo)
+    (ws(repo) / "a.txt").write_text("a\n", encoding="utf-8")
+    tip = git(repo, "rev-parse", "agentnexus/integration")
+
+    def boom(self, *args, **kwargs):
+        raise TaskError("simulated failure while completing")
+
+    original = Board.record_note
+    monkeypatch.setattr(Board, "record_note", boom)
+    assert run("task", "finish", "T-0001", "--project-dir", repo) == 1
+    assert git(repo, "rev-parse", "agentnexus/integration") == tip
+    assert TaskStore(repo).load().get("T-0001").state != "completed"
+    monkeypatch.setattr(Board, "record_note", original)
+    assert run("task", "finish", "T-0001", "--project-dir", repo) == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_workspace_flow_does_not_need_to_write_git_config(repo):
+    """Önerilen sandbox profili `.git/config` yazımını kapatır; akış buna ihtiyaç duymamalı."""
+    config = repo / ".git" / "config"
+    config.chmod(0o444)
+    try:
+        add(repo, "a", "a.txt")
+        add(repo, "b", "b.txt")
+        assert run("task", "begin", "--project-dir", repo) == 0
+        (ws(repo, "T-0001") / "a.txt").write_text("a\n", encoding="utf-8")
+        (ws(repo, "T-0002") / "b.txt").write_text("b\n", encoding="utf-8")
+        assert run("task", "finish", "T-0001", "T-0002", "--project-dir", repo) == 0
+        assert run("integrate", "--apply", "--project-dir", repo) == 0
+        assert (repo / "a.txt").is_file() and (repo / "b.txt").is_file()
+    finally:
+        config.chmod(0o644)

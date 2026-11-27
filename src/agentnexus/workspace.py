@@ -209,7 +209,7 @@ def registered(root: Path) -> dict[str, dict]:
     for line in out.stdout.splitlines() + [""]:
         if not line:
             if current.get("path"):
-                result[os.path.normcase(str(Path(current["path"]).resolve()))] = current
+                result[os.path.normcase(os.path.realpath(current["path"]))] = current
             current = {}
         elif line.startswith("worktree "):
             current["path"] = line[len("worktree "):]
@@ -221,15 +221,85 @@ def registered(root: Path) -> dict[str, dict]:
 
 
 def _is_registered(root: Path, path: Path) -> dict | None:
-    return registered(root).get(os.path.normcase(str(path.resolve())))
+    """Kayıtlı worktree mi? Sembolik bağ, kayıtlı başka bir dizini (ör. ana kopyayı) gösterse bile sayılmaz."""
+    if path.is_symlink() or worktrees_dir(root).is_symlink() or (state.canonical_root(root) / MEMORY_DIRNAME).is_symlink():
+        raise WorkspaceError(f"{path} (or a directory above it) is a symbolic link; refusing to use it as an "
+                             "AgentNexus worktree")
+    return registered(root).get(os.path.normcase(os.path.realpath(str(path))))
+
+
+def verify_worktree(root: Path, path: Path, branch: str | None = None) -> None:
+    """`path` gerçekten AgentNexus'un oluşturduğu, kendi dalındaki bağlı (linked) worktree mi?
+
+    Yıkıcı ya da commit atan her işlemden (reset, clean, add, commit, merge, worktree
+    remove) ÖNCE çağrılır. Dizinin yerine ana çalışma kopyasını gösteren bir sembolik
+    bağ konmuşsa (ör. bir ajanın kabuk komutuyla), o işlemler kullanıcının
+    commit'lenmemiş işini silebilir ya da kullanıcının dalına commit atabilirdi.
+    """
+    root = state.canonical_root(root)
+    expected = worktrees_dir(root) / path.name
+    for part in (root / MEMORY_DIRNAME, worktrees_dir(root), expected):
+        if part.is_symlink():
+            raise WorkspaceError(f"{part} is a symbolic link; refusing to use it as an AgentNexus worktree")
+    if os.path.normcase(os.path.abspath(str(path))) != os.path.normcase(os.path.abspath(str(expected))) \
+            or not expected.is_dir():
+        raise WorkspaceError(f"{path} is not an AgentNexus worktree directory")
+    top = git(expected, "rev-parse", "--show-toplevel", check=False)
+    if top.returncode != 0 or not _same_path(Path(top.stdout.strip()), expected):
+        raise WorkspaceError(f"{expected} is not the top level of its own git worktree; refusing to touch it")
+    git_dir = git(expected, "rev-parse", "--absolute-git-dir", check=False).stdout.strip()
+    common = git(expected, "rev-parse", "--git-common-dir", check=False).stdout.strip()
+    common_path = Path(common) if Path(common).is_absolute() else expected / common
+    if not git_dir or _same_path(Path(git_dir), common_path) or _same_path(expected, root):
+        raise WorkspaceError(f"{expected} is the main checkout, not a linked worktree; refusing to touch it")
+    if branch is not None and current_branch(expected) != branch:
+        raise WorkspaceError(f"{expected} is on '{current_branch(expected)}', expected '{branch}'; refusing to "
+                             "touch it")
+
+
+def _is_link(path: Path) -> bool:
+    """Sembolik bağ ya da (Windows) dizin bağlantısı (junction)."""
+    if path.is_symlink():
+        return True
+    try:
+        attrs = os.lstat(path).st_file_attributes  # type: ignore[attr-defined]
+    except (OSError, AttributeError):
+        return False
+    return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def unlink_shared_paths(workspace: Path, settings: dict | None) -> None:
+    """Çalışma alanına bağlanmış yolların BAĞLANTISINI kaldırır (hedefe dokunmadan).
+
+    `git clean` ve `git worktree remove --force` bazı platformlarda bağlantının
+    içine girip hedefi (kullanıcının gerçek bağımlılık dizinini) silebilir; bu
+    yüzden o komutlardan önce bağlantılar tek tek sökülür.
+    """
+    for rel in ((settings or {}).get("workspace") or {}).get("link") or []:
+        target = workspace / rel
+        if not _is_link(target):
+            continue
+        try:
+            if os.name == "nt" and target.is_dir():
+                os.rmdir(target)     # junction'ı kaldırır, hedef dizine dokunmaz
+            else:
+                os.unlink(target)
+        except OSError:
+            pass
 
 
 def is_ancestor(root: Path, older: str, newer: str) -> bool:
     return git(root, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
 
 
-def _reset_clean(path: Path) -> None:
-    """Yalnız AgentNexus'un KENDİ bütünleştirme worktree'sinde: yarım kalmış birleştirmeyi geri al."""
+def _reset_clean(root: Path, settings: dict | None = None) -> None:
+    """Yalnız AgentNexus'un KENDİ bütünleştirme worktree'sinde: yarım kalmış birleştirmeyi geri al.
+
+    Önce dizinin gerçekten o worktree olduğu doğrulanır; değilse hiçbir şey yapılmaz (hata).
+    """
+    path = integration_path(root)
+    verify_worktree(root, path, INTEGRATION_BRANCH)
+    unlink_shared_paths(path, settings)
     git(path, "reset", "--hard", "-q", "HEAD")
     git(path, "clean", "-fdq")
 
@@ -257,8 +327,9 @@ def ensure_integration(root: Path, settings: dict | None = None) -> dict:
             raise WorkspaceError(f"{path} exists but is not a registered git worktree; move it away")
         git(root, "worktree", "add", "-q", str(path), INTEGRATION_BRANCH)
     elif entry.get("branch") != INTEGRATION_BRANCH:
+        verify_worktree(root, path)
         git(path, "checkout", "-q", INTEGRATION_BRANCH)
-    _reset_clean(path)
+    _reset_clean(root, settings)
     tip = _rev(path, "HEAD")
     if tip != user_tip:
         if is_ancestor(root, tip, user_tip):
@@ -268,7 +339,7 @@ def ensure_integration(root: Path, settings: dict | None = None) -> dict:
                          f"Merge {base_branch} into {INTEGRATION_BRANCH}", user_tip, check=False,
                          settings=settings)
             if merged.returncode != 0:
-                _reset_clean(path)
+                _reset_clean(root, settings)
                 raise WorkspaceError(
                     f"your branch '{base_branch}' and '{INTEGRATION_BRANCH}' have diverged and do not merge "
                     f"cleanly. Apply or discard the pending AgentNexus work yourself (git log {base_branch}.."
@@ -346,7 +417,12 @@ def is_clean(workspace: Path, settings: dict | None = None) -> bool:
 
 
 def checkpoint(workspace: Path, message: str, settings: dict | None = None) -> dict:
-    """Çalışma alanındaki değişiklikleri görev dalına commit eder (değişiklik yoksa commit atmaz)."""
+    """Çalışma alanındaki değişiklikleri görev dalına commit eder (değişiklik yoksa commit atmaz).
+
+    Yalnız doğrulanmış bir görev worktree'sinde, görevin kendi dalında commit atar.
+    """
+    root = state.canonical_root(workspace)
+    verify_worktree(root, workspace, task_branch(workspace.name))
     git(workspace, "add", "-A", *content_pathspec(settings))
     committed = git(workspace, "diff", "--cached", "--quiet", check=False).returncode != 0
     if committed:
@@ -381,6 +457,7 @@ def diff_text(root: Path, base: str, commit: str, limit: int) -> str:
 
 def sync_task_branch(workspace: Path, settings: dict | None = None) -> list[str]:
     """Bütünleştirme dalını görev dalına birleştirir; çakışan yolları döndürür (çözüm ajana kalır)."""
+    verify_worktree(state.canonical_root(workspace), workspace, task_branch(workspace.name))
     merged = git(workspace, "merge", "--no-edit", "--no-verify", INTEGRATION_BRANCH, check=False, settings=settings)
     if merged.returncode == 0:
         return []
@@ -388,7 +465,8 @@ def sync_task_branch(workspace: Path, settings: dict | None = None) -> list[str]
     return [p for p in out.stdout.split("\0") if p] or ["(see git status)"]
 
 
-def integrate(root: Path, task_id: str, title: str, settings: dict | None = None) -> dict:
+def integrate(root: Path, task_id: str, title: str, settings: dict | None = None,
+              commit: str | None = None) -> dict:
     """Görev dalını bütünleştirme dalına tek commit olarak (squash) birleştirir.
 
     Döndürür: {commit, tree, previous, empty}. Çakışmada bütünleştirme dalı eski
@@ -396,25 +474,30 @@ def integrate(root: Path, task_id: str, title: str, settings: dict | None = None
     """
     root = state.canonical_root(root)
     path = integration_path(root)
-    _reset_clean(path)
+    _reset_clean(root, settings)
     previous = _rev(path, "HEAD")
-    merged = git(path, "merge", "--squash", "--no-commit", task_branch(task_id), check=False, settings=settings)
+    # `commit` verilirse TAM o commit birleştirilir (test edilen içerik), dalın o anki ucu değil.
+    merged = git(path, "merge", "--squash", "--no-commit", commit or task_branch(task_id), check=False,
+                 settings=settings)
     if merged.returncode != 0:
         out = git(path, "diff", "--name-only", "--diff-filter=U", "-z", check=False)
         paths = [p for p in out.stdout.split("\0") if p]
-        _reset_clean(path)
+        _reset_clean(root, settings)
         raise IntegrationConflict(task_id, paths)
     if git(path, "diff", "--cached", "--quiet", check=False).returncode == 0:
-        _reset_clean(path)
+        _reset_clean(root, settings)
         return {"commit": previous, "tree": tree_of(path, "HEAD"), "previous": previous, "empty": True}
     git(path, "commit", "-q", "--no-verify", "-m", f"{task_id}: {title}\n\nAgentNexus-Task: {task_id}",
         settings=settings)
     return {"commit": _rev(path, "HEAD"), "tree": tree_of(path, "HEAD"), "previous": previous, "empty": False}
 
 
-def rollback_integration(root: Path, previous: str) -> None:
+def rollback_integration(root: Path, previous: str, settings: dict | None = None) -> None:
     """Yalnız AgentNexus'un kendi bütünleştirme dalında: doğrulanamayan birleştirmeyi geri al."""
-    path = integration_path(state.canonical_root(root))
+    root = state.canonical_root(root)
+    path = integration_path(root)
+    verify_worktree(root, path, INTEGRATION_BRANCH)
+    unlink_shared_paths(path, settings)
     git(path, "reset", "--hard", "-q", previous)
     git(path, "clean", "-fdq")
 
@@ -451,9 +534,11 @@ def remove_workspace(root: Path, path: Path, settings: dict | None = None) -> bo
     """
     root = state.canonical_root(root)
     try:
+        verify_worktree(root, path, task_branch(path.name))
         if dirty_paths(path, None, settings):
             return False
     except WorkspaceError:
         return False
+    unlink_shared_paths(path, settings)
     out = git(root, "worktree", "remove", "--force", str(path), check=False)
     return out.returncode == 0

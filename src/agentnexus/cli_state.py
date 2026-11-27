@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agentnexus import state
@@ -176,6 +178,13 @@ def _relocate(project: Path, store: TaskStore, where: str) -> int:
             atomic_write_text(config, json.dumps(raw, indent=2) + "\n")
     target_store = TaskStore(project)
     with target_store._lock():
+        # Hedefte önceki bir taşımadan kalan günlük/anlık görüntü olabilir. Üzerine eklemek zinciri
+        # bozar ve eski durumu geri getirirdi: önce zaman damgasıyla arşivlenir (silinmez).
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        for name in (state.JOURNAL_NAME, state.SNAPSHOT_NAME):
+            existing = target_store.dir / name
+            if existing.is_file():
+                os.replace(existing, target_store.dir / f"{name}.before-move-{stamp}")
         if board.tasks or board.next_id != 1:
             # Hedefte yeni bir günlük, tam bir denetim noktasıyla başlar.
             target_store._commit(board, {}, -1, None, True, f"moved from {source}")

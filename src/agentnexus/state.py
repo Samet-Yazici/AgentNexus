@@ -214,7 +214,7 @@ def last_record(path: Path) -> dict | None:
 
 def append_record(path: Path, record: dict, prev: dict | None) -> dict:
     record = dict(record)
-    record["seq"] = (prev["seq"] + 1) if prev else 1
+    record["seq"] = (prev["seq"] + 1) if prev else int(record.get("seq") or 1)
     record["prev"] = prev["sha"] if prev else ""
     record["at"] = record.get("at") or _now()
     record["sha"] = _record_sha(record)
@@ -279,7 +279,10 @@ def rotate_journal(path: Path, board: dict, prev: dict) -> dict:
     """Büyüyen günlüğü arşivler ve yenisini tam bir denetim noktasıyla başlatır."""
     archive = path.parent / f"journal-{prev['seq']:08d}.jsonl"
     os.replace(path, archive)
-    return append_record(path, {"op": "checkpoint", "note": f"continues {archive.name}", "board": board}, None)
+    # Sıra numarası arşivin kaldığı yerden sürer: anlık görüntü yazılmadan süreç ölürse yeni
+    # günlük (daha büyük sıra numarasıyla) eski anlık görüntünün önüne geçer, tersi değil.
+    return append_record(path, {"op": "checkpoint", "note": f"continues {archive.name}", "board": board,
+                                "seq": prev["seq"] + 1}, None)
 
 
 def backup(project_dir: Path, label: str = "manual") -> Path:
