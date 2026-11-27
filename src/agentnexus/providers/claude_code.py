@@ -1,0 +1,193 @@
+"""Claude Code bağdaştırıcısı: ajanlar ve skill'ler."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+from typing import Mapping
+
+from agentnexus import __version__
+from agentnexus.profiles import ROLES, is_valid_model
+from agentnexus.providers.base import Asset, DetectResult, ProviderAdapter
+
+NAMESPACE = "nexus-"
+
+
+@dataclass(frozen=True)
+class AgentSpec:
+    role: str
+    description: str
+    tools: tuple[str, ...]
+
+
+_READ = ("Read", "Grep", "Glob")
+
+AGENTS: tuple[AgentSpec, ...] = (
+    AgentSpec(
+        "architect",
+        "AgentNexus software architect. Use for system design, module boundaries, "
+        "technology trade-offs and turning goals into an ordered implementation plan. "
+        "Records architecture and decisions in .agentnexus/memory.",
+        _READ + ("Write", "Edit"),
+    ),
+    AgentSpec(
+        "developer",
+        "AgentNexus implementation engineer. Use to implement a planned task with small, "
+        "tested changes that follow the project's existing conventions.",
+        _READ + ("Write", "Edit", "Bash"),
+    ),
+    AgentSpec(
+        "debugger",
+        "AgentNexus debugger. Use when a test fails, an error appears or behaviour diverges "
+        "from expectations; reproduces, isolates the root cause, then applies a minimal fix.",
+        _READ + ("Write", "Edit", "Bash"),
+    ),
+    AgentSpec(
+        "reviewer",
+        "AgentNexus code reviewer. Use after changes to check correctness, edge cases, "
+        "readability and test coverage. Read-only; reports findings, does not edit code.",
+        _READ + ("Bash",),
+    ),
+    AgentSpec(
+        "security",
+        "AgentNexus security auditor. Use to review code and configuration for injection, "
+        "secrets exposure, unsafe defaults, dependency and permission risks. Read-only.",
+        _READ + ("Bash",),
+    ),
+    AgentSpec(
+        "researcher",
+        "AgentNexus researcher. Use to investigate libraries, APIs, standards or unfamiliar "
+        "code and return a concise, cited summary. Does not modify the project.",
+        _READ + ("WebSearch", "WebFetch"),
+    ),
+    AgentSpec(
+        "database",
+        "AgentNexus database specialist. Use for schema design, migrations, query performance "
+        "and data integrity questions.",
+        _READ + ("Write", "Edit", "Bash"),
+    ),
+    AgentSpec(
+        "documentation",
+        "AgentNexus technical writer. Use to write or update READMEs, guides, docstrings and "
+        "changelogs so they match the actual code.",
+        _READ + ("Write", "Edit"),
+    ),
+)
+
+SKILLS: dict[str, str] = {
+    "nexus-init": "Initialize AgentNexus project memory (.agentnexus/) in the current repository. "
+    "Use when starting AgentNexus in a project for the first time.",
+    "nexus-scan": "Scan the current repository and record its architecture, stack and conventions "
+    "in .agentnexus/memory/architecture.md.",
+    "nexus-plan": "Turn a goal into an ordered, testable task list in .agentnexus/memory/tasks.md "
+    "using the nexus-architect agent.",
+    "nexus-dev": "Implement the next (or a named) task from .agentnexus/memory/tasks.md with the "
+    "nexus-developer agent, then test and record progress.",
+    "nexus-fix": "Diagnose and fix a bug or failing test with the nexus-debugger agent, "
+    "root cause first.",
+    "nexus-test": "Run the project's test suite and record results in "
+    ".agentnexus/memory/test-results.md.",
+    "nexus-audit": "Run a security and code-quality audit with the nexus-security and "
+    "nexus-reviewer agents and record findings.",
+    "nexus-continue": "Resume work from AgentNexus project memory: read progress and tasks, then "
+    "continue with the next step.",
+    "nexus-status": "Summarize the project's AgentNexus memory: tasks, progress, decisions and "
+    "latest test results.",
+}
+
+_HEADER = (
+    "<!-- Managed by AgentNexus v{version}. "
+    "If you edit this file, AgentNexus will preserve your edits and stop updating it. -->\n\n"
+)
+
+
+def _template(*parts: str) -> str:
+    ref = resources.files("agentnexus").joinpath("templates", "claude_code", *parts)
+    return ref.read_text(encoding="utf-8")
+
+
+def _yaml_str(value: str) -> str:
+    # Ön bilgi değerlerini her zaman tırnaklı yaz; sabit metinler olduğu için
+    # yalnız ters bölü ve çift tırnağı kaçırmak yeterli.
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+class ClaudeCodeAdapter(ProviderAdapter):
+    name = "claude-code"
+    display_name = "Claude Code"
+
+    def resolve_target_dir(
+        self, scope: str, project_dir: Path | None, override: Path | None
+    ) -> Path:
+        if override is not None:
+            return Path(override).expanduser()
+        if scope == "project":
+            return Path(project_dir or Path.cwd()) / ".claude"
+        if scope == "user":
+            env = os.environ.get("CLAUDE_CONFIG_DIR")
+            return Path(env).expanduser() if env else Path.home() / ".claude"
+        raise ValueError(f"unknown scope {scope!r}; expected 'user' or 'project'")
+
+    def owns_path(self, relpath: str) -> bool:
+        parts = relpath.split("/")
+        if len(parts) == 2 and parts[0] == "agents":
+            return parts[1].startswith(NAMESPACE) and parts[1].endswith(".md")
+        if len(parts) == 3 and parts[0] == "skills":
+            return parts[1].startswith(NAMESPACE) and parts[2] == "SKILL.md"
+        return False
+
+    def render_assets(self, models: Mapping[str, str]) -> list[Asset]:
+        missing = [r for r in ROLES if r not in models]
+        if missing:
+            raise ValueError(f"no model configured for roles: {', '.join(missing)}")
+        header = _HEADER.format(version=__version__)
+        assets: list[Asset] = []
+        for spec in AGENTS:
+            model = models[spec.role]
+            if not is_valid_model(model):
+                raise ValueError(f"invalid model {model!r} for role {spec.role!r}")
+            name = f"{NAMESPACE}{spec.role}"
+            front = (
+                "---\n"
+                f"name: {name}\n"
+                f"description: {_yaml_str(spec.description)}\n"
+                f"tools: {', '.join(spec.tools)}\n"
+                f"model: {model}\n"
+                "---\n\n"
+            )
+            body = _template("agents", f"{spec.role}.md")
+            assets.append(Asset(f"agents/{name}.md", front + header + body, "agent"))
+        for name, description in SKILLS.items():
+            front = (
+                "---\n"
+                f"name: {name}\n"
+                f"description: {_yaml_str(description)}\n"
+                "---\n\n"
+            )
+            body = _template("skills", f"{name}.md")
+            assets.append(Asset(f"skills/{name}/SKILL.md", front + header + body, "skill"))
+        return assets
+
+    def detect(self) -> DetectResult:
+        exe = shutil.which("claude")
+        if exe is None:
+            return DetectResult(False, "'claude' executable not found on PATH")
+        try:
+            proc = subprocess.run(
+                [exe, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return DetectResult(False, f"could not run 'claude --version': {exc}")
+        out = (proc.stdout or proc.stderr).strip().splitlines()
+        first = out[0][:200] if out else ""
+        if proc.returncode != 0:
+            return DetectResult(False, f"'claude --version' exited with {proc.returncode}")
+        return DetectResult(True, f"{exe} ({first})")
