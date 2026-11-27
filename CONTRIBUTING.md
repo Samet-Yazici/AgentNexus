@@ -9,7 +9,11 @@ adapters are welcome.
 python -m venv .venv
 . .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest
+pytest                                   # deterministic suite, no network
+
+# Optional: live Claude Code integration tests (uses your account's usage,
+# project-scope installs in temp dirs, verifies global config is untouched)
+AGENTNEXUS_LIVE=1 pytest tests/live -v
 ```
 
 ## Ground rules

@@ -40,3 +40,4 @@ agentnexus = ["templates/**/*.md"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = ["live: real Claude Code integration tests (need AGENTNEXUS_LIVE=1; use account quota)"]

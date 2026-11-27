@@ -67,7 +67,9 @@ def add_runtime_parsers(sub: argparse._SubParsersAction) -> None:
 
     p_hook = sub.add_parser("hook", help="handlers for Claude Code hooks (always exit 0)")
     hsub = p_hook.add_subparsers(dest="hook_command", required=True)
-    hsub.add_parser("subagent-stop", help="import metrics of a finished nexus-* subagent (reads hook JSON on stdin)")
+    hsub.add_parser("post-agent", help="PostToolUse(Agent) handler: import finished nexus-* subagents of the "
+                                       "session (reads hook JSON on stdin)")
+    hsub.add_parser("subagent-stop", help="SubagentStop handler for user-configured hooks (reads hook JSON on stdin)")
 
 
 # --- detect -----------------------------------------------------------------
@@ -266,6 +268,8 @@ def cmd_models(args: argparse.Namespace) -> int:
 
 def cmd_hook(args: argparse.Namespace) -> int:
     """Hook işleyicisi: asla engellemez, asla 0 dışında çıkmaz."""
+    if args.hook_command == "post-agent":
+        return _hook_post_agent()
     try:
         raw = sys.stdin.read(1_000_000)
         data = json.loads(raw) if raw.strip() else {}
@@ -291,6 +295,34 @@ def cmd_hook(args: argparse.Namespace) -> int:
         configured = metrics.configured_models(root, claude_home())
         metrics.import_transcript(root, path, agent_type=agent_type, agent_id=agent_id,
                                   session=data.get("session_id"), configured=configured)
+    except Exception as exc:  # noqa: BLE001 - hook asla oturumu bozmamalı
+        print(f"agentnexus hook: {exc}", file=sys.stderr)
+    return EXIT_OK
+
+
+def _hook_post_agent() -> int:
+    """PostToolUse(Agent): oturumun bitmiş nexus-* alt ajanlarını (iç içe olanlar dahil) içe alır.
+
+    Claude Code 2.1.332'de skill'e özel SubagentStop hook'u kaydediliyor ama
+    tetiklenmiyor (canlı doğrulandı); skill'e özel PostToolUse ise ana oturumda
+    tetikleniyor. Bu yüzden /nexus bu işleyiciyi kullanır.
+    """
+    try:
+        raw = sys.stdin.read(5_000_000)
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict) or data.get("tool_name") != "Agent":
+            return EXIT_OK
+        transcript, cwd = data.get("transcript_path"), data.get("cwd")
+        if not (isinstance(transcript, str) and isinstance(cwd, str)):
+            return EXIT_OK
+        root = find_project_root(Path(cwd))
+        if root is None:
+            return EXIT_OK
+        session_dir = Path(transcript).with_suffix("")
+        if not (session_dir / "subagents").is_dir():
+            return EXIT_OK
+        configured = metrics.configured_models(root, claude_home())
+        metrics.import_session(root, session_dir, configured=configured, only_finished=True)
     except Exception as exc:  # noqa: BLE001 - hook asla oturumu bozmamalı
         print(f"agentnexus hook: {exc}", file=sys.stderr)
     return EXIT_OK

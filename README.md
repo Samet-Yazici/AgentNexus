@@ -8,9 +8,25 @@ and a **per-project memory** — and, since v0.2.0, a **deterministic task
 runtime** that enforces dependencies, file-conflict prevention, quality gates,
 bounded self-healing and session recovery.
 
-> **Status: v0.2.0 (alpha).** The only implemented provider is **Claude Code**.
-> Codex and Gemini CLI are planned; selecting them today returns a clear
-> "not implemented" error instead of doing nothing silently.
+> **Status: v0.2.0 (alpha).** **Claude Code is the primary provider** and the
+> only implemented one; Codex and Gemini CLI wait until the Claude Code
+> integration is stable and verified (selecting them returns a clear "not
+> implemented" error). See [docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md) for the
+> verified capability matrix.
+
+**Install once, use everywhere:**
+
+```bash
+pipx install .            # from a checkout; not on PyPI yet
+agentnexus install        # once, into ~/.claude
+cd any/project && claude  # then: /nexus add OAuth login with tests
+```
+
+`/nexus` detects whether the directory is empty, a new project, an existing
+codebase or an AgentNexus project; asks before creating project memory; scans
+existing code before changing it; and hands the request to a **Fable 5.2
+orchestrator** that delegates to Opus/Sonnet/Haiku specialists, validates their
+work through quality gates and records everything in `.agentnexus/`.
 
 ## What is enforced vs. what is prompted
 
@@ -36,20 +52,25 @@ command is unavailable.
 
 **8 specialist agents** (installed as `nexus-<role>`):
 
-| Agent | Purpose | Tools |
-|-------|---------|-------|
-| `nexus-architect` | design, trade-offs, task breakdown | Read, Grep, Glob, Write, Edit |
-| `nexus-developer` | implement planned tasks with tests | + Bash |
-| `nexus-debugger` | reproduce → root cause → minimal fix | + Bash |
-| `nexus-reviewer` | correctness and quality review (read-only) | Read, Grep, Glob, Bash |
-| `nexus-security` | security audit (read-only) | Read, Grep, Glob, Bash |
-| `nexus-researcher` | evidence-based technical research | Read, Grep, Glob, WebSearch, WebFetch |
-| `nexus-database` | schemas, migrations, queries | + Bash |
-| `nexus-documentation` | docs that match the code | Read, Grep, Glob, Write, Edit |
+**1 orchestrator + 8 specialist agents** (model shown for the default
+`balanced` profile):
 
-**10 skills:** `nexus-brain` (central orchestrator), `nexus-init`,
-`nexus-scan`, `nexus-plan`, `nexus-dev`, `nexus-fix`, `nexus-test`,
-`nexus-audit`, `nexus-continue`, `nexus-status`.
+| Agent | Model | Purpose | Tools |
+|-------|-------|---------|-------|
+| `nexus-orchestrator` | Fable | objectives, strategy, delegation, conflict resolution, final approval — never codes | Agent, Read, Grep, Glob, Bash |
+| `nexus-architect` | Opus | technical lead: design, trade-offs, task breakdown | Read, Grep, Glob, Write, Edit |
+| `nexus-security` | Opus | security audit (read-only by instruction) | Read, Grep, Glob, Bash |
+| `nexus-debugger` | Opus | reproduce → root cause → minimal fix | + Write, Edit, Bash |
+| `nexus-developer` | Sonnet | implement planned tasks with tests | + Write, Edit, Bash |
+| `nexus-reviewer` | Sonnet | correctness and quality review (read-only by instruction) | Read, Grep, Glob, Bash |
+| `nexus-database` | Sonnet | schemas, migrations, queries | + Write, Edit, Bash |
+| `nexus-researcher` | Haiku | locating code, routine research | Read, Grep, Glob, WebSearch, WebFetch |
+| `nexus-documentation` | Haiku | docs, memory upkeep, status reports | Read, Grep, Glob, Write, Edit |
+
+**11 skills:** `nexus` (universal entry point), `nexus-brain` (direct
+hand-over to the orchestrator), `nexus-init`, `nexus-scan`, `nexus-plan`,
+`nexus-dev`, `nexus-fix`, `nexus-test`, `nexus-audit`, `nexus-continue`,
+`nexus-status`.
 
 **Project memory** in `.agentnexus/`:
 
@@ -90,9 +111,11 @@ agentnexus status                    # both scopes, task counts, memory health
 agentnexus doctor                    # environment and integrity checks
 ```
 
-Then, inside Claude Code: `/nexus-brain add OAuth login with tests`, or the
-individual skills `/nexus-scan`, `/nexus-plan`, `/nexus-dev`, `/nexus-test`,
-`/nexus-continue`.
+Then, inside Claude Code: `/nexus add OAuth login with tests` (or describe the
+work in plain language), `/nexus-continue` in a later session, or the
+individual skills `/nexus-scan`, `/nexus-plan`, `/nexus-dev`, `/nexus-test`.
+For a whole session driven by the orchestrator: `claude --agent
+nexus-orchestrator` (spends Fable on every turn — usually not what you want).
 
 ## Commands
 
@@ -103,6 +126,10 @@ individual skills `/nexus-scan`, `/nexus-plan`, `/nexus-dev`, `/nexus-test`,
 | `uninstall [--dry-run]` | Remove unmodified files listed in the manifest. |
 | `status [--json]` | User **and** project installations (agents, skills, missing/modified files), effective scope, memory health. |
 | `doctor [--no-detect] [--json]` | Python, Claude Code, both installation scopes, manifest integrity, config, task store, interrupted tasks. Exit 1 on failure. |
+| `detect [--json]` | Classify a directory: `empty`, `new`, `existing`, `initialized`; report user Claude config that will be preserved. Read-only. |
+| `orchestrator status\|use MODEL` | Configured orchestrator model and mode per scope, quota (unknown), last probes; switch model at a safe task boundary. |
+| `models check [--live]` | Validate configured models; `--live` probes each with a one-turn request and reports the actual runtime model (uses quota). |
+| `hook post-agent\|subagent-stop` | Hook handlers: `post-agent` is used by `/nexus`; `subagent-stop` is for hooks you configure yourself. Always exit 0. |
 | `task …` | Task graph, gates, self-healing and recovery (below). |
 | `metrics summary\|invocation\|import-session` | Local execution metrics (below). |
 
@@ -143,18 +170,29 @@ gate failed, `4` correction limit reached (task failed), `5` tests failed, `6` f
 2. **review** — for significant tasks (priority high/critical or
    `--significant`): the latest review is `approve` by someone other than the
    implementing agent.
-3. **findings** — no open finding at a blocking severity (default: critical).
+3. **approval** — for critical tasks (`approval_priorities`): the latest
+   final-approval verdict is `approve` by the orchestrator or the user, after
+   the last correction. An orchestrator approval stamped with a restricted
+   fallback model (Sonnet or below) is rejected.
+4. **findings** — no open finding at a blocking severity (default: critical).
+
+Set `quality_gates.test_command` (e.g. `["pytest", "-q"]`) so the tests gate
+accepts only that command and `task verify ID` can run it without arguments;
+without it the gate accepts any executed command and says so.
 
 **Self-healing:** each correction is recorded with `task attempt`; when the
-limit is reached (default 3) the task becomes `failed` and its dependants
-`blocked`. Independently, more than *limit* consecutive failing `verify` runs
-also fail the task.
+limit is reached (default 3) and the tests still fail, the task becomes
+`failed` and its dependants (transitively) `blocked`. Runs that merely
+reproduce a failure do not consume the budget, but more than *limit* failing
+runs since the last recorded attempt also fail the task.
 
-**Recovery:** an active task whose session differs from the current one
-(`$AGENTNEXUS_SESSION`, else `$CLAUDE_CODE_SESSION_ID`, or `--session`) or whose
-heartbeat is older than 30 minutes is reported as interrupted. `task recover
---apply` returns it to `pending` keeping its evidence, findings and attempt
-count; completed tasks are never touched.
+**Recovery:** an active task whose heartbeat is older than 30 minutes is
+reported as interrupted. A task active in *another* session
+(`$AGENTNEXUS_SESSION`, else `$CLAUDE_CODE_SESSION_ID`, or `--session`) with a
+fresh heartbeat is listed separately as `active_elsewhere` and is only taken
+over with `--force`. `task recover --apply` returns interrupted tasks to
+`pending` keeping their evidence, findings and attempt count; completed tasks
+are never touched.
 
 Settings in `.agentnexus/config.json` (all optional, validated strictly):
 
@@ -165,7 +203,9 @@ Settings in `.agentnexus/config.json` (all optional, validated strictly):
   "quality_gates": {
     "require_tests": true,
     "review_priorities": ["high", "critical"],
-    "blocking_severities": ["critical"]
+    "blocking_severities": ["critical"],
+    "approval_priorities": ["critical"],
+    "test_command": ["pytest", "-q"]
   },
   "self_healing": { "max_attempts": 3 },
   "recovery": { "stale_after_minutes": 30 }
@@ -200,17 +240,24 @@ values come back as unavailable rather than wrong.
 
 | Role | economy | balanced (default) | maximum |
 |------|---------|--------------------|---------|
+| orchestrator | sonnet | **fable** | fable |
 | architect | sonnet | opus | opus |
 | developer | haiku | sonnet | opus |
-| debugger | sonnet | sonnet | opus |
+| debugger | sonnet | opus | opus |
 | reviewer | haiku | sonnet | opus |
 | security | sonnet | opus | opus |
-| researcher | haiku | sonnet | opus |
+| researcher | haiku | haiku | opus |
 | database | haiku | sonnet | opus |
 | documentation | haiku | haiku | sonnet |
 
+`custom` = `balanced` plus your overrides (at least one required). If Fable is
+unavailable or its usage limit is reached, see the fallback procedure in
+[docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md#fallback-and-recovery-procedure):
+`agentnexus orchestrator use opus` / `use fable`. Remaining quota is **not**
+exposed to AgentNexus by Claude Code and is always reported as unknown.
+
 Values are Claude Code model aliases. Override any role with an alias
-(`haiku`, `sonnet`, `opus`, `inherit`) or a full model id:
+(`haiku`, `sonnet`, `opus`, `fable`, `inherit`) or a full model id:
 
 ```bash
 agentnexus install --profile economy --model security=opus --model developer=claude-sonnet-5-5
@@ -231,6 +278,12 @@ the runtime model only when it can read it from a transcript.
 - Skills do **not** pre-approve any tool (`allowed-tools`), because
   `task verify` runs a command; every command still goes through Claude Code's
   normal permission prompt.
+- `/nexus` registers one skill-scoped hook (`PostToolUse` on the `Agent` tool
+  → `agentnexus hook post-agent`) for the session in which it runs. It only
+  reads transcripts of *finished* `nexus-*` subagents of that session, imports
+  model and token counts into the current project's
+  `.agentnexus/metrics.jsonl`, and always exits 0. No hook is written to any
+  settings file.
 - No network access, no telemetry. `task verify` runs only the command you
   pass, without a shell; it stores the exit code, duration, failing test ids
   and the last 20 output lines.

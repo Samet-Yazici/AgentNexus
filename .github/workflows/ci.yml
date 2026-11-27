@@ -44,6 +44,12 @@ jobs:
           agentnexus task verify T-0001 --project-dir "$tmp/proj" --session ci -- python -c "print('ok')"
           agentnexus task complete T-0001 --project-dir "$tmp/proj" --session ci
           agentnexus metrics summary --project-dir "$tmp/proj"
+          agentnexus detect --project-dir "$tmp/proj" --json | python -c "import json,sys; assert json.load(sys.stdin)['kind']=='initialized'"
+          agentnexus models check --project-dir "$tmp/proj"
+          agentnexus orchestrator status --project-dir "$tmp/proj" --json
+          agentnexus orchestrator use opus --project-dir "$tmp/proj"
+          grep -q "model: opus" "$tmp/proj/.claude/agents/nexus-orchestrator.md"
+          agentnexus orchestrator use fable --project-dir "$tmp/proj"
           agentnexus uninstall --scope project --project-dir "$tmp/proj"
           agentnexus uninstall --claude-dir "$tmp/claude" --project-dir "$tmp/proj"
           test ! -e "$tmp/claude/agentnexus/manifest.json"

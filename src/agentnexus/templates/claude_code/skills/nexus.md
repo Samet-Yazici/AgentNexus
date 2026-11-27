@@ -45,7 +45,7 @@ If the orchestrator cannot run (model unavailable, usage limit reached), do **no
 
 ## 5. Report
 
-Relay the orchestrator's report: completed / failed / blocked tasks, evidence, open findings, next step. Metrics for AgentNexus subagents are imported automatically by this skill's `SubagentStop` hook when the project is initialised; `agentnexus metrics summary` shows them. Report tokens and runtime models only as that command shows them.
+Relay the orchestrator's report: completed / failed / blocked tasks, evidence, open findings, next step. Metrics for finished AgentNexus subagents are imported automatically by this skill's `PostToolUse` hook (on the `Agent` tool) when the project is initialised; `agentnexus metrics summary` shows them. Report tokens and runtime models only as that command shows them.
 
 ## Safety
 

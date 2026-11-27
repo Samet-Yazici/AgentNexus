@@ -217,6 +217,7 @@ def import_session(
     include_all: bool = False,
     configured: dict[str, str] | None = None,
     dry_run: bool = False,
+    only_finished: bool = False,
 ) -> list[dict]:
     """Bir oturumun alt ajan transcript'lerini içe alır (tekrar içe alma yapmaz)."""
     sub = session_dir / "subagents"
@@ -232,12 +233,18 @@ def import_session(
             continue
         meta_path = transcript.with_suffix(".meta.json")
         agent_type = None
+        meta: dict = {}
         if meta_path.is_file():
             try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                agent_type = meta.get("agentType") if isinstance(meta, dict) else None
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta = loaded if isinstance(loaded, dict) else {}
             except json.JSONDecodeError:
-                agent_type = None
+                meta = {}
+            agent_type = meta.get("agentType")
+        if only_finished and meta.get("finished") is not True:
+            # Hâlâ çalışan (ör. arka plan) alt ajanın yarım transcript'i içe
+            # alınırsa tekilleştirme yüzünden eksik sayılar kalıcılaşır.
+            continue
         if not isinstance(agent_type, str):
             agent_type = None
         if not include_all and not (agent_type or "").startswith("nexus-"):

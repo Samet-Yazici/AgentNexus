@@ -232,7 +232,8 @@ def test_entry_skill_frontmatter_has_scoped_hook_and_no_tool_preapproval():
     nexus = next(a.content for a in ClaudeCodeAdapter().render_assets(resolve_models("balanced"))
                  if a.relpath == "skills/nexus/SKILL.md")
     front = nexus.split("\n---\n", 1)[0]
-    assert "hooks:" in front and "SubagentStop:" in front and "agentnexus hook subagent-stop" in front
+    assert "hooks:" in front and "PostToolUse:" in front and 'matcher: "Agent"' in front
+    assert "agentnexus hook post-agent" in front
     assert "allowed-tools" not in front
     assert "disable-model-invocation" not in front  # doğal dille tetiklenebilir
 
@@ -403,3 +404,50 @@ def test_hook_ignores_uninitialized_project(tmp_path, monkeypatch):
     assert _hook(monkeypatch, {"agent_type": "nexus-developer", "agent_transcript_path": str(t),
                                "cwd": str(tmp_path)}) == 0
     assert not (tmp_path / ".agentnexus").exists()
+
+
+# --- PostToolUse(Agent) hook: canlı gözlenen girdi biçimiyle -----------------
+
+def _session_with_subagents(base, cwd, finished=True, agent_type="nexus-orchestrator", agent_id="o1"):
+    session = base / "projects" / "-p" / "sess-1"
+    sub = session / "subagents"
+    sub.mkdir(parents=True, exist_ok=True)
+    _transcript(sub / f"agent-{agent_id}.jsonl", cwd)
+    (sub / f"agent-{agent_id}.meta.json").write_text(json.dumps({"agentType": agent_type, "finished": finished}))
+    transcript_path = session.with_suffix(".jsonl")
+    transcript_path.write_text("")
+    return transcript_path
+
+
+def _post_agent(monkeypatch, payload):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    return main(["hook", "post-agent"])
+
+
+def test_post_agent_hook_imports_finished_nested_subagents(installed, tmp_path, monkeypatch):
+    tp = _session_with_subagents(tmp_path, installed)
+    _session_with_subagents(tmp_path, installed, agent_type="nexus-developer", agent_id="d1")
+    _session_with_subagents(tmp_path, installed, agent_type="nexus-documentation", agent_id="r1", finished=False)
+    payload = {"tool_name": "Agent", "transcript_path": str(tp), "cwd": str(installed), "session_id": "sess-1",
+               "tool_response": {"agentType": "nexus-orchestrator", "resolvedModel": "claude-fable-5-2"}}
+    assert _post_agent(monkeypatch, payload) == 0
+    assert _post_agent(monkeypatch, payload) == 0  # tekrar: kopya yok
+    agents = sorted(e["agent"] for e in load_events(installed)[0] if e["event"] == "agent_invocation")
+    assert agents == ["nexus-developer", "nexus-orchestrator"]  # bitmemiş olan alınmadı
+
+
+@pytest.mark.parametrize("payload", [
+    {"tool_name": "Bash"}, {"tool_name": "Agent"}, {"tool_name": "Agent", "transcript_path": "/nope.jsonl",
+                                                    "cwd": "/"},
+])
+def test_post_agent_hook_ignores_irrelevant_input(installed, monkeypatch, payload):
+    assert _post_agent(monkeypatch, payload) == 0
+    assert not any(e["event"] == "agent_invocation" for e in load_events(installed)[0])
+
+
+def test_post_agent_hook_respects_project_isolation(installed, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    tp = _session_with_subagents(tmp_path, other)  # alt ajanlar başka projede çalıştı
+    assert _post_agent(monkeypatch, {"tool_name": "Agent", "transcript_path": str(tp), "cwd": str(installed)}) == 0
+    assert not any(e["event"] == "agent_invocation" for e in load_events(installed)[0])

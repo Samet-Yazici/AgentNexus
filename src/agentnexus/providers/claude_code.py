@@ -89,10 +89,11 @@ AGENTS: tuple[AgentSpec, ...] = (
 )
 
 SKILLS: dict[str, str] = {
-    "nexus": "AgentNexus universal entry point. Use when the user describes development work to do in "
-    "the current project or directory — build, add, change, fix, test, refactor, continue or resume "
-    "work — or asks to start AgentNexus here. Detects the project type, initialises project memory "
-    "with permission and hands the request to the nexus-orchestrator agent.",
+    "nexus": "AgentNexus entry point — use this FIRST, before editing any file, whenever the user asks "
+    "to build, add, change, fix, test, refactor, continue or resume work in the current project, and "
+    "always when the directory contains .agentnexus/ (an AgentNexus-managed project: its tasks, quality "
+    "gates and memory must be updated through this skill). Detects the project type, initialises project "
+    "memory with permission and hands the request to the nexus-orchestrator agent.",
     "nexus-init": "Initialize AgentNexus project memory (.agentnexus/) in the current repository. "
     "Use when starting AgentNexus in a project for the first time.",
     "nexus-scan": "Scan the current repository and record its architecture, stack and conventions "
@@ -117,16 +118,18 @@ SKILLS: dict[str, str] = {
 
 # Skill'e özgü ek ön bilgi (statik metin). `hooks`: Claude Code skill ön bilgisindeki
 # kapsamlı hook'lar — settings.json'a dokunmaz; skill çağrıldığında oturum için
-# kaydedilir. Komut yalnız nexus-* alt ajanlarının metriklerini içe alır ve her
-# zaman 0 ile çıkar (hiçbir işlemi engellemez).
+# kaydedilir. PostToolUse(Agent) kullanılır: 2.1.332'de skill'e özel SubagentStop
+# kaydediliyor ama tetiklenmiyor (canlı doğrulandı). Komut yalnız bitmiş nexus-*
+# alt ajanlarının metriklerini içe alır ve her zaman 0 ile çıkar.
 SKILL_EXTRA_FRONTMATTER: dict[str, str] = {
     "nexus": (
         'argument-hint: "[what you want to build, change, fix or continue]"\n'
         "hooks:\n"
-        "  SubagentStop:\n"
-        "    - hooks:\n"
+        "  PostToolUse:\n"
+        '    - matcher: "Agent"\n'
+        "      hooks:\n"
         "        - type: command\n"
-        '          command: "agentnexus hook subagent-stop"\n'
+        '          command: "agentnexus hook post-agent"\n'
         "          timeout: 30\n"
     ),
     "nexus-brain": 'argument-hint: "[request]"\n',

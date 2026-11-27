@@ -3,43 +3,60 @@
 Items move to a release only when they are implemented and tested. Nothing on
 this list is available today unless it is marked done.
 
+**Priority rule:** Claude Code is the primary provider. No work on other
+providers starts until the Claude Code integration is stable and verified by
+the live test suite.
+
 ## Done
 
 - **v0.1.0** — installer, 8 agents, 9 skills, project memory, model profiles,
   safe install/uninstall.
-- **v0.2.0 — Intelligence Layer** — task runtime (graph, states, file-conflict
-  prevention), quality gates with executed evidence, bounded self-healing,
-  session recovery, scope-aware `status`/`doctor`, transcript-based metrics,
-  `nexus-brain` orchestrator.
+- **v0.2.0 — Intelligence Layer, Claude Code native**
+  - deterministic task runtime: graph, states, file-conflict prevention,
+    quality gates with executed evidence, bounded self-healing, session
+    recovery;
+  - Fable 5.2 `nexus-orchestrator`, Opus/Sonnet/Haiku hierarchy, `custom`
+    profile, orchestrator approval gate for critical tasks;
+  - universal `/nexus` entry point with project detection and authorised
+    initialisation; one global installation serves every project;
+  - deterministic orchestrator fallback (`orchestrator use opus|sonnet|fable`)
+    at safe task boundaries; quota reported as unknown;
+  - scope-aware `status` / `doctor`; transcript-based metrics with project
+    isolation; skill-scoped metrics hook;
+  - live Claude Code integration tests (opt-in).
 
 ## Next (v0.3.0 candidates)
 
-- **Live integration test of v0.2.0 in a sandbox project** — run `nexus-brain`
-  end to end in Claude Code: parallel batch, a forced test failure with
-  self-healing up to the limit, an interrupted session resumed with
-  `nexus-continue`, and `metrics import-session`. Requires explicit approval
-  for the sandbox project.
-- **Optional hook integration (opt-in, project scope only):** a `SubagentStop`
-  hook that calls `agentnexus metrics import-session` automatically and
-  heartbeats active tasks. Must be explicitly enabled; never written to global
-  configuration.
-- **Scope enforcement after the fact:** compare `git diff` against the declared
-  file scopes inside `task complete` (today the skill does this check).
+- **Stabilise from live runs** — run `tests/live` repeatedly; tighten prompts
+  where agent selection, scope declaration or evidence recording is
+  inconsistent. Track pass rates per test, not single runs.
+- **Usage-limit awareness without settings changes** — investigate whether a
+  future Claude Code interface exposes `rate_limits` outside the status line.
+  Until then quota stays "unknown". An *opt-in* status-line helper that writes
+  the values to a local file could be offered, but only as an explicit user
+  action that edits their own settings.
+- **Scope enforcement after the fact** — compare `git diff` with the declared
+  file scopes inside `task complete` (today the orchestrator checks it).
+- **Reviewer tool restriction** — evaluate `disallowedTools`/permission rules
+  so reviewer/security agents cannot write files, making their conflict
+  exemption deterministic.
 - **Structured findings import** from reviewer/security agent output.
-- `task verify` presets per project (stored test command) so skills do not have
-  to rediscover it.
+- **Per-project test-command discovery** written into
+  `quality_gates.test_command` during the initial scan (with user approval).
 
 ## Later
 
-- **Codex and Gemini CLI providers** — only once their agent/skill formats are
-  verified against real installations. Until then they stay "planned" and
-  selecting them is an error.
-- Per-task token budgets — only if a provider exposes verifiable usage during
+- **Codex and Gemini CLI providers** — only after the above, and only once
+  their agent/skill formats are verified against real installations. Until
+  then they stay "planned" and selecting them is an error.
+- Per-task token budgets — only if a supported interface exposes usage during
   execution.
 - A read-only HTML/TUI view of the task graph and metrics.
 
 ## Will not do
 
-- Fake provider adapters, estimated token counts, or claims about the runtime
-  model that cannot be verified.
-- Editing global Claude Code configuration or permission settings.
+- Fake provider adapters, estimated token or quota numbers, or claims about
+  the runtime model that were not read from Claude Code output.
+- Editing global Claude Code configuration, permission settings or hooks in
+  settings files.
+- Automatic model switching that Claude Code does not support.

@@ -47,6 +47,21 @@ built to be conservative:
   subagent transcripts for the session you name and stores only model names,
   token counts and timestamps — never message content. It is never run
   automatically.
+- **Hook.** The `/nexus` skill declares one skill-scoped `PostToolUse` hook
+  on the `Agent` tool (`agentnexus hook post-agent`). Claude Code registers it
+  only for the session in which `/nexus` is used; it is never written to a
+  settings file. It reads the session's transcript path from the hook input,
+  imports only *finished* `nexus-*` subagents in an initialised project whose
+  root contains the transcripts' working directory, stores only model names,
+  token counts and timestamps, and always exits 0 (it cannot block Claude
+  Code).
+- **Live model probes.** `agentnexus models check --live` and
+  `agentnexus orchestrator use … --live-check` run `claude -p` with a fixed
+  one-word prompt in an empty temporary directory, without session
+  persistence. They use your account's usage and never run unless asked.
+- **Project isolation.** Each project's memory lives in its own `.agentnexus/`.
+  Project discovery never treats your home directory as a project root, and
+  metrics from a session that worked in another directory are not imported.
 - **No permission changes.** AgentNexus never edits Claude Code permission
   settings and never uses `--dangerously-skip-permissions`.
 - **Prompt-injection posture.** Agent and skill instructions tell the model to
