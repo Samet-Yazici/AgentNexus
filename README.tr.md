@@ -137,6 +137,8 @@ agentnexus uninstall
 | `models check [--live]` | Yapılandırılan modelleri doğrular; `--live` her modeli tek turluk istekle yoklar ve gerçek çalışma modelini raporlar (kullanım harcar). |
 | `hook …` | Claude Code hook'larının çağırdığı işleyiciler: `post-agent`, `stop-failure` (gözlem; her zaman 0), `guard-bash`, `guard-write` (2 ile çıkarsa araç çağrısı engellenir). |
 | `agents-json` | Ajan tanımlarını `claude --agents '…'` için yazdırır (koruyucu hook'lar `claude -p`'de de etkin kalır). |
+| `config show\|test-command` | Ayarları gösterir; `task verify`'ın çalıştırabileceği tek komutu sabitler: `agentnexus config test-command -- pytest -q`. |
+| `memory append NOT --text …` | `progress`, `decisions` ya da `test-results` notuna kilitli, atomik, tarihli ekleme. |
 | `task …` | Görev grafiği, kalite kapıları, kendini onarma ve kurtarma (aşağıda). |
 | `metrics summary\|invocation\|import-session` | Yerel yürütme metrikleri (aşağıda). |
 
@@ -164,7 +166,8 @@ agentnexus task recover [--apply]         # kesintiye uğramış görevleri bul 
 ```
 
 Diğer alt komutlar: `list`, `show`, `move`, `heartbeat`, `depends`, `gates`,
-`verify-approval`, `fail`, `reopen`. Okuma komutları `--json` kabul eder. `task verify`'da
+`verify-approval`, `packet` (salt-okunur inceleyiciler için inceleme paketi),
+`fail`, `reopen`. Aktif bir görevi yalnız onu başlatan oturum değiştirebilir. Okuma komutları `--json` kabul eder. `task verify`'da
 seçenekler `--`'den önce gelir; `--`'den sonrası test komutudur.
 
 Durumlar: `pending`, `running`, `blocked`, `reviewing`, `testing`,
@@ -174,12 +177,19 @@ başarısız), `5` testler başarısız, `6` dosya kapsamı çakışması.
 
 **Kalite kapıları** (`task complete` için hepsi geçmeli):
 
-1. **tests** — en son test kanıtı `agentnexus task verify` tarafından
-   *koşturulmuş*, 0 ile çıkmış ve son düzeltme denemesinden yeni olmalı.
-   Varsayılan olarak developer/debugger/database ve atanmamış görevlerde zorunlu.
+Kanıt, üretildiği koda bağlıdır: her görevin bir **tur** sayacı vardır; her
+başlatmada (`reopen`/`recover` sonrası dahil), düzeltme denemesinde ve
+değişiklik isteğinde ilerler. Her test koşusu, inceleme ve onay, görevin
+bildirdiği dosyaların **içerik parmak izini** saklar. Önceki turun kanıtı ya da
+dosyalar son değişmeden önce alınmış kanıt sayılmaz.
+
+1. **tests** — güncel turun en son koşusu `agentnexus task verify` tarafından
+   *koşturulmuş*, 0 ile çıkmış, son düzeltmeden sonra başlamış olmalı ve görevin
+   dosyaları o zamandan beri değişmemiş olmalı. Varsayılan olarak
+   developer/debugger/database ve atanmamış görevlerde zorunlu.
 2. **review** — önemli görevlerde (öncelik high/critical ya da
-   `--significant`) en son inceleme, uygulayıcı ajandan farklı birinin `approve`
-   kararı olmalı.
+   `--significant`) güncel turda uygulayıcıdan farklı bir inceleyicinin `approve`
+   kararı olmalı; değişiklik isteyen inceleyici yeniden onaylamalıdır.
 3. **approval** — kritik görevlerde (`approval_priorities`) son düzeltmeden
    sonraki son karar `approve` olmalı ve ya orkestratörden gelmeli — AgentNexus
    onay komutunu orkestratörün Fable ya da Opus modeliyle verdiğini **Claude
@@ -189,10 +199,12 @@ başarısız), `5` testler başarısız, `6` dosya kapsamı çakışması.
 4. **findings** — engelleyici önem derecesinde (varsayılan: critical) açık bulgu
    kalmamalı.
 
-`quality_gates.test_command` (ör. `["pytest", "-q"]`) ayarlayın: test kapısı
-yalnız o komutu kabul eder, `task verify ID` onu argümansız çalıştırır ve
-**başka komutu reddeder**. Ayarlanmazsa kapı koşturulmuş her komutu kabul eder
-ve bunu açıkça yazar.
+**Test komutunu sabitleyin** (`agentnexus config test-command -- pytest -q`
+ya da onayınızla `/nexus` yapar): test kapısı yalnız o komutu kabul eder,
+`task verify ID` onu argümansız çalıştırır ve **başka komutu reddeder**.
+Sabitlenmezse kapı 0 ile çıkan koşturulmuş bir komutu kabul eder (turun son
+başarısız koşusuyla aynı komut olmalıdır) ve komutun denetlenmediğini yazar;
+`agentnexus doctor` bu konuda uyarır.
 
 **Kendini onarma:** her düzeltme `task attempt` ile kaydedilir; sınır dolunca
 (varsayılan 3) görev `failed`, ona bağlı görevler (kademeli olarak) `blocked`

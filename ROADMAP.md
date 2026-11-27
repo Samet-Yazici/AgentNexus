@@ -24,9 +24,35 @@ the live test suite.
   - scope-aware `status` / `doctor`; transcript-based metrics with project
     isolation; skill-scoped metrics hook;
   - live Claude Code integration tests (opt-in).
+- **v0.2.1 — Stability and security** — verified approvals, evidence bound to
+  code (rounds + fingerprints), tool-restricted review agents and guard hooks,
+  session ownership, resumable installs, hardened metrics, cross-platform
+  fixes and CI matrix (defined, not yet run), two independent reviews with all
+  confirmed critical/high findings fixed.
+
+## Release blockers (before any public release)
+
+1. Run the CI matrix at least once (needs a push) and fix what Linux/Windows
+   reveal; until then only macOS arm64 is verified.
+2. Run the extended live scenarios and the real user-scope installation test
+   (both need the owner's approval: account usage / global configuration).
+3. Verify that guard hooks in **user-level** agent files run without a trust
+   step (only `--agents` and project files have been tested).
 
 ## Next (v0.3.0 candidates)
 
+- **Consolidate the agent team** to orchestrator, developer, reviewer,
+  researcher and debugger, with architect and security optional and `database`
+  folded into developer (see ARCHITECTURE.md → Agent team review). No QA agent.
+- **Claim tokens per task** so agents inside one Claude Code session can be
+  told apart (today they share the session id).
+- **Confine writers' Bash to the task scope** — only possible with Claude
+  Code's sandbox; document a recommended sandbox configuration and detect
+  whether it is on.
+- **Stronger user approval** — a channel an agent cannot drive (e.g. a
+  one-time code shown only on the controlling terminal).
+- **Weakened-test detection** in the tests gate (deleted tests, added skips)
+  and a "failed before, passes after with the same command" rule for bug fixes.
 - **Stabilise from live runs** — run `tests/live` repeatedly; tighten prompts
   where agent selection, scope declaration or evidence recording is
   inconsistent. Track pass rates per test, not single runs.
@@ -36,13 +62,11 @@ the live test suite.
   the values to a local file could be offered, but only as an explicit user
   action that edits their own settings.
 - **Scope enforcement after the fact** — compare `git diff` with the declared
-  file scopes inside `task complete` (today the orchestrator checks it).
-- **Reviewer tool restriction** — evaluate `disallowedTools`/permission rules
-  so reviewer/security agents cannot write files, making their conflict
-  exemption deterministic.
+  file scopes inside `task complete` (today the orchestrator checks it; the
+  write guard covers only the Write/Edit tools).
 - **Structured findings import** from reviewer/security agent output.
-- **Per-project test-command discovery** written into
-  `quality_gates.test_command` during the initial scan (with user approval).
+- Windows: verify hook execution under PowerShell and Git Bash, interactive
+  approval under mintty, and file locking under WSL2/DrvFs.
 
 ## Later
 

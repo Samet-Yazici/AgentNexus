@@ -57,24 +57,39 @@ Tested on 2.1.332 with throw-away agents before relying on any of it:
 
 What the guards do (`src/agentnexus/guards.py`):
 
-- **Orchestrator Bash — allowlist.** `agentnexus …`, read-only git
-  (`status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`, `blame`,
-  `describe`, `branch --show-current`), `ls`, `cat`, `head`, `tail`, `wc`,
-  `grep`, `which`, `echo`, `cd`, `pwd`, `date`, `stat`. No redirection to
-  files, no command substitution, no subshells, no environment assignments.
-  Unparseable input is blocked (fail closed).
+- **Orchestrator Bash — allowlist.** Orchestration subcommands of
+  `agentnexus` for its own project only (`task …` except `approve`, `memory
+  append`, `status`, `doctor`, `detect`, `metrics summary`, `orchestrator
+  status`, `models check` without `--live`), never with a command after `--`;
+  read-only git (`status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`,
+  `blame`, `describe`, `branch --show-current`; no `--ext-diff`/`--textconv`);
+  `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `which`, `echo`, `pwd`, `date`,
+  `stat`. No `cd`, no redirection to files, no command substitution, no
+  subshells, no `$'…'` quoting, no environment assignments. Shell comments are
+  not honoured (bash and the parser disagree on `#`). Unparseable input is
+  blocked (fail closed).
 - **Writing agents' Bash — denylist.** Publishing, history rewriting,
   discarding work, deleting outside the task, `sudo`, download-to-shell, and any
   write to `.agentnexus` state files or `.claude/` configuration. This is
   defence in depth, **not a sandbox**: `python -c …` can still do anything.
-- **Write/Edit targets.** Must be inside the project; never
-  `.agentnexus/tasks.json|config.json|metrics.jsonl|tasks.lock` or
-  `.claude/**`; `CLAUDE.md` only when a task lists it explicitly; and — while
-  tasks are running — inside the union of their declared file scopes.
+- **Write/Edit targets.** Must be inside the project; never `.agentnexus/`
+  state (`tasks.json`, `config.json`, `metrics.jsonl`, locks, review packets,
+  the generated board), `.claude/**` or `.git/**` — compared case- and
+  Unicode-insensitively, and enforced even when the session's working
+  directory is above the project; `CLAUDE.md` only when a task lists it
+  explicitly; and — while tasks are running — inside the declared file scopes
+  of the running tasks of that session.
 
 `agentnexus task verify` is the one `agentnexus` command that runs another
 program. When `quality_gates.test_command` is set it runs **only** that
-command; setting it is recommended for every project.
+command. `/nexus` asks you to confirm the project's test command and pins it
+(`agentnexus config test-command -- <command>`); agents cannot pin or change
+it, and the orchestrator can never pass its own command.
+
+Both guards were re-tested live after an independent security review found
+bypasses in the first version (a `#` comment trick, `verify -- sh -c …`, a
+side project via `--project-dir`, `.AGENTNEXUS/…` spellings, `.git/hooks`):
+all are blocked in v0.2.1.
 
 ## Critical approvals: configured vs. verified model
 
@@ -91,6 +106,13 @@ approval. Each approval record in `tasks.json` contains:
 | `issuer_agent_type` | `nexus-orchestrator`, `main-session`, or whichever agent actually issued it |
 | `verification_source`, `verified_at` | `claude-code-transcript` / `interactive-tty`, and when |
 
+Verification binds each record to exactly one tool call: the command must
+start with `agentnexus`, name the task as its positional argument, have been
+issued in this project shortly before the record, and not already have been
+used to verify another record — so one genuine approval cannot be "replayed"
+to validate a later one, and an `echo`-ed or summarised command is not an
+approval. The matched call id is stored as `issuer_tool_use_id`.
+
 The gate passes only if the runtime model was verified, belongs to the Fable or
 Opus family, and the issuer was the orchestrator (or the main session). An
 approval that cannot be verified — no session id, transcripts not persisted,
@@ -100,9 +122,10 @@ opt-out and the gate result then says "runtime model NOT verified".
 
 **Your own approval** is the safe alternative: run `agentnexus task approve
 <ID>` in a normal terminal. It shows the task, its evidence and gate status,
-and records the approval only after you type the task id. It refuses to run
-without a TTY or inside a Claude Code session, so an agent cannot approve on
-your behalf through the CLI. (`agentnexus task review --reviewer user` is
+and records the approval only after you type the task id (and only if the
+task did not change while you were reading). It refuses to run without a TTY,
+inside a Claude Code session, or when Claude Code is an ancestor process, and
+the guard hooks deny it to agents. (`agentnexus task review --reviewer user` is
 rejected.)
 
 Limits of this verification: it reads Claude Code's transcript files, whose

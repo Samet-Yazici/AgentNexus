@@ -135,6 +135,8 @@ nexus-orchestrator` (spends Fable on every turn — usually not what you want).
 | `models check [--live]` | Validate configured models; `--live` probes each with a one-turn request and reports the actual runtime model (uses quota). |
 | `hook …` | Handlers called by Claude Code hooks: `post-agent`, `stop-failure` (observe, always exit 0); `guard-bash`, `guard-write` (exit 2 blocks a tool call). |
 | `agents-json` | Print the agent definitions for `claude --agents '…'` (keeps guard hooks active in `claude -p`). |
+| `config show\|test-command` | Show settings; pin the only command `task verify` may run: `agentnexus config test-command -- pytest -q`. |
+| `memory append NOTE --text …` | Locked, atomic dated append to `progress`, `decisions` or `test-results`. |
 | `task …` | Task graph, gates, self-healing and recovery (below). |
 | `metrics summary\|invocation\|import-session` | Local execution metrics (below). |
 
@@ -162,7 +164,8 @@ agentnexus task recover [--apply]         # detect / recover interrupted tasks
 ```
 
 Other subcommands: `list`, `show`, `move`, `heartbeat`, `depends`, `gates`,
-`verify-approval`, `fail`, `reopen`. All read commands accept `--json`. Put options before `--`
+`verify-approval`, `packet` (review bundle for read-only reviewers), `fail`,
+`reopen`. An active task can only be changed by the session that started it. All read commands accept `--json`. Put options before `--`
 in `task verify`; everything after `--` is the test command.
 
 States: `pending`, `running`, `blocked`, `reviewing`, `testing`, `completed`,
@@ -171,12 +174,20 @@ gate failed, `4` correction limit reached (task failed), `5` tests failed, `6` f
 
 **Quality gates** (all must pass for `task complete`):
 
-1. **tests** — the latest test evidence was *executed by* `agentnexus task
-   verify`, exited 0, and is newer than the last correction attempt. Required
-   by default for developer/debugger/database and unassigned tasks.
+Evidence is tied to the code it was produced for: each task has a **round**
+that advances on every start (including after `reopen`/`recover`), correction
+attempt and requested change, and each test run, review and approval stores a
+**content fingerprint** of the task's declared files. Evidence from an earlier
+round, or taken before those files last changed, does not count.
+
+1. **tests** — the latest run of the current round was *executed by*
+   `agentnexus task verify`, exited 0, started after the last correction, and
+   the task's files are unchanged since. Required by default for
+   developer/debugger/database and unassigned tasks.
 2. **review** — for significant tasks (priority high/critical or
-   `--significant`): the latest review is `approve` by someone other than the
-   implementing agent.
+   `--significant`): an `approve` in the current round by a reviewer other than
+   the implementing agent; a reviewer who requested changes must approve
+   again.
 3. **approval** — for critical tasks (`approval_priorities`): the latest
    final-approval verdict, after the last correction, is `approve` by either
    the orchestrator — and AgentNexus **verified from the Claude Code session
@@ -186,10 +197,12 @@ gate failed, `4` correction limit reached (task failed), `5` tests failed, `6` f
    fails with an explanation.
 4. **findings** — no open finding at a blocking severity (default: critical).
 
-Set `quality_gates.test_command` (e.g. `["pytest", "-q"]`): the tests gate then
-accepts only that command, `task verify ID` runs it without arguments and
-**refuses any other command**. Without it the gate accepts any executed command
-and says so.
+**Pin the test command** (`agentnexus config test-command -- pytest -q`, or
+let `/nexus` do it after you confirm): the tests gate then accepts only that
+command, `task verify ID` runs it without arguments and **refuses any other
+command**. Without a pinned command the gate accepts an executed command that
+exits 0 (it must be the same command as the round's last failing run) and says
+that the command was not checked; `agentnexus doctor` warns about it.
 
 **Self-healing:** each correction is recorded with `task attempt`; when the
 limit is reached (default 3) and the tests still fail, the task becomes

@@ -65,7 +65,8 @@ agentnexus/
 ├── detect.py           project classification and root discovery (read-only)
 ├── models.py           static model validation, live `claude -p` probes, quota = unknown
 ├── guards.py           PreToolUse guard rules: orchestrator Bash allowlist, writer denylist, write targets
-├── approvals.py        verifies which model/agent issued an orchestrator approval (from transcripts)
+├── approvals.py        verifies which model/agent issued a review/approval record (from transcripts)
+├── fingerprint.py      content digest of a task's declared files (is the evidence still about this code?)
 ├── tasks.py            task model, Board (rules), TaskStore (lock + atomic I/O)
 ├── gates.py            quality gates (pure functions)
 ├── verify.py           runs the verification command, parses failing tests
@@ -138,13 +139,15 @@ Manifest entries that are no longer rendered are removed if unmodified
 (`remove-stale`) and preserved otherwise. Writes are atomic
 (`tempfile` + `os.replace`). Re-running install is idempotent.
 
-**Interrupted installs.** The manifest is rewritten after every file write or
-removal, so disk and manifest differ by at most one file if the process dies.
-Two rules let the next `install` finish the job instead of misreading that
-file: a file that is not in the manifest but is byte-identical to what would be
-written is adopted (`unchanged`, "identical file adopted"); a file whose hash
-differs from the manifest but equals the new content is treated as already
-updated rather than "modified by user".
+**Interrupted installs.** Before each file is written, the manifest is saved
+with that path in a `pending` journal; after the write the path moves to
+`files`. If the process dies in between, the next `install` sees a file that is
+journalled as pending and byte-identical to what it would write, and adopts it
+("interrupted write adopted"); a file whose hash differs from the manifest but
+equals the new content is treated as already updated rather than "modified by
+user". A pre-existing file that merely happens to be identical but was never
+journalled is still a conflict and is never adopted — so uninstall can never
+delete a file AgentNexus did not write.
 
 ### Uninstallation algorithm
 
@@ -254,10 +257,25 @@ project". Two scopes overlap when one is a path prefix of the other.
 
 | Gate | Passes when |
 |---|---|
-| tests | not required, **or** the latest test evidence has `source: executed`, `exit_code: 0`, *started* after the last correction attempt, and — if `test_command` is configured — used exactly that command |
-| review | not significant, **or** the latest review by `reviewer`/`security`/`user` is `approve`, is newer than the last correction, and the reviewer differs from the task's agent |
-| approval | not critical (`approval_priorities`), **or** the latest verdict by `orchestrator`/`user` is `approve`, newer than the last correction, and either (a) orchestrator: `verified_runtime_model` is set, is Fable/Opus family, and `issuer_agent_type` is `nexus-orchestrator` or `main-session`; or (b) user: recorded by `task approve` in an interactive terminal. With `require_verified_approval: false` the configured model is accepted and the result says "NOT verified". |
+| tests | not required, **or** the run of the **current round** that *started last* has `source: executed`, `exit_code: 0`, started after the last correction attempt, used the pinned `test_command` (or, when none is pinned, the same command as the last failing run of the round), and the task's files have the same content fingerprint as when it ran |
+| review | not significant, **or** no reviewer's last word (in any round) is `changes-requested`, and the current round has an `approve` by `reviewer`/`security`/`user` that is newer than the last correction, was not written by the implementing agent (per transcript, when available), and whose fingerprint still matches |
+| approval | not critical (`approval_priorities`), **or** the current round's latest verdict by `orchestrator`/`user` is `approve`, newer than the last correction, fingerprint unchanged, and either (a) orchestrator: `verified_runtime_model` is set, is Fable/Opus family, and `issuer_agent_type` is `nexus-orchestrator` or `main-session`; or (b) user: recorded by `task approve` in an interactive terminal. With `require_verified_approval: false` the configured model is accepted and the result says "NOT verified". |
 | findings | no open finding whose severity is in `blocking_severities` |
+
+**Rounds (`epoch`).** Every task has a round counter. `start` (including after
+`reopen` or `recover`), every `attempt` and every `changes-requested` verdict
+begin a new round; each evidence entry is stamped with the round it belongs to
+and the gates look only at the current one. Evidence therefore cannot be
+carried across a restart, a correction or a requested change.
+
+**Content fingerprint.** `fingerprint.scope_fingerprint` hashes the files in
+the task's declared scope (ignoring caches, dependency directories,
+`.agentnexus`, `.claude`, `.git`). `task verify` stores it after the run,
+`task review`/`task approve` store it when the verdict is recorded, and
+`task complete` recomputes it: if the files changed since, that evidence does
+not count — whether or not anyone recorded an attempt. If the scope is the
+whole project and exceeds 5,000 files or 200 MB, no fingerprint is taken and
+only the round/time rules apply.
 
 Tests are required for developer, debugger, database and unassigned tasks
 unless `require_tests` is false or the task says otherwise. A task is
@@ -293,6 +311,21 @@ a failing run started after the last attempt and the attempts are exhausted
 more than `max_attempts` runs failed since the last recorded attempt, so the
 loop stays bounded even if no attempt is recorded. Timestamps keep
 microseconds so a run and a correction in the same second are ordered.
+
+### Ownership and liveness
+
+An active task belongs to the session that started it. `verify`, `attempt`,
+`complete`, `heartbeat`, `scope` and `move` from a different session are
+refused (`OwnershipError`); `heartbeat` never transfers ownership. A caller
+with no session id (your own terminal) is not restricted. All agents inside
+one Claude Code session share its id, so the CLI cannot tell them apart —
+duplicate work *within* a session is prevented only by the orchestrator
+calling `start` once per task.
+
+Every CLI write on an active task refreshes its heartbeat, `task verify`
+refreshes it before the (possibly long) run, and the guard hooks refresh the
+heartbeat of the calling session's tasks at most every five minutes. Agents
+without Bash therefore do not have to send heartbeats themselves.
 
 ### Recovery
 
@@ -362,11 +395,22 @@ exposed to AgentNexus and is reported as unknown.
 `guards.py` holds pure functions; `cli_runtime._hook_guard_*` adapt them to the
 hook contract (JSON on stdin, exit 2 + stderr blocks). The orchestrator guard
 fails closed on unparseable input; the writer guards fail open on internal
-errors but still apply the state-file and outside-project rules when the task
-store is unreadable. `guard-write` derives the allowed set from the union of
-the write scopes of all active tasks (the hook input does not say which task
-an agent serves), so it stops writes outside *every* running task's scope, not
-cross-writes between two running tasks. `agentnexus agents-json` emits the
+errors but still apply the state-file, `.claude/`, `.git/` and outside-project
+rules when the task store is unreadable or the project root is unknown (those
+rules are evaluated on the path alone, case- and Unicode-insensitively).
+
+The orchestrator may call only orchestration subcommands of `agentnexus`
+(`task …` except `approve`, `memory append`, `status`, `doctor`, `detect`,
+`metrics summary|invocation`, `orchestrator status`, `models check` without
+`--live`), only for its own project, and never with a command after `--`: it
+runs tests with `agentnexus task verify <ID>` (the pinned command) or leaves
+them to the implementing agent.
+
+`guard-write` does not know which task an agent serves, but the hook input
+names the session: the allowed set is the union of the write scopes of the
+active tasks **of that session** (falling back to all active tasks when none
+match). It therefore stops writes outside the session's running tasks, not
+cross-writes between two tasks of the same session. `agentnexus agents-json` emits the
 same definitions for `claude --agents`.
 
 The table of which Claude Code mechanisms were found to enforce anything is in
@@ -384,6 +428,47 @@ uninitialised projects, de-duplicates by agent id, and imports a transcript
 only if every working directory recorded in it lies inside the project root.
 Nested subagents (orchestrator → specialists) are in the same directory and
 are imported too. It always exits 0.
+
+### Project commands for agents without tools
+
+- `agentnexus memory append progress|decisions|test-results --text …` — a
+  locked, atomic append with a UTC heading. The orchestrator (no Write tool)
+  uses it instead of spawning an agent to add three lines.
+- `agentnexus task packet <ID>` — writes `.agentnexus/reviews/<ID>.md` with the
+  changed files (`git status`), the diff against HEAD (external diff drivers,
+  textconv and fsmonitor disabled), the round's test evidence, open findings
+  and the scope fingerprint. Read-only reviewers read that file, so diffs do
+  not have to pass through the orchestrator's context.
+- `agentnexus config test-command -- <cmd>` — pins the only command
+  `task verify` may run. Reserved for the user and the `/nexus` entry skill;
+  the guards deny it to agents. Every change is logged as a `config_changed`
+  metrics event.
+
+## Agent team review (v0.2.1)
+
+Reviewed against the tool lists and gates rather than the role names:
+
+| Observation | Consequence |
+|---|---|
+| developer, debugger and database are identical to the CLI (same tools, same guards, same test requirement) | They differ only in prompt and model tier. `database` adds little that a scoped developer task cannot do. |
+| reviewer and security are identical to the CLI (same tools, interchangeable in the review gate) | Kept separate because their prompts look for different things and the security agent runs on the stronger tier. |
+| documentation doubled as "memory scribe" because the orchestrator cannot write | Replaced by `agentnexus memory append`; documentation is now only for real documentation tasks. |
+| architect overlaps the orchestrator's planning step | Useful only for cross-module design; optional. |
+
+**Test Engineer / QA agent: not justified.** Running tests is already
+deterministic (`task verify`), writing them belongs to the implementer, judging
+them to the reviewer. The real weakness was that the implementer chose and ran
+its own test command; that is closed in code (pinned command, same-command
+rule, fingerprint), not by another agent. When independent tests are wanted,
+the task graph already expresses it: "T-a: write acceptance tests
+(`--files tests/…`)" → "T-b: implement (`--depends T-a`, `--files src/…`)";
+the write guard keeps the implementer out of the tests.
+
+**Recommendation — smallest effective team:** orchestrator, developer,
+reviewer, researcher (4), plus debugger as the fifth for its stronger model and
+the attempt loop; architect and security optional; fold `database` into
+developer. v0.2.1 keeps all nine agents installed to avoid changing behaviour
+in a stabilisation release; the consolidation is a v0.3.0 item.
 
 ## Status and doctor
 
@@ -430,6 +515,14 @@ detail, so the importer is tolerant and the limitation is documented.
   project-level agent files; user-level agent files not yet verified.
 - The writer Bash guard is a denylist and `guard-write` covers only the
   Write/Edit tools: a writing agent's Bash is not confined to its task's files.
+- Review and finding records are *reported* by whoever calls the CLI; the
+  transcript check only rejects a review written by the implementing agent, and
+  only when the transcript is available.
+- The interactive user approval can be forged by a process that detaches
+  itself from the Claude Code process tree and drives a pseudo-terminal; the
+  guards deny the obvious routes but this is not a cryptographic boundary.
+- Agents inside one Claude Code session share a session id; the CLI cannot
+  prevent two of them from working on the same task if both are told to.
 - Approval verification relies on transcript files that a local process could
   forge; it is not cryptographic.
 - Fable's usage limit cannot be detected in advance or switched automatically;

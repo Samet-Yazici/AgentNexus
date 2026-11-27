@@ -105,6 +105,7 @@ def memory_health(project_dir: Path, stale_after: timedelta | None = None, sessi
         "files": {name: (root / "memory" / name).is_file() for name in MEMORY_FILES},
         "config_error": None,
         "settings_error": None,
+        "test_command": None,
         "tasks_file": False,
         "tasks_error": None,
         "task_counts": {},
@@ -134,6 +135,8 @@ def memory_health(project_dir: Path, stale_after: timedelta | None = None, sessi
     except ConfigError as exc:
         health["settings_error"] = str(exc)
         settings = None
+    if settings:
+        health["test_command"] = settings["quality_gates"]["test_command"]
     store = TaskStore(project_dir)
     try:
         health["tasks_file"] = store.exists()
@@ -204,6 +207,13 @@ def _memory_checks(project_dir: Path, health: dict) -> list[Check]:
     missing = [n for n, ok in health["files"].items() if not ok]
     if missing:
         checks.append(Check(WARN, "memory-files", "missing: " + ", ".join(missing)))
+    if not health["settings_error"]:
+        if health["test_command"]:
+            checks.append(Check(OK, "test-command", "pinned: " + " ".join(health["test_command"])))
+        else:
+            checks.append(Check(WARN, "test-command",
+                                "not pinned: the tests gate accepts any executed command that exits 0. Pin it "
+                                "with 'agentnexus config test-command -- <command>'"))
     if health["tasks_error"]:
         checks.append(Check(FAIL, "task-store", health["tasks_error"]))
     elif health["tasks_file"]:

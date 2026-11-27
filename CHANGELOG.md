@@ -1,5 +1,112 @@
 # Changelog
 
+## 0.2.1 — unreleased — Stability, security and release preparation
+
+No new providers and no new agents. This release fixes defects found by a
+baseline audit, two independent reviews (security; architecture/concurrency)
+and live experiments against Claude Code 2.1.332.
+
+### Security and integrity
+
+- **Approvals are verified, not assumed.** A critical approval by the
+  orchestrator counts only when the Claude Code session transcript shows which
+  model and agent issued the approving command; each record stores configured
+  model, verified runtime model, verification source and time, issuer agent
+  type and tool-call id, and task id. Unverified approvals fail the gate with
+  an explanation. Each tool call verifies at most one record (no replay); the
+  command is parsed positionally and must start with `agentnexus`.
+- **User approval is interactive only:** `agentnexus task approve` (TTY,
+  outside Claude Code, no Claude Code ancestor process, task id typed, cancelled
+  if the task changes meanwhile). `task review --reviewer user` is rejected.
+- **Evidence is bound to the code.** Tasks have rounds (`epoch`) and every test
+  run, review and approval stores a content fingerprint of the task's declared
+  files; evidence from an earlier round or older than the files does not count.
+- **Review agents are read-only by tool restriction:** `nexus-reviewer` and
+  `nexus-security` no longer have Bash (a `Bash(pattern)` entry in `tools` was
+  found not to restrict anything, and `permissionMode` is overridden by the
+  parent session).
+- **Guard hooks** (`PreToolUse` in agent frontmatter): Bash allowlist for the
+  orchestrator (own project, orchestration subcommands, read-only commands),
+  destructive-command denylist for writing agents, and Write/Edit target
+  checks (`.agentnexus` state, `.claude/`, `.git/`, outside-project, declared
+  scope of the session's running tasks). `agentnexus agents-json` exports the
+  same definitions for `claude --agents`.
+- `task verify` refuses any command other than a pinned
+  `quality_gates.test_command`; new `agentnexus config test-command`; without a
+  pin, the passing run must use the failing run's command.
+- Review gate: reviews only while the task is active; a reviewer who requested
+  changes must approve again; a review record written by the implementing agent
+  is rejected when the transcript shows it.
+- Session ownership: an active task can be changed only by its session;
+  `heartbeat` no longer transfers ownership; a live task of another session (or
+  any live task, for a caller without a session) is taken over only with
+  `--force`.
+- A task that exhausted its correction budget can be reopened only by the user;
+  a passing run no longer resets the failing-run bound.
+- Scope globs that would silently mean "whole project" (`*.md`) are rejected.
+- Secrets are masked in stored test output; the test command runs in its own
+  process group and the whole tree is killed on timeout.
+
+### Fixed
+
+- Specialist agent prompts still tracked tasks in `tasks.md` and ignored the
+  task runtime (v0.2.0 updated the skills only).
+- An interrupted install left files that the next install treated as
+  conflicts; installs now journal each write (`pending`) and resume cleanly.
+  Pre-existing identical files are never adopted.
+- Concurrent metrics hooks could record the same subagent twice (now locked);
+  unfinished subagents are skipped or imported as `partial`.
+- Running tasks appeared "interrupted" after 30 minutes without an explicit
+  heartbeat; every CLI write and the guard hooks now refresh it.
+- Hook input was read in the console code page (broke non-ASCII paths on
+  Windows); `--json` output could contain invalid escapes on non-UTF-8 consoles.
+- `--project-dir` now defaults to the nearest AgentNexus project above the
+  current directory; blocking cascades are unchanged.
+- Prompt dead ends: the scan was delegated to an agent that cannot write, the
+  restricted-mode banner suggested a rejected command, out-of-scope findings
+  were recorded below the blocking severity.
+
+### Added
+
+- `agentnexus task approve | verify-approval | scope | packet`,
+  `agentnexus orchestrator fallback | restore`, `agentnexus config show |
+  test-command`, `agentnexus memory append`, `agentnexus agents-json`,
+  `agentnexus hook guard-bash | guard-write | stop-failure`.
+- `orchestrator status` lists recorded API failures (`StopFailure` hook, failed
+  Agent results) and approvals given by a fallback model. Quota remains
+  "unknown".
+- `doctor`: CLI on `PATH`, Claude Code version vs. the verified one, outdated
+  installation, unpinned test command, where guard hooks are active.
+- Docs: `docs/PLATFORMS.md`, `docs/TROUBLESHOOTING.md`,
+  `AGENTNEXUS_TECHNICAL_HANDOVER.md`; CI matrix for macOS (arm64, Intel),
+  Ubuntu (x86-64, arm64), Windows (2022, 2025, 11 arm64), Debian and Fedora
+  containers — defined, **not yet executed**.
+
+### Changed behaviour to be aware of
+
+- An approval recorded with `--reviewer user`, an orchestrator approval without
+  transcript evidence, and tests/reviews from before a restart no longer
+  satisfy the gates. Three v0.2.0 tests that encoded the weaker behaviour were
+  rewritten to the stricter one; none was removed.
+- `nexus-reviewer`/`nexus-security` cannot run commands; the orchestrator gives
+  them a review packet (`agentnexus task packet`).
+- The orchestrator can no longer run `agentnexus task verify -- <command>`.
+- Conflict exit code is 6; `orchestrator use` exits 8 while tasks are active.
+
+### Verification record
+
+- Deterministic suite: 545 passed, 23 live tests skipped (macOS 27 arm64,
+  Python 3.13.9), inside and outside a Claude Code environment.
+- Live, Claude Code 2.1.332: permission experiments (tool omission, Bash
+  patterns, `permissionMode`, agent hooks via project files and `--agents`),
+  and the AgentNexus guards themselves with real agents — including the
+  bypasses reported by the security review — were executed and are described
+  in `docs/CLAUDE-CODE.md`. The extended live scenarios
+  (`tests/live/test_live_scenarios.py`: self-healing, parallel development,
+  scenarios A–F) and the real user-scope installation are written but **had not
+  been executed when this entry was written**; see
+  `AGENTNEXUS_TECHNICAL_HANDOVER.md` for their status.
+
 ## 0.2.0 — unreleased — Intelligence Layer, Claude Code native
 
 ### Added — Claude Code orchestration

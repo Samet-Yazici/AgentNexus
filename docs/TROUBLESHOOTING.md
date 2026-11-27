@@ -22,6 +22,14 @@ Start with `agentnexus doctor` (add `--json` for a machine-readable report) and
 | `task complete` exits 3 | A quality gate failed | The output lists each gate. Never edit `tasks.json`; fix the cause |
 | `tests: latest run … is not the configured test command` | The project pins `quality_gates.test_command` | Run `agentnexus task verify <ID>` without a command |
 | `tests: code was corrected after the last passing test run started` | A correction was recorded after the test run | Run `task verify` again |
+| `… no longer count: they predate the last restart, correction or change request` | The task entered a new round (start after reopen/recover, `task attempt`, or a `changes-requested` review); earlier tests, reviews and approvals are void | Run the tests, the review and (for critical tasks) the approval again |
+| `files in the task's scope changed after …; run it again` | A declared file changed after that test run / review / approval | Repeat that step on the current code |
+| `changes requested by reviewer; each of them must approve` | A reviewer's last verdict is `changes-requested` | That same reviewer has to approve the corrected work |
+| `the passing run used … but the failing run used …` | No test command is pinned and the passing run used a different command | Run the same command, or pin one: `agentnexus config test-command -- <cmd>` |
+| `… is owned by session …; this session cannot change it` | The task was started by another Claude Code session | Work in that session, or `agentnexus task recover` if it was interrupted |
+| `… used its whole correction budget … must be decided by the user` | A task that hit the correction limit is being reopened | Run `agentnexus task reopen <ID> --reason …` yourself in a terminal; that grants a new budget |
+| `a review can only be recorded while the task is active` | Review recorded before `task start` | Start the task first; review after the tests pass |
+| `file scope … cannot be reduced to a directory` | `--files '*.md'`-style glob | List files or directories, or `.` for the whole project |
 | `approval: … is unverified` | The orchestrator's approval could not be matched to a Fable/Opus message in the Claude Code transcript (different machine, `--no-session-persistence`, transcript removed, or the command was issued by another agent) | `agentnexus task verify-approval <ID>` on the machine where the session ran, or approve it yourself: `agentnexus task approve <ID>` in your own terminal |
 | `approval: … restricted fallback model` | The approving model was Sonnet/Haiku | Restore Fable/Opus (`agentnexus orchestrator restore`) and let it approve again, or `task approve` yourself |
 | `task approve` refuses to run | It only works in an interactive terminal outside Claude Code | Open a normal terminal in the project and run it there (not with `!` inside Claude Code) |

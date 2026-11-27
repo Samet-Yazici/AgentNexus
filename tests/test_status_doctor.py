@@ -192,3 +192,13 @@ def test_doctor_explains_guard_hook_scope_for_project_installs(project, capsys):
     run("install", "--scope", "project", "--project-dir", project)
     code, doc = doctor_json(capsys, "--project-dir", project)
     assert any(c["name"] == "guard-hooks" and "trust" in c["detail"] for c in doc["checks"])
+
+
+def test_doctor_warns_when_the_test_command_is_not_pinned(project, capsys):
+    run("init", "--project-dir", project)
+    code, doc = doctor_json(capsys, "--project-dir", project)
+    check = next(c for c in doc["checks"] if c["name"] == "test-command")
+    assert code == 0 and check["status"] == "warn" and "not pinned" in check["detail"]
+    assert run("config", "test-command", "--project-dir", project, "--", "pytest", "-q") == 0
+    code, doc = doctor_json(capsys, "--project-dir", project)
+    assert next(c for c in doc["checks"] if c["name"] == "test-command")["status"] == "ok"
