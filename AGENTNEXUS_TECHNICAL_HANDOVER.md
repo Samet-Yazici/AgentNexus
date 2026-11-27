@@ -1,11 +1,13 @@
-# AgentNexus — Technical Handover (v0.2.1, after final validation)
+# AgentNexus — Technical Handover (v0.2.1, closed; v0.3.0 design prepared)
 
 Written for a reviewer **without repository access**. Every statement here was
 checked against the source tree at the time of writing (2026-11-27), not copied
 from earlier summaries. Where something was *not* executed or *not* verified,
 it says so.
 
-- Version: **0.2.1** (unreleased, local only — nothing has been pushed or published). 9 local commits since v0.2.0 (`b0e1937`); newest first:
+- Version: **0.2.1** (unreleased, local only — nothing has been pushed or published). Local commits since v0.2.0 (`b0e1937`); newest first:
+  - `f336ed7` Depo hazırlığı: kişisel yol kaldırıldı, sahte anahtar örnekleri parçalardan birleştiriliyor, .DS_Store yok sayılıyor
+  - `f6f40c3` v0.2.1 son doğrulama: belgeler ve devir raporu gerçek sonuçlarla güncellendi
   - `3ace38b` Canlı doğrulamada bulunan kusur: koruyucu izi ardışık görevde bayat kalıyordu (30 sn → 1 sn) + regresyon testi
   - `934fd8f` Doğrulama: tamamlanmış görevde zorlama kapısı oturumu, CI duman adımları (yeni komutlar ve koruyucu çıkış kodl
   - `1165d05` nexus skill açıklaması: boş dizinde yeni proje isteğini açıkça kapsa (canlı ölçüm: tetiklenmedi)
@@ -19,6 +21,7 @@ it says so.
 - Deployed on the development machine: CLI via `uv tool install` (`~/.local/bin/agentnexus`), agents and skills in the user scope (`~/.claude`)
 - Only provider: **Claude Code** (verified against 2.1.332). Codex / Gemini CLI are placeholders that raise "not implemented".
 - Development machine: macOS 27, Apple Silicon (arm64), Python 3.13.9
+- Next step: **`docs/plans/V0.3.0_ARCHITECTURE.md`** — design only, awaiting review; no v0.3.0 code exists
 
 ---
 
@@ -115,7 +118,9 @@ orchestrator, developer, reviewer, researcher, + debugger; architect and
 security optional; fold database into developer. **A Test Engineer/QA agent is
 not justified** — running tests is deterministic (`task verify`), and the real
 gap (the implementer choosing its own test command) is closed in code. v0.2.1
-keeps all nine installed; consolidation is proposed for v0.3.0.
+keeps all nine installed. This recommendation is an opinion from reading the
+configuration, not a measurement: the live runs give no quality evidence for
+or against it (section 9.6; design document §14), so the nine agents stay.
 
 ## 4. Skill and command inventory
 
@@ -239,6 +244,11 @@ v0.2.1 code: reviewer could not create a file; orchestrator ran
 Command: `python -m pytest -q` → **560 passed, 23 skipped** (the 23 are the
 live tests; `tests/test_enforcement.py`, 15 tests, was added during validation). Same result with and without Claude Code environment variables.
 
+Also executed locally on macOS arm64 with `uv run --python <X> --with pytest`:
+Python **3.10, 3.11 and 3.12 → 560 passed, 23 skipped each**. (A first attempt
+showed 10 failures on each; they were caused by a relative `PYTHONPATH` in the
+invocation, not by the code — subprocess tests run from other directories.)
+
 | Module | Tests | Covers |
 |---|---|---|
 | test_guards.py | 137 | tool lists, orchestrator allowlist, writer denylist, write targets, hook process contract |
@@ -319,15 +329,22 @@ written by `mark_guard` (`cli_runtime.py:418`), read by
 | `test_self_healing_stops_at_the_attempt_limit` | passed — debugger on `claude-opus-5-5`; 1 attempt (limit 1); 2 failing executed runs; task `failed` by the CLI ("tests still failing after 1 correction attempt(s)"); dependant `blocked` |
 | `test_scenario_c_parallel_independent_modules` | passed — two `nexus-developer` runs overlapped in time; dependent documentation task (Haiku) started after both completed |
 | `test_conflicting_tasks_are_never_run_concurrently` | passed — intervals did not overlap (10:52:25–10:53:11, then 10:53:14–10:53:34); **a real self-healing cycle occurred**: failing run → recorded attempt → passing run → completed |
-| `test_scenario_f_existing_claude_agents_and_instructions` | **not run** — stopped by the usage-window guard |
-| `test_orchestrator_falls_back_when_fable_unavailable`, `test_native_fallback…`, `test_unavailable_model…` | **not re-run on v0.2.1** (passed on v0.2.0) |
-| `test_scenario_b…`, `test_scenario_a…`, `test_scenario_d…` (kill and resume), `test_scenario_e…` (two projects) | **not run as written**; B, A and "resume in a new session" were covered by the global-install workflow in 9.2; D (process killed mid-task) and E were not covered live |
-| Remaining 9 tests of `test_live_claude.py` | **not re-run on v0.2.1** |
+| `test_scenario_f_existing_claude_agents_and_instructions` | passed (second batch) — the project's own `house-style` agent and `CLAUDE.md` rule (SPDX header) were respected; architecture scanned before the change; documentation agent on Haiku, reviewer on Sonnet |
+| `test_scenario_d_interrupted_then_resumed_in_another_session` | passed (second batch) — first session killed (SIGKILL) while T-0003 was active; T-0001 and T-0002 stayed completed; the new session recovered T-0003 and completed it (`pending → running → testing → pending → running → testing → completed`) |
+| `test_scenario_e_two_independent_projects` | passed (second batch) — two projects, one global installation; each ledger contains only its own task; no mention of the other project |
+| `test_orchestrator_falls_back_when_fable_unavailable` | passed (second batch) — `orchestrator fallback` → orchestrator ran on Opus, project memory and tasks untouched |
+| `test_native_fallback_for_unavailable_main_model`, `test_unavailable_model_is_detected_not_faked`, `test_model_available_and_runtime_verified` ×4 | passed (second batch) — runtime model ids read from `modelUsage`: fable, opus, sonnet, haiku |
+| `test_specialist_agent_runs_on_configured_model`, `test_session_recovery_preserves_completed_and_verifies_interrupted`, `test_slash_nexus_in_empty_directory`, `test_natural_language_activation` ×2 | passed (second batch) |
+| `test_scenario_b_existing_app_with_bugs_self_heals` | passed (second batch) — fixed on the first try by `nexus-developer`; **no failing run was recorded before the fix** (see V6) |
+| `test_scenario_a_new_python_application` | passed (second batch) — 315 s, three developer and three reviewer invocations, 23 unit tests pass in an independent run |
 
-Why the batch stopped: the account's five-hour usage window (read from the
-owner's own status line) was at 78 % before validation and reached 94 %; the
-batch was scripted to stop at 93 %. The API-equivalent spend was far below the
-approved limit.
+**All 23 live tests have now passed once on v0.2.1** (6 in the first batch, 17
+in the second). Each ran a single time: there are no pass *rates*.
+
+First batch: stopped by the usage-window guard at 94 % of the account's
+five-hour window (read from the owner's own status line). Second batch
+(after the window reset): started at 1 %, ended at 17 %; guard limits were
+60 % of the window and $36 cumulative.
 
 ### 9.5 Failures and deviations observed
 
@@ -337,13 +354,17 @@ approved limit.
 | V2 | Guard trace refreshed only every 30 s → a task started right after another showed "guards not observed" although they ran (would wrongly fail a critical task) | Fixed (1 s) with regression test |
 | V3 | After answering the permission question in a *resumed* `-p` session, skill hooks were gone (Claude Code drops skill hooks on resume) → no automatic metrics for that session | By design of Claude Code; `metrics import-session` imported the three invocations afterwards. Not an issue when the user answers in the same interactive session. |
 | V4 | In the existing-project run the fix succeeded on the first try, so that run did not exercise a correction loop | The loop was exercised in the conflicting-tasks run and in the limit test |
-| V5 | Deleting generated test artifacts was blocked by Claude Code's permission system (no approval given at the prompt) | Left to the owner; list in section 13 |
+| V5 | Deleting generated test artifacts was blocked by Claude Code's permission system (no approval given at the prompt), again after the owner authorised it in writing | Left to the owner; exact paths in section 13 |
+| V6 | Scenario B: the orchestrator delegated the fix without first recording the failing run (`failure_recorded_before_fix: false`). Nothing in v0.2.1 requires it. | Open. Addressed by the "red → green" gate in the v0.3.0 design (§9.2). |
+| V7 | The killed session of scenario D reports no cost. | Its budget cap ($6.00) is booked as a worst case; the real figure is unknown and lower. |
 
 ### 9.6 Usage metrics actually available
 
 API-equivalent cost as reported by `claude -p` (`total_cost_usd`, list-price
-estimate): **$5.38** for 19 recorded runs (interactive probes
-have no cost figure and are not included). Remaining quota is not exposed to
+estimate): **$17.01 booked for 50 records** — $11.01 measured plus a $6.00
+worst-case placeholder for the killed session of scenario D (V7). Approved
+limit: $40. First batch: $5.38 for 19 runs (table below). Interactive probes
+have no cost figure and are not included. Remaining quota is not exposed to
 AgentNexus; the five-hour-window percentages above come from the owner's own
 status-line script and are not an AgentNexus feature.
 
@@ -369,10 +390,43 @@ status-line script and are not an AgentNexus feature.
 | C:parallel | fable-5-2, haiku-5-5, sonnet-5-5 | 99.3 | 0.670 |
 | C:conflict | fable-5-2, sonnet-5-5 | 107.3 | 0.606 |
 
+Second batch (API-equivalent USD): D 6.00 (worst case) + 0.12, E 0.39 + 0.41,
+F 0.71, Fable→Opus fallback 0.31, six model/fallback probes ≈ 0.00–0.01 each,
+specialist 0.11, session recovery 0.13, `/nexus` in an empty directory 0.44,
+natural-language activation 0.45 + 0.39, B 0.48, A 1.61, design probes 0.01
+each.
+
+Per-agent totals over the nine recorded scenario runs (from transcripts):
+
+| Agent | Invocations | Runtime model | Output tokens | Cache-read tokens |
+|---|---|---|---|---|
+| nexus-orchestrator | 9 | claude-fable-5-2 | 54,469 | 1,644,220 |
+| nexus-developer | 15 | claude-sonnet-5-5 | 11,950 | 191,267 |
+| nexus-reviewer | 4 | claude-sonnet-5-5 | 4,275 | 14,821 |
+| nexus-documentation | 2 | claude-haiku-5-5 | 7,667 | 59,775 |
+| nexus-debugger | 1 | claude-opus-5-5 | 727 | 15,880 |
+| architect, security, database, researcher | 0 | — | — | — |
+
 Token counts per agent (from transcripts, first global-install session):
 orchestrator `claude-fable-5-2` in 18 / out 6,033 / cache-read 137,844, 80 s;
 reviewer `claude-sonnet-5-5` out 1,398, 11 s; developer `claude-sonnet-5-5`
 out 1,959, 11 s.
+
+### 9.7 Mechanism probes for the v0.3.0 design
+
+Haiku probes, about $0.01 each, settings passed with `--settings` (global
+settings untouched). Full table with consequences:
+`docs/plans/V0.3.0_ARCHITECTURE.md` §2.
+
+| Probe | Result |
+|---|---|
+| Agent identity | Hook input inside a subagent has `agent_id` (distinct per invocation) and `agent_type`; a `PreToolUse` hook passed both to the command through `updatedInput` |
+| Strict sandbox (`allowUnsandboxedCommands: false`) | Bash writes outside the project blocked; no opt-out by the model. With the default setting the model retried outside the sandbox and succeeded |
+| Hooks under the strict sandbox | Run unsandboxed (wrote outside the project) |
+| `PostToolUse` payload for Bash | stdout/stderr, no exit code; non-zero exit fires `PostToolUseFailure` with `error: "Exit code N…"` |
+| Broker reachability from the sandbox | Unix socket and localhost TCP blocked; Unix socket reachable with `network.allowUnixSockets` (macOS) |
+| `isolation: worktree` | cwd `<project>/.claude/worktrees/agent-<id>`, branch `worktree-agent-<id>`, created from committed `HEAD` (uncommitted and untracked files absent); kept when it has commits, removed when unchanged |
+| Git | one branch cannot be checked out in two worktrees |
 
 ## 10. Security findings
 
@@ -428,7 +482,7 @@ with real code and then re-checked against the source before fixing.
   boundary; project memory and completed tasks are untouched (tested).
 - Natural-language activation is Claude's choice; `/nexus` is the reliable entry.
 - Orchestration quality depends on the models following the prompts.
-- CI has never run. The live suite was only partly run on v0.2.1 (section 9.4).
+- CI has never run. Every live test passed once on v0.2.1; none was repeated, so pass rates are unknown (section 9.4).
 - Natural-language activation is unreliable in uninitialised directories (1 of 3).
 - Skill hooks do not survive `--resume`; metrics for such sessions need `metrics import-session`.
 - `nexus-reviewer`/`nexus-security` cannot run tools such as dependency
@@ -438,7 +492,7 @@ with real code and then re-checked against the source before fixing.
 
 | Platform | Arch | Deterministic suite | Live tests | Status |
 |---|---|---|---|---|
-| macOS 27 Apple Silicon | arm64 | executed (Py 3.13.9), 560 pass | executed on v0.2.1 (partly, see 9.4) incl. real global install | **Verified** |
+| macOS 27 Apple Silicon | arm64 | executed (Py 3.10, 3.11, 3.12, 3.13.9), 560 pass each | all 23 executed once on v0.2.1, incl. real global install | **Verified** |
 | macOS Intel | x86-64 | not executed | not executed | CI job defined |
 | Ubuntu 22.04 / 24.04 | x86-64 | not executed | not executed | CI jobs defined |
 | Ubuntu 24.04 | arm64 | not executed | not executed | CI job defined |
@@ -446,7 +500,7 @@ with real code and then re-checked against the source before fixing.
 | Windows Server 2022 / 2025 (Windows 10 / 11 lines) | x86-64 | not executed | not executed | CI jobs defined |
 | Windows 11 | arm64 | not executed | not executed | CI job defined |
 | WSL2 | — | not executed | not executed | No job; DrvFs locking caveat documented |
-| Python 3.10 – 3.12 | — | not executed (declared supported) | — | In CI matrix |
+| Python 3.10 – 3.12 | — | executed on macOS arm64 only | — | Other platforms: in CI matrix, not executed |
 
 No Docker/Podman was available locally; the repository has not been pushed, so
 the workflow never ran. Windows-specific code paths (`msvcrt` locking,
@@ -457,9 +511,9 @@ unexecuted.
 
 1. **CI matrix has never run** (repository not pushed) → Linux and Windows are
    unverified; only macOS arm64 is.
-2. **Live suite incomplete on v0.2.1:** scenario F (existing Claude config in a
-   live run), D (process killed mid-task), E (two projects), the Fable→Opus
-   fallback tests and the other v0.2.0 live tests were not (re-)run.
+2. **Live pass rates unknown:** all 23 live tests passed, each exactly once.
+   Prompt-dependent behaviour needs repeated runs before it can be called
+   reliable.
 3. **R2**: Bash is neither scope-confined nor kept away from `.agentnexus`
    state; no supported sandbox configuration closes this. Must be stated
    prominently to users (it is, in README/SECURITY) or solved differently
@@ -467,6 +521,21 @@ unexecuted.
 4. Natural-language activation is unreliable; documentation must present
    `/nexus` as the entry point (it does).
 5. Not on PyPI; installation is from a checkout via `uv tool install` / `pipx`.
+
+### Before the first push (findings of the repository inspection)
+
+No remote exists. `gh` is authenticated for the owner's account. Nothing has
+been created or pushed; this needs the owner's explicit approval.
+
+| Finding | State |
+|---|---|
+| Real secrets in tracked files or history | none found |
+| Fake secret fixtures (test data shaped like keys) | neutralised at HEAD (assembled at run time); the literal strings remain in the history at `bf5391b` and may trigger secret scanners |
+| Personal file-system path | removed at HEAD; one historical commit (`f6f40c3`) still contains the session scratch path with the user name |
+| Commit author e-mail | every commit carries the owner's personal address — visible to anyone with repository access; rewriting history is the owner's decision |
+| Ignored and absent from the repository | `validation-evidence/`, `dist/`, `.venv/`, caches, `.DS_Store` |
+| Untracked | `uv.lock` (left as is) |
+| CI workflow | `permissions: contents: read`, no secrets, no Claude credentials, live tests skipped without `AGENTNEXUS_LIVE`; actions pinned by tag, not by commit id |
 
 ### Left for the owner to delete (the removal command was not approved)
 
@@ -476,22 +545,34 @@ unexecuted.
   evidence worth keeping was copied to `validation-evidence/`)
 - `validation-evidence/sbx/` (sandbox probe project) and `/tmp/an-unrelated`
 
+The owner authorised these four deletions in writing; the removal command was
+nevertheless declined at Claude Code's permission prompt three times and was
+not retried. New probe directories `validation-evidence/probe3/` and
+`probe4/` are evidence (git-ignored) and are not on the deletion list.
+
 ## 14. Recommended next phase
 
-Do these before any new feature work:
+The proposal is `docs/plans/V0.3.0_ARCHITECTURE.md`. It is a design only and
+must be reviewed before any implementation. In short:
 
-- Finish the live suite on v0.2.1 when the usage window allows (F, D, E, fallback, and the nine v0.2.0 tests), and record pass *rates* over several runs.
-- Push to a private remote to run the CI matrix once; fix what Linux and Windows reveal.
-- Decide how to handle R2.
-
-Then, as v0.3.0 candidates:
-
-1. Run CI and the full live suite; make live pass *rates* (not single runs) the
-   acceptance signal for prompt changes.
-2. Consolidate agents (section 3).
-3. Per-task claim tokens so agents inside one session are distinguishable (R5).
-4. Recommended Claude Code sandbox profile + detection in `doctor` (R1, R2).
-5. Approval channel an agent cannot drive (R4).
-6. Scope check against the actual diff at completion; weakened-test detection;
-   "fails before, passes after with the same command" rule for bug fixes.
-7. Only after the above: other providers.
+1. Phase 0 before any feature work: private repository and one CI matrix run;
+   spikes U1–U8 for every unverified mechanism; repeat the live suite to get
+   pass rates.
+2. Task workspaces in git worktrees with a deterministic integration step and
+   a scope check on the actual diff (R2, R7).
+3. Runtime state outside the project as an append-only journal; agent-made
+   state changes executed by the guard hook, which is the only component that
+   receives the caller's `agent_id` (R1, R5, R11).
+4. Protection level measured per session and written into every report:
+   advisory without the sandbox, sandbox-protected with it. No cryptographic
+   claims.
+5. Evidence bound to commits; review verdicts and test results recorded from
+   hook payloads; "red → green" rule for fixes (R6, V6).
+6. Out-of-band user approval bound to a commit, with recorded strength (R4).
+7. One enforcement path for all eleven skills; hook line that fails closed
+   (R3, R10).
+8. The nine agents stay. The recorded runs show the orchestrator, not the
+   number of specialists, dominates cost; four specialists were never
+   exercised live, so there is no quality evidence for consolidation. A
+   nine-versus-five measurement plan is in §14 of the design.
+9. Other providers: not before the above.

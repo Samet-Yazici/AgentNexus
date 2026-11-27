@@ -22,8 +22,9 @@ for that platform, CI job defined) or *not verified*.
 The GitHub Actions workflow (`.github/workflows/ci.yml`) defines these jobs, but
 **the repository has not been pushed, so none of them has run** for v0.2.x. No
 Docker or Podman was available on the development machine, so Linux could not
-be exercised locally either. Python 3.10–3.12 are declared as supported
-(`requires-python >= 3.10`) and are in the CI matrix; only 3.13 has executed.
+be exercised locally either. Python 3.10, 3.11, 3.12 and 3.13 have executed the
+deterministic suite on macOS arm64 (560 passed each); on every other platform
+they are only in the CI matrix.
 
 ## What was done for each platform concern
 

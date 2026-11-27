@@ -34,16 +34,24 @@ the live test suite.
 
 1. Run the CI matrix at least once (needs a push) and fix what Linux/Windows
    reveal; until then only macOS arm64 is verified.
-2. Run the extended live scenarios and the real user-scope installation test
-   (both need the owner's approval: account usage / global configuration).
-3. Verify that guard hooks in **user-level** agent files run without a trust
-   step (only `--agents` and project files have been tested).
+2. Repeat the live suite to obtain pass *rates*: all 23 live tests passed on
+   v0.2.1 (including the real user-scope installation and scenarios A–F), but
+   each ran only once.
+3. Done in the final validation: guard hooks in **user-level** agent files run
+   in `claude -p`, interactively and nested. Hooks in project-level agent
+   files still do not run in `claude -p`.
 
 ## Next (v0.3.0 candidates)
 
-- **Consolidate the agent team** to orchestrator, developer, reviewer,
-  researcher and debugger, with architect and security optional and `database`
-  folded into developer (see ARCHITECTURE.md → Agent team review). No QA agent.
+The proposed design is in `docs/plans/V0.3.0_ARCHITECTURE.md` (design only,
+awaiting review; nothing is implemented). The list below is the earlier
+candidate list; where the two differ, the design document is newer.
+
+- **Agent team: keep nine for now.** The earlier idea of reducing to five
+  (orchestrator, developer, reviewer, researcher, debugger) has no quality
+  evidence behind it yet: in the recorded live runs four specialists were never
+  exercised, and cost is dominated by the orchestrator. A nine-versus-five
+  measurement plan is in the design document (§14). No QA agent.
 - **Claim tokens per task** so agents inside one Claude Code session can be
   told apart (today they share the session id).
 - **Confine writers' Bash to the task scope** — only possible with Claude

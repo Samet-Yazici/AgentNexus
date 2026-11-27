@@ -468,7 +468,8 @@ the write guard keeps the implementer out of the tests.
 reviewer, researcher (4), plus debugger as the fifth for its stronger model and
 the attempt loop; architect and security optional; fold `database` into
 developer. v0.2.1 keeps all nine agents installed to avoid changing behaviour
-in a stabilisation release; the consolidation is a v0.3.0 item.
+in a stabilisation release. Whether to consolidate is decided by measurement,
+not by this recommendation: see `docs/plans/V0.3.0_ARCHITECTURE.md` §14.
 
 ## Status and doctor
 
