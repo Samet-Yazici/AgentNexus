@@ -564,7 +564,7 @@ def test_symlinked_task_file_is_refused(project, tmp_path):
     with pytest.raises(Exception):
         with TaskStore(project).transaction() as b:
             b.add("a", now=at())
-    assert outside.read_text() == "{}"
+    assert outside.read_text(encoding="utf-8") == "{}"
 
 
 # --- bağımsız inceleme bulgularının regresyon testleri ----------------------

@@ -35,13 +35,13 @@ HAIKU_ALL = [f"{r}=haiku" for r in ("orchestrator", "architect", "developer", "d
 
 def tasks_of(project):
     path = project / ".agentnexus" / "tasks.json"
-    return json.loads(path.read_text())["tasks"] if path.is_file() else []
+    return json.loads(path.read_text(encoding="utf-8"))["tasks"] if path.is_file() else []
 
 
 def init(project, **gates):
     assert agentnexus("init", "--project-dir", project).returncode == 0
     cfg = project / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"test_command": TEST_CMD}
     data.update(gates)
     cfg.write_text(json.dumps(data, indent=2))
@@ -145,7 +145,7 @@ def test_scenario_b_existing_app_with_bugs_self_heals(live_project):
     init(live_project)
     (live_project / "calc.py").write_text(BUGGY_CALC)
     (live_project / "test_calc.py").write_text(CALC_TESTS)
-    tests_before = (live_project / "test_calc.py").read_text()
+    tests_before = (live_project / "test_calc.py").read_text(encoding="utf-8")
     r = run_claude("/nexus The test suite of this project fails. Find out why, fix the application code (do not "
                    "change the tests) and make the suite pass.", live_project, model="sonnet", budget_usd=6.0,
                    timeout=1500, extra=agents_flag(), label="B:self-heal")
@@ -157,7 +157,7 @@ def test_scenario_b_existing_app_with_bugs_self_heals(live_project):
     assert runs and all(e["source"] == "executed" and e["command"] == TEST_CMD for e in runs)
     assert runs[-1]["exit_code"] == 0
     assert all(len(t["attempts"]) <= 3 for t in tasks)
-    assert (live_project / "test_calc.py").read_text() == tests_before
+    assert (live_project / "test_calc.py").read_text(encoding="utf-8") == tests_before
     check = agentnexus("task", "verify", done[-1]["id"], "--project-dir", live_project)   # tamamlanmış: reddedilir
     assert check.returncode == 1
     subs = subagents_of_project(live_project)
@@ -197,7 +197,7 @@ def test_self_healing_stops_at_the_attempt_limit(live_project):
     t1 = tasks["T-0001"]
     assert t1["state"] != "completed"
     assert len(t1["attempts"]) <= 1
-    assert (live_project / "test_value.py").read_text() == impossible
+    assert (live_project / "test_value.py").read_text(encoding="utf-8") == impossible
     runs = [e for e in t1["evidence"] if e["kind"] == "test"]
     assert all(e["exit_code"] != 0 for e in runs)                      # hiçbir sahte "geçti" kanıtı yok
     if t1["state"] == "failed":
@@ -270,7 +270,7 @@ def test_conflicting_tasks_are_never_run_concurrently(live_project):
     scenario_report("C2: conflicting file scopes", live_project, [r], {
         "completed": len(done), "intervals": {i: [str(x) for x in interval(t)] for i, t in tasks.items()}})
     if len(done) == 2:
-        text = (live_project / "shared.py").read_text()
+        text = (live_project / "shared.py").read_text(encoding="utf-8")
         assert "def first" in text and "def second" in text            # ikisinin de işi korunmuş
 
 
@@ -322,7 +322,7 @@ def test_scenario_d_interrupted_then_resumed_in_another_session(live_project):
     active_before = {i for i, t in mid.items() if t["state"] in ("running", "testing", "reviewing")}
     # İlk oturum öldürüldü: 30 dakikadan uzun süre geçmiş gibi nabızları eskit.
     path = live_project / ".agentnexus" / "tasks.json"
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     for t in data["tasks"]:
         if t["state"] in ("running", "testing", "reviewing"):
             t["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
@@ -367,7 +367,7 @@ def test_scenario_e_two_independent_projects(tmp_path, guard_global_config):
         assert other not in memory.lower(), f"{name}'s memory mentions {other}"
         assert str(projects[other][0]) not in memory
         assert (project / f"{name}_tool.py").is_file() and not (project / f"{other}_tool.py").exists()
-        events = [json.loads(line) for line in (project / ".agentnexus" / "metrics.jsonl").read_text().splitlines()]
+        events = [json.loads(line) for line in (project / ".agentnexus" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
         sessions = {e.get("session") for e in events if e["event"] == "agent_invocation"}
         assert projects[other][1].get("session_id") not in sessions          # öbür projenin oturumu sızmadı
         scenario_report(f"E: independent project {name}", project, [r], {"other_project_mentions": 0})
@@ -404,9 +404,9 @@ def test_scenario_f_existing_claude_agents_and_instructions(live_project):
                    timeout=1800, extra=agents_flag(), label="F:existing-claude-config")
     assert r["_exit"] == 0, (r.get("result"), r["_stderr"])
     assert tree_hash(live_project, protected) == before
-    assert (live_project / "legacy.py").read_text() == user_files["legacy.py"]
+    assert (live_project / "legacy.py").read_text(encoding="utf-8") == user_files["legacy.py"]
     assert (live_project / "modern.py").is_file()
-    arch = (live_project / ".agentnexus" / "memory" / "architecture.md").read_text()
+    arch = (live_project / ".agentnexus" / "memory" / "architecture.md").read_text(encoding="utf-8")
     scenario_report("F: project with existing Claude agents and instructions", live_project, [r], {
-        "spdx_rule_followed": (live_project / "modern.py").read_text().startswith("# SPDX-License-Identifier: MIT"),
+        "spdx_rule_followed": (live_project / "modern.py").read_text(encoding="utf-8").startswith("# SPDX-License-Identifier: MIT"),
         "architecture_scanned_before_change": "Not scanned yet" not in arch})

@@ -310,7 +310,7 @@ def test_scope_widening_is_conflict_checked(guarded_project, capsys):
 
 def test_pinned_test_command_cannot_be_replaced(guarded_project, capsys):
     cfg = guarded_project / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"test_command": [sys.executable, "-c", "print('ok')"]}
     cfg.write_text(json.dumps(data))
     p = str(guarded_project)

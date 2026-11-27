@@ -92,7 +92,7 @@ _spent = {"usd": 0.0}
 def _load_spent() -> float:
     if REPORT_PATH and REPORT_PATH.is_file():
         try:
-            return sum(float(r.get("cost_usd") or 0) for r in json.loads(REPORT_PATH.read_text()))
+            return sum(float(r.get("cost_usd") or 0) for r in json.loads(REPORT_PATH.read_text(encoding="utf-8")))
         except (ValueError, OSError):
             return 0.0
     return _spent["usd"]
@@ -106,7 +106,7 @@ def record_run(entry: dict) -> None:
     rows = []
     if REPORT_PATH.is_file():
         try:
-            rows = json.loads(REPORT_PATH.read_text())
+            rows = json.loads(REPORT_PATH.read_text(encoding="utf-8"))
         except ValueError:
             rows = []
     rows.append(entry)
@@ -207,7 +207,7 @@ def session_subagents(result: dict) -> list[dict]:
     for sub in (_global_claude_dir() / "projects").glob(f"*/{sid}/subagents"):
         for t in sorted(sub.glob("agent-*.jsonl")):
             meta_path = t.with_suffix(".meta.json")
-            meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+            meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
             parsed = parse_transcript(t)
             out.append({"agent": meta.get("agentType"), "depth": meta.get("spawnDepth"),
                         "models": parsed["runtime_models"]})
@@ -226,7 +226,7 @@ def subagents_of_project(project: Path) -> list[dict]:
             if not parsed["cwds"] or not all(c == root or c.startswith(root + os.sep) for c in parsed["cwds"]):
                 continue
             meta_path = t.with_suffix(".meta.json")
-            meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+            meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
             out.append({"agent": meta.get("agentType"), "depth": meta.get("spawnDepth"),
                         "finished": meta.get("finished"), "models": parsed["runtime_models"],
                         "tokens": parsed["tokens"], "started_at": parsed["started_at"],
@@ -238,7 +238,7 @@ def scenario_report(name: str, project: Path, results: list[dict], notes: dict |
     """Bir senaryonun kanıtını toplar: ajanlar, doğrulanmış modeller, görev grafiği,
     dosyalar, test ve kapı sonuçları, token'lar, süre. Rapor dosyasına da yazılır."""
     tasks_path = project / ".agentnexus" / "tasks.json"
-    tasks = json.loads(tasks_path.read_text())["tasks"] if tasks_path.is_file() else []
+    tasks = json.loads(tasks_path.read_text(encoding="utf-8"))["tasks"] if tasks_path.is_file() else []
     gates_out = {}
     for t in tasks:
         r = agentnexus("task", "gates", t["id"], "--project-dir", project, "--json")

@@ -210,7 +210,7 @@ def test_entry_skill_declares_documented_stop_failure_matchers():
 # --- yedek geçişi: bellek ve tamamlanan işler korunur ------------------------------
 
 def _orch_model(project):
-    return parse_frontmatter((project / ".claude" / "agents" / "nexus-orchestrator.md").read_text())["model"]
+    return parse_frontmatter((project / ".claude" / "agents" / "nexus-orchestrator.md").read_text(encoding="utf-8"))["model"]
 
 
 def test_fallback_chain_and_restore(proj, capsys):
@@ -308,7 +308,7 @@ def test_verify_evidence_does_not_store_secrets(proj, capsys):
     run("task", "start", "T-0001", "--project-dir", p)
     run("task", "verify", "T-0001", "--project-dir", p, "--", PY, "-c",
         "print('API_KEY=' + 'sk' + '-live-0123456789abcdefghij'); print('1 passed')")
-    stored = (proj / ".agentnexus" / "tasks.json").read_text()
+    stored = (proj / ".agentnexus" / "tasks.json").read_text(encoding="utf-8")
     assert ("sk" + "-live-0123456789abcdefghij") not in stored.split('"tail"')[1]
 
 
@@ -368,5 +368,5 @@ def test_concurrent_task_commands_from_parallel_agents(proj):
     for t in threads:
         t.join()
     assert all(sorted(codes) == [0, 1] for codes in results.values()), results   # tam biri kazanır
-    tasks = json.loads((proj / ".agentnexus" / "tasks.json").read_text())["tasks"]
+    tasks = json.loads((proj / ".agentnexus" / "tasks.json").read_text(encoding="utf-8"))["tasks"]
     assert [t["state"] for t in tasks] == ["running"] * 6

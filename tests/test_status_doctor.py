@@ -97,7 +97,7 @@ def test_memory_health_reports_tasks_and_interruptions(isolated_home, project, c
     run("task", "add", "a", "--project-dir", project)
     run("task", "start", "T-0001", "--project-dir", project)
     tasks_path = project / ".agentnexus" / "tasks.json"
-    data = json.loads(tasks_path.read_text())
+    data = json.loads(tasks_path.read_text(encoding="utf-8"))
     data["tasks"][0]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
     tasks_path.write_text(json.dumps(data))
     status = status_json(capsys, "--project-dir", project)
@@ -120,7 +120,7 @@ def test_doctor_fails_on_corrupt_task_store(project, capsys):
 def test_doctor_fails_on_invalid_runtime_settings(project, capsys):
     run("init", "--project-dir", project)
     cfg = project / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["self_healing"] = {"max_attempts": -1}
     cfg.write_text(json.dumps(data))
     code, doc = doctor_json(capsys, "--project-dir", project)

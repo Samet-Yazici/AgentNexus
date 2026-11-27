@@ -26,7 +26,7 @@ def test_full_lifecycle_in_temp_home(isolated_home, project, capsys):
     target = isolated_home / ".claude"
     assert (target / "agents" / "nexus-developer.md").is_file()
     # Proje yapılandırmasındaki profil kullanılmalı.
-    assert "model: haiku" in (target / "agents" / "nexus-developer.md").read_text()
+    assert "model: haiku" in (target / "agents" / "nexus-developer.md").read_text(encoding="utf-8")
 
     capsys.readouterr()
     assert run("status", "--project-dir", project, "--json") == 0
@@ -52,7 +52,7 @@ def test_project_scope(project):
 def test_model_override_flag(claude_dir, project):
     assert run("install", "--claude-dir", claude_dir, "--project-dir", project,
                "--model", "reviewer=claude-opus-5-5") == 0
-    assert "model: claude-opus-5-5" in (claude_dir / "agents" / "nexus-reviewer.md").read_text()
+    assert "model: claude-opus-5-5" in (claude_dir / "agents" / "nexus-reviewer.md").read_text(encoding="utf-8")
 
 
 def test_invalid_override_fails_without_writing(claude_dir, project, capsys):
@@ -66,7 +66,7 @@ def test_conflict_exit_code(claude_dir, project):
     (claude_dir / "agents").mkdir(parents=True)
     (claude_dir / "agents" / "nexus-architect.md").write_text("mine")
     assert run("install", "--claude-dir", claude_dir, "--project-dir", project) == 2
-    assert (claude_dir / "agents" / "nexus-architect.md").read_text() == "mine"
+    assert (claude_dir / "agents" / "nexus-architect.md").read_text(encoding="utf-8") == "mine"
 
 
 @pytest.mark.parametrize("provider", ["codex", "gemini-cli"])

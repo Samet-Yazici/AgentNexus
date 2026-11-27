@@ -26,7 +26,7 @@ def run(*args):
 
 
 def snapshot(root):
-    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
 
 
 def plan(target, profile="balanced", overrides=None):
@@ -88,7 +88,7 @@ def test_upgrade_updates_managed_files_and_removes_stale_ones(user_config, tmp_p
     monkeypatch.setattr(installer, "__version__", "0.1.0")
     apply_plan(plan(claude), ADAPTER)
     manifest_path = claude / "agentnexus" / "manifest.json"
-    data = json.loads(manifest_path.read_text())
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
     retired = claude / "skills" / "nexus-retired" / "SKILL.md"
     retired.parent.mkdir()
     retired.write_text("old skill", encoding="utf-8")
@@ -97,7 +97,7 @@ def test_upgrade_updates_managed_files_and_removes_stale_ones(user_config, tmp_p
     manifest_path.write_text(json.dumps(data))
     assert load_manifest(claude).version == "0.1.0"
     edited = claude / "agents" / "nexus-reviewer.md"
-    edited.write_text(edited.read_text() + "\nmy extra rule\n", encoding="utf-8")
+    edited.write_text(edited.read_text(encoding="utf-8") + "\nmy extra rule\n", encoding="utf-8")
     # undo() KULLANMA: sahte HOME yalıtımını da geri alırdı.
     monkeypatch.setattr("agentnexus.providers.claude_code.__version__", agentnexus.__version__)
     monkeypatch.setattr(installer, "__version__", agentnexus.__version__)
@@ -108,10 +108,10 @@ def test_upgrade_updates_managed_files_and_removes_stale_ones(user_config, tmp_p
     apply_plan(upgrade, ADAPTER)
     assert load_manifest(claude).version == agentnexus.__version__
     assert not retired.exists() and not retired.parent.exists()
-    assert edited.read_text().endswith("my extra rule\n")       # kullanıcı düzenlemesi korundu
-    assert f"v{agentnexus.__version__}" in (claude / "agents" / "nexus-developer.md").read_text()
+    assert edited.read_text(encoding="utf-8").endswith("my extra rule\n")       # kullanıcı düzenlemesi korundu
+    assert f"v{agentnexus.__version__}" in (claude / "agents" / "nexus-developer.md").read_text(encoding="utf-8")
     for rel, content in files.items():
-        assert (claude / rel).read_text() == content
+        assert (claude / rel).read_text(encoding="utf-8") == content
 
 
 def test_conflicts_are_reported_and_never_overwritten(user_config, tmp_path, capsys):
@@ -122,7 +122,7 @@ def test_conflicts_are_reported_and_never_overwritten(user_config, tmp_path, cap
     assert run("install", "--project-dir", tmp_path) == 2
     captured = capsys.readouterr()
     assert "conflict" in captured.out and "not managed by AgentNexus" in captured.out
-    assert mine.read_text() == "my own agent that happens to use this name"
+    assert mine.read_text(encoding="utf-8") == "my own agent that happens to use this name"
     assert "agents/nexus-developer.md" not in load_manifest(claude).files
     assert run("uninstall", "--project-dir", tmp_path) == 0
     assert mine.exists()
@@ -168,7 +168,7 @@ def test_interrupted_install_is_completed_by_the_next_run(user_config, monkeypat
     assert not plan(claude).has_changes
     apply_plan(plan_uninstall(ADAPTER, claude), ADAPTER)
     for rel, content in files.items():
-        assert (claude / rel).read_text() == content
+        assert (claude / rel).read_text(encoding="utf-8") == content
     assert not any(p.name.startswith("nexus") for p in (claude / "agents").iterdir())
 
 
@@ -246,7 +246,7 @@ def test_interrupted_uninstall_can_be_finished(user_config, monkeypatch):
     assert run("uninstall", "--claude-dir", claude, "--project-dir", claude.parent) == 0
     assert not (claude / "agentnexus").exists()
     for rel, content in files.items():
-        assert (claude / rel).read_text() == content
+        assert (claude / rel).read_text(encoding="utf-8") == content
 
 
 # --- iç içe proje dizinleri ----------------------------------------------------

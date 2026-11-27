@@ -334,7 +334,7 @@ def test_a4_test_command_can_be_pinned_and_is_then_exclusive(proj, capsys):
     _, settings = out_json(capsys, "config", "show", "--project-dir", p, "--json")
     assert settings["quality_gates"]["test_command"] is None
     assert run("config", "test-command", "--project-dir", p) == 1            # komut verilmedi
-    events = [json.loads(line) for line in (proj / ".agentnexus" / "metrics.jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in (proj / ".agentnexus" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     assert sum(e["event"] == "config_changed" for e in events) == 2          # değişiklik iz bırakır
 
 
@@ -414,19 +414,19 @@ def test_a7_guard_hooks_keep_the_sessions_tasks_alive(proj):
     run("task", "add", "x", "--agent", "developer", "--files", "src", "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p, "--session", "live-session")
     path = proj / ".agentnexus" / "tasks.json"
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     data["tasks"][0]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
     path.write_text(json.dumps(data))
     payload = json.dumps({"cwd": p, "session_id": "live-session", "tool_input": {"file_path": "src/a.py"}}).encode()
     assert subprocess.run([PY, "-m", "agentnexus", "hook", "guard-write"], input=payload, cwd=proj).returncode == 0
-    assert not json.loads(path.read_text())["tasks"][0]["heartbeat_at"].startswith("2020")
+    assert not json.loads(path.read_text(encoding="utf-8"))["tasks"][0]["heartbeat_at"].startswith("2020")
     # Başka oturumun araç çağrısı bu görevin nabzını tazelemez.
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     data["tasks"][0]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
     path.write_text(json.dumps(data))
     payload = json.dumps({"cwd": p, "session_id": "someone-else", "tool_input": {"file_path": "src/a.py"}}).encode()
     subprocess.run([PY, "-m", "agentnexus", "hook", "guard-write"], input=payload, cwd=proj)
-    assert json.loads(path.read_text())["tasks"][0]["heartbeat_at"].startswith("2020")
+    assert json.loads(path.read_text(encoding="utf-8"))["tasks"][0]["heartbeat_at"].startswith("2020")
 
 
 def test_a7_verify_refreshes_the_heartbeat_before_a_long_run(proj, capsys):
@@ -434,7 +434,7 @@ def test_a7_verify_refreshes_the_heartbeat_before_a_long_run(proj, capsys):
     run("task", "add", "x", "--agent", "developer", "--files", "src", "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p)
     path = proj / ".agentnexus" / "tasks.json"
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     data["tasks"][0]["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
     path.write_text(json.dumps(data))
     probe = f"import json; print(json.load(open(r'{path}'))['tasks'][0]['heartbeat_at'])"
@@ -481,7 +481,7 @@ def test_a8_design_and_docs_tasks_without_files_only_claim_memory(project):
 def test_a9_exhausted_task_cannot_be_reopened_by_an_agent(proj, capsys, monkeypatch):
     p = str(proj)
     cfg = proj / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["self_healing"] = {"max_attempts": 1}
     cfg.write_text(json.dumps(data))
     run("task", "add", "x", "--agent", "developer", "--files", "src", "--project-dir", p)
@@ -588,7 +588,7 @@ def test_a13_commands_find_the_project_from_a_subdirectory(proj, capsys, monkeyp
     assert run("task", "list", "--json") == 0
     assert [t["title"] for t in json.loads(capsys.readouterr().out)["tasks"]] == ["visible from below"]
     assert run("memory", "append", "progress", "--text", "note from src/") == 0
-    assert "note from src/" in (proj / ".agentnexus" / "memory" / "progress.md").read_text()
+    assert "note from src/" in (proj / ".agentnexus" / "memory" / "progress.md").read_text(encoding="utf-8")
     assert not (proj / "src" / ".agentnexus").exists()
 
 
@@ -608,7 +608,7 @@ def test_memory_append_is_atomic_under_concurrency(proj):
         t.start()
     for t in threads:
         t.join()
-    text = (proj / ".agentnexus" / "memory" / "progress.md").read_text()
+    text = (proj / ".agentnexus" / "memory" / "progress.md").read_text(encoding="utf-8")
     assert all(f"entry-{i}\n" in text for i in range(12)) and text.startswith("# Progress")
 
 
@@ -631,7 +631,7 @@ def test_review_packet_for_read_only_reviewers(proj, capsys):
     (proj / "src" / "new.py").write_text("NEW = True\n")
     run("task", "verify", "T-0001", "--project-dir", p, "--", *PASS_CMD)
     _, data = out_json(capsys, "task", "packet", "T-0001", "--project-dir", p, "--json")
-    packet = (proj / ".agentnexus" / "reviews" / "T-0001.md").read_text()
+    packet = (proj / ".agentnexus" / "reviews" / "T-0001.md").read_text(encoding="utf-8")
     assert data["packet"].endswith("T-0001.md")
     assert "must return 2" in packet and "+VALUE = 2" in packet and "?? src/new.py" in packet
     assert "exit 0" in packet and "Scope fingerprint:" in packet
@@ -645,7 +645,7 @@ def test_review_packet_without_git(proj, capsys):
     run("task", "add", "feature", "--agent", "developer", "--files", "src", "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p)
     assert run("task", "packet", "T-0001", "--project-dir", p) == 0
-    assert "Not a git repository" in (proj / ".agentnexus" / "reviews" / "T-0001.md").read_text()
+    assert "Not a git repository" in (proj / ".agentnexus" / "reviews" / "T-0001.md").read_text(encoding="utf-8")
 
 
 def test_hook_stdin_for_guard_bash_uses_project_root(proj):
@@ -656,7 +656,8 @@ def test_hook_stdin_for_guard_bash_uses_project_root(proj):
                               cwd=proj, capture_output=True).returncode
 
     assert hook("agentnexus task list") == 0
-    assert hook(f"agentnexus task list --project-dir {proj}") == 0
+    # Kabukta ters eğik çizgi kaçış karakteridir: Windows yolu da ileri eğik çizgiyle verilir.
+    assert hook(f"agentnexus task list --project-dir '{proj.as_posix()}'") == 0
     assert hook("agentnexus task list --project-dir ../side") == 2
     assert hook("agentnexus init --project-dir ../side") == 2
     assert hook("agentnexus task verify T-0001 -- sh -c 'touch pwned'") == 2

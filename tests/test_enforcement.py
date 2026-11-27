@@ -103,7 +103,7 @@ def test_read_only_roles_need_no_guards(proj, capsys):
 
 def test_enforcement_priorities_are_configurable(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"enforce_guards_for": ["normal", "high", "critical"]}
     cfg.write_text(json.dumps(data))
     start(proj, "normal")
@@ -121,7 +121,7 @@ def test_gate_is_not_evaluated_without_runtime_information():
 def test_guard_state_records_which_agents_were_guarded(proj):
     mark_guards(proj, agent_type="nexus-developer")
     mark_guards(proj, agent_type="nexus-debugger")
-    state = json.loads((proj / ".agentnexus" / "guard-state.json").read_text())
+    state = json.loads((proj / ".agentnexus" / "guard-state.json").read_text(encoding="utf-8"))
     assert state["sessions"][SESSION]["seen"] == ["write:nexus-developer", "write:nexus-debugger"]
 
 
@@ -129,7 +129,7 @@ def test_guard_state_records_which_agents_were_guarded(proj):
 
 def test_passphrase_is_never_stored_and_verifies(proj, tmp_path):
     path = userauth.set_passphrase("correct horse battery")
-    stored = path.read_text()
+    stored = path.read_text(encoding="utf-8")
     assert "correct horse" not in stored and json.loads(stored)["scheme"] == "pbkdf2-sha256"
     assert userauth.verify("correct horse battery") and not userauth.verify("wrong passphrase")
     if os.name == "posix":   # Windows'ta POSIX izin bitleri yoktur
@@ -171,7 +171,7 @@ def test_terminal_only_approval_is_labelled_as_not_authentication(proj, capsys, 
 
 def test_project_can_require_the_passphrase(proj, capsys, monkeypatch):
     cfg = proj / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"require_approval_passphrase": True}
     cfg.write_text(json.dumps(data))
     start(proj, "critical")

@@ -151,9 +151,9 @@ def test_install_preserves_existing_user_agents_and_skills(isolated_home, tmp_pa
     (claude / "skills" / "nexus" / "SKILL.md").write_text("a user skill that happens to be called nexus")
     (claude / "settings.json").write_text('{"model": "opus"}')
     assert run("install", "--project-dir", tmp_path) == 2  # çakışma raporlanır
-    assert (claude / "skills" / "nexus" / "SKILL.md").read_text() == "a user skill that happens to be called nexus"
-    assert (claude / "agents" / "mine.md").read_text() == "mine"
-    assert (claude / "settings.json").read_text() == '{"model": "opus"}'
+    assert (claude / "skills" / "nexus" / "SKILL.md").read_text(encoding="utf-8") == "a user skill that happens to be called nexus"
+    assert (claude / "agents" / "mine.md").read_text(encoding="utf-8") == "mine"
+    assert (claude / "settings.json").read_text(encoding="utf-8") == '{"model": "opus"}'
 
 
 # --- 4. projeler arası bağımsız bellek ---------------------------------------
@@ -171,7 +171,7 @@ def test_project_memory_is_isolated(tmp_path, capsys, monkeypatch):
     _, db = out_json(capsys, "task", "list", "--project-dir", b, "--json")
     assert [t["title"] for t in da["tasks"]] == ["only in A"]
     assert [t["title"] for t in db["tasks"]] == ["only in B", "also B"]
-    assert "only in B" not in (a / ".agentnexus" / "memory" / "task-board.md").read_text()
+    assert "only in B" not in (a / ".agentnexus" / "memory" / "task-board.md").read_text(encoding="utf-8")
 
 
 # --- profiller ve model hiyerarşisi -----------------------------------------
@@ -205,7 +205,7 @@ def test_install_custom_profile_via_cli(claude_dir, project):
     assert run("install", "--claude-dir", claude_dir, "--project-dir", project, "--profile", "custom") == 1
     assert run("install", "--claude-dir", claude_dir, "--project-dir", project, "--profile", "custom",
                "--model", "orchestrator=opus") == 0
-    fm = parse_frontmatter((claude_dir / "agents" / "nexus-orchestrator.md").read_text())
+    fm = parse_frontmatter((claude_dir / "agents" / "nexus-orchestrator.md").read_text(encoding="utf-8"))
     assert fm["model"] == "opus"
 
 
@@ -249,7 +249,7 @@ def installed(project, monkeypatch, isolated_home):
 
 
 def _orch_model(project):
-    return parse_frontmatter((project / ".claude" / "agents" / "nexus-orchestrator.md").read_text())["model"]
+    return parse_frontmatter((project / ".claude" / "agents" / "nexus-orchestrator.md").read_text(encoding="utf-8"))["model"]
 
 
 def test_orchestrator_status_reports_quota_unknown(installed, capsys):
@@ -267,7 +267,7 @@ def test_fallback_to_opus_and_restore_at_safe_boundary(installed, capsys):
     run("task", "move", "T-0001", "pending", "--project-dir", installed)  # güvenli sınır
     assert run("orchestrator", "use", "opus", "--project-dir", installed, "--reason", "fable quota") == 0
     assert _orch_model(installed) == "opus"
-    assert "## Mode: fallback (Opus)" in (installed / ".claude" / "agents" / "nexus-orchestrator.md").read_text()
+    assert "## Mode: fallback (Opus)" in (installed / ".claude" / "agents" / "nexus-orchestrator.md").read_text(encoding="utf-8")
     code, data = out_json(capsys, "orchestrator", "status", "--project-dir", installed, "--json")
     assert data["effective"]["fallback_active"] and data["effective"]["mode"] == "fallback"
     assert run("orchestrator", "use", "fable", "--project-dir", installed) == 0
@@ -278,20 +278,20 @@ def test_fallback_to_opus_and_restore_at_safe_boundary(installed, capsys):
 
 
 def test_fallback_only_rewrites_the_orchestrator(installed):
-    before = {p.name: p.read_text() for p in (installed / ".claude" / "agents").iterdir()}
+    before = {p.name: p.read_text(encoding="utf-8") for p in (installed / ".claude" / "agents").iterdir()}
     run("orchestrator", "use", "sonnet", "--project-dir", installed)
-    after = {p.name: p.read_text() for p in (installed / ".claude" / "agents").iterdir()}
+    after = {p.name: p.read_text(encoding="utf-8") for p in (installed / ".claude" / "agents").iterdir()}
     changed = [n for n in before if before[n] != after[n]]
     assert changed == ["nexus-orchestrator.md"]
 
 
 def test_fallback_refuses_user_edited_orchestrator(installed, capsys):
     path = installed / ".claude" / "agents" / "nexus-orchestrator.md"
-    path.write_text(path.read_text() + "\nmy rule\n")
+    path.write_text(path.read_text(encoding="utf-8") + "\nmy rule\n")
     capsys.readouterr()
     assert run("orchestrator", "use", "opus", "--project-dir", installed) == 1
     assert "modified by you" in capsys.readouterr().err
-    assert path.read_text().endswith("my rule\n")
+    assert path.read_text(encoding="utf-8").endswith("my rule\n")
 
 
 def test_restricted_orchestrator_cannot_give_final_approval(installed, capsys, isolated_home):

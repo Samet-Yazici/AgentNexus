@@ -75,7 +75,7 @@ def test_import_session_only_nexus_agents_and_idempotent(project, tmp_path):
     assert len(import_session(project, session, include_all=True)) == 1  # yalnız general-purpose kaldı
     events, bad = load_events(project)
     assert bad == 0 and len(events) == 3
-    assert "SECRET-CONTENT" not in (project / ".agentnexus" / "metrics.jsonl").read_text()
+    assert "SECRET-CONTENT" not in (project / ".agentnexus" / "metrics.jsonl").read_text(encoding="utf-8")
 
 
 def test_import_dry_run_writes_nothing(project, tmp_path):

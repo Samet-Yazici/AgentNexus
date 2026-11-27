@@ -32,7 +32,7 @@ def snapshot(root):
     if not root.exists():
         return {}
     return {
-        str(p.relative_to(root)): p.read_bytes()
+        p.relative_to(root).as_posix(): p.read_bytes()
         for p in sorted(root.rglob("*"))
         if p.is_file()
     }
@@ -149,7 +149,7 @@ def test_uninstall_reports_missing(claude_dir):
 def test_stale_manifest_entries_removed_only_if_unmodified(claude_dir):
     install(claude_dir)
     mpath = manifest_path(claude_dir)
-    data = json.loads(mpath.read_text())
+    data = json.loads(mpath.read_text(encoding="utf-8"))
     old = claude_dir / "agents" / "nexus-old.md"
     old.write_text("old", encoding="utf-8")
     from agentnexus.fsutil import sha256_text
@@ -173,7 +173,7 @@ def test_tampered_manifest_cannot_delete_foreign_files(claude_dir, tmp_path):
     outside.write_text("x", encoding="utf-8")
     from agentnexus.fsutil import sha256_text
     mpath = manifest_path(claude_dir)
-    data = json.loads(mpath.read_text())
+    data = json.loads(mpath.read_text(encoding="utf-8"))
     data["files"]["settings.json"] = sha256_text("{}")
     data["files"]["../outside.txt"] = sha256_text("x")
     data["files"]["skills/nexus-x/../../settings.json"] = sha256_text("{}")
@@ -216,7 +216,7 @@ def test_corrupt_manifest_is_an_error(claude_dir):
 def test_foreign_provider_manifest_rejected(claude_dir):
     install(claude_dir)
     mpath = manifest_path(claude_dir)
-    data = json.loads(mpath.read_text())
+    data = json.loads(mpath.read_text(encoding="utf-8"))
     data["provider"] = "codex"
     mpath.write_text(json.dumps(data))
     with pytest.raises(InstallError):

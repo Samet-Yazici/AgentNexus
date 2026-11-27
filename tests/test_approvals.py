@@ -173,7 +173,7 @@ def test_gates_command_verifies_only_in_memory(proj, capsys, isolated_home):
 
 def test_explicit_opt_out_is_visible_not_silent(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"require_verified_approval": False}
     cfg.write_text(json.dumps(data))
     approve_as_orchestrator(proj)

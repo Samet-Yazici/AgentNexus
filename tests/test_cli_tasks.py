@@ -101,7 +101,7 @@ def test_full_cli_flow_with_real_verification(proj, capsys):
 
 def test_self_healing_limit_via_cli(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["self_healing"] = {"max_attempts": 2}
     cfg.write_text(json.dumps(data))
     task(proj, "add", "a", "--files", "src")
@@ -131,7 +131,7 @@ def test_verify_refuses_inactive_task_and_missing_command(proj, capsys):
 
 def _age_heartbeat(proj, task_id, iso="2020-01-01T00:00:00+00:00"):
     path = proj / ".agentnexus" / "tasks.json"
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     for t in data["tasks"]:
         if t["id"] == task_id:
             t["heartbeat_at"] = iso
@@ -176,7 +176,7 @@ def test_live_other_session_is_not_taken_over_without_force(proj, capsys):
 
 def test_attempt_limit_updates_board_and_metrics(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["self_healing"] = {"max_attempts": 0}
     cfg.write_text(json.dumps(data))
     task(proj, "add", "a")
@@ -190,7 +190,7 @@ def test_attempt_limit_updates_board_and_metrics(proj, capsys):
 
 def test_verify_uses_configured_test_command(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"test_command": PASS_CMD}
     cfg.write_text(json.dumps(data))
     task(proj, "add", "a")
@@ -219,7 +219,7 @@ def test_session_defaults_to_claude_code_env(proj, capsys, monkeypatch):
 
 def test_invalid_config_section_is_an_error(proj, capsys):
     cfg = proj / ".agentnexus" / "config.json"
-    data = json.loads(cfg.read_text())
+    data = json.loads(cfg.read_text(encoding="utf-8"))
     data["quality_gates"] = {"require_tests": "no"}
     cfg.write_text(json.dumps(data))
     task(proj, "add", "a")
@@ -250,7 +250,7 @@ def test_verify_accepts_options_after_task_id(proj, capsys):
     code = main(["task", "verify", "T-0001", "--project-dir", str(proj), "--timeout", "60",
                  "--", *PASS_CMD, "--project-dir", "is-part-of-the-command"])
     assert code == EXIT_OK
-    data = json.loads((proj / ".agentnexus" / "tasks.json").read_text())
+    data = json.loads((proj / ".agentnexus" / "tasks.json").read_text(encoding="utf-8"))
     assert data["tasks"][0]["evidence"][0]["command"][-2:] == ["--project-dir", "is-part-of-the-command"]
 
 
