@@ -103,11 +103,13 @@ AGENTS: tuple[AgentSpec, ...] = (
 )
 
 SKILLS: dict[str, str] = {
-    "nexus": "AgentNexus entry point — use this FIRST, before editing any file, whenever the user asks "
-    "to build, add, change, fix, test, refactor, continue or resume work in the current project, and "
-    "always when the directory contains .agentnexus/ (an AgentNexus-managed project: its tasks, quality "
-    "gates and memory must be updated through this skill). Detects the project type, initialises project "
-    "memory with permission and hands the request to the nexus-orchestrator agent.",
+    "nexus": "AgentNexus entry point — use this FIRST, before creating or editing any file, whenever the "
+    "user describes software to build or a new project to start (also in an empty directory), or asks to "
+    "add, change, fix, test, refactor, continue or resume work in the current directory; and always when "
+    "the directory contains .agentnexus/ (an AgentNexus-managed project: its tasks, quality gates and "
+    "memory must be updated through this skill). Do not implement the request yourself. Detects the "
+    "project type, initialises project memory with permission and hands the request to the "
+    "nexus-orchestrator agent.",
     "nexus-init": "Initialize AgentNexus project memory (.agentnexus/) in the current repository. "
     "Use when starting AgentNexus in a project for the first time.",
     "nexus-scan": "Scan the current repository and record its architecture, stack and conventions "
