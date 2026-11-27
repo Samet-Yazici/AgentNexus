@@ -148,6 +148,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--session-id", help="locate the session under <claude-dir>/projects")
     p.add_argument("--claude-dir", type=Path, default=None, help="default: $CLAUDE_CONFIG_DIR or ~/.claude")
     p.add_argument("--all-agents", action="store_true", help="also import non-AgentNexus subagents")
+    p.add_argument("--include-unfinished", action="store_true",
+                   help="also import subagents that never finished (interrupted session); marked partial")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--json", action="store_true")
     return parser
@@ -338,6 +340,7 @@ def cmd_metrics(args: argparse.Namespace) -> int:
         session_dir = args.session_dir or metrics.find_session_dir(args.session_id, home / "projects")
         configured = metrics.configured_models(args.project_dir, home)
         entries = metrics.import_session(args.project_dir, session_dir, include_all=args.all_agents,
+                                         include_unfinished=args.include_unfinished,
                                          configured=configured, dry_run=args.dry_run)
         if args.json:
             print(json.dumps({"imported": entries, "dry_run": args.dry_run}, indent=2))
@@ -403,6 +406,13 @@ _COMMANDS = {
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Yerel kod sayfası UTF-8 değilse (ör. Windows cp1252/cp1254) ASCII dışı görev
+    # başlıkları ya da yollar yazdırılırken çökmek yerine kaçış dizisi kullanılır.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
     parser = build_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
     # `task verify ID [seçenekler] -- <komut>`: ayraçtan sonrası olduğu gibi komuttur.

@@ -166,6 +166,33 @@ def _last_probes(project_dir: Path) -> dict:
     return out
 
 
+def _recent_failures(project_dir: Path, limit: int = 5) -> list[dict]:
+    """Hook'ların kaydettiği API hataları (kota, erişilemezlik...). Kalan kota değildir."""
+    try:
+        events, _ = metrics.load_events(project_dir)
+    except (OSError, ValueError):
+        return []
+    rows = [{k: e.get(k) for k in ("at", "event", "category", "agent", "source")}
+            for e in events if e.get("event") in ("api_failure", "agent_failure")]
+    return rows[-limit:]
+
+
+def _fallback_approvals(project_dir: Path) -> list[dict]:
+    """Fable dışı bir modelin (doğrulanmış) verdiği kritik onaylar: Fable dönünce gözden geçirilebilir."""
+    try:
+        board = TaskStore(project_dir).load()
+    except (TaskError, OSError, ValueError):
+        return []
+    out = []
+    for task in board.tasks.values():
+        for e in task.evidence:
+            if e.get("kind") == "review" and e.get("reviewer") == ORCHESTRATOR and e.get("verdict") == "approve":
+                runtime = e.get("verified_runtime_model")
+                if runtime and model_family(runtime) != "fable":
+                    out.append({"task": task.id, "evidence": e["id"], "runtime_model": runtime, "at": e["at"]})
+    return out
+
+
 def cmd_orchestrator(args: argparse.Namespace) -> int:
     if args.orchestrator_command == "status":
         infos = [_orchestrator_info(scope, target) for scope, target in _installations(args.project_dir,
@@ -177,6 +204,8 @@ def cmd_orchestrator(args: argparse.Namespace) -> int:
             "active_tasks": _active_tasks(args.project_dir),
             "quota": QUOTA_UNKNOWN,
             "last_probes": _last_probes(args.project_dir),
+            "recent_failures": _recent_failures(args.project_dir),
+            "approvals_by_fallback_model": _fallback_approvals(args.project_dir),
             "native_fallback": "Claude Code's --fallback-model / fallbackModel covers an unavailable or "
                                "overloaded model, not usage limits. AgentNexus does not set it.",
         }
@@ -195,6 +224,14 @@ def cmd_orchestrator(args: argparse.Namespace) -> int:
         for model, p in data["last_probes"].items():
             state = "available" if p["available"] else f"UNAVAILABLE ({p['error']})"
             print(f"Last probe {model}: {state} at {p['at']}")
+        for f in data["recent_failures"]:
+            print(f"Recorded failure: {f['category']} ({f['event']}, agent {f['agent'] or '-'}) at {f['at']}")
+        if any(f["category"] == "rate_limit" for f in data["recent_failures"]):
+            print("A usage limit was hit. There is no automatic switch for limits: at a safe task boundary run "
+                  "'agentnexus orchestrator fallback', and 'agentnexus orchestrator restore' when the limit resets.")
+        for a in data["approvals_by_fallback_model"]:
+            print(f"Approved in fallback mode: {a['task']} {a['evidence']} by {a['runtime_model']} "
+                  "(re-examine when Fable is restored)")
         return EXIT_OK
 
     if args.orchestrator_command in ("fallback", "restore"):
@@ -475,7 +512,7 @@ def _post_agent(data: dict) -> None:
     metrics.import_session(root, session_dir, configured=configured, only_finished=True)
 
 
-_FAILURE_CATEGORIES = frozenset({"rate_limit", "overloaded", "server_error", "model_not_found", "billing_error",
+_FAILURE_CATEGORIES = frozenset({"rate_limit", "server_error", "model_not_found", "billing_error",
                                  "authentication_failed", "unknown"})
 
 

@@ -135,6 +135,10 @@ SKILLS: dict[str, str] = {
 # kaydedilir. PostToolUse(Agent) kullanılır: 2.1.332'de skill'e özel SubagentStop
 # kaydediliyor ama tetiklenmiyor (canlı doğrulandı). Komut yalnız bitmiş nexus-*
 # alt ajanlarının metriklerini içe alır ve her zaman 0 ile çıkar.
+# Resmî hook belgelerinde adı geçen StopFailure eşleştirici değerleri.
+STOP_FAILURE_CATEGORIES = ("rate_limit", "model_not_found", "server_error", "billing_error",
+                           "authentication_failed")
+
 SKILL_EXTRA_FRONTMATTER: dict[str, str] = {
     "nexus": (
         'argument-hint: "[what you want to build, change, fix or continue]"\n'
@@ -150,6 +154,18 @@ SKILL_EXTRA_FRONTMATTER: dict[str, str] = {
         "        - type: command\n"
         '          command: "agentnexus hook post-agent"\n'
         "          timeout: 30\n"
+        # StopFailure: tur bir API hatasıyla bittiğinde kategoriyi kaydeder. Olay ve
+        # eşleştirici adları resmî belgelerden; gerçek bir kota hatası üretilemediği
+        # için canlı doğrulanamadı (yanlışsa hook yalnızca hiç tetiklenmez).
+        "  StopFailure:\n"
+        + "".join(
+            f'    - matcher: "{category}"\n'
+            "      hooks:\n"
+            "        - type: command\n"
+            f'          command: "agentnexus hook stop-failure {category}"\n'
+            "          timeout: 15\n"
+            for category in STOP_FAILURE_CATEGORIES
+        )
     ),
     "nexus-brain": 'argument-hint: "[request]"\n',
 }

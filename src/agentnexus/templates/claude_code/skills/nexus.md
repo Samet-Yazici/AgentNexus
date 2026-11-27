@@ -8,7 +8,7 @@ Keep this entry step cheap: do not analyse the code yourself, and do not impleme
 
 ## 1. Detect the project
 
-Run `agentnexus detect --json`. If the command is missing, tell the user that AgentNexus' command-line tool is not on `PATH` (install with `pipx install agentnexus` or from a checkout) and stop.
+Run `agentnexus detect --json`. If the command is missing, tell the user that AgentNexus' command-line tool is not on `PATH` (it is installed from a checkout of the AgentNexus repository, e.g. `pipx install <path-to-checkout>`; it is not published on PyPI) and stop.
 
 Use only the reported `project_root` from now on — pass `--project-dir <project_root>` to every `agentnexus` command. Never read or write another directory's `.agentnexus/`.
 
@@ -41,11 +41,11 @@ Invoke the `nexus-orchestrator` agent **in the foreground** (`run_in_background:
 
 If it returns `QUESTION:`, ask the user that question, then invoke the orchestrator again with the answer and its previous `CONTEXT:` (its state is persisted in `.agentnexus/`).
 
-If the orchestrator cannot run (model unavailable, usage limit reached), do **not** pretend it ran. Tell the user, show `agentnexus orchestrator status`, and offer the documented fallback: `agentnexus orchestrator use opus` (applies at the next safe task boundary; `use fable` restores it).
+If the orchestrator cannot run (model unavailable, usage limit reached), do **not** pretend it ran. Tell the user, show `agentnexus orchestrator status`, and offer the documented fallback: `agentnexus orchestrator fallback` (Fable → Opus → Sonnet; applies only at a safe task boundary) and `agentnexus orchestrator restore` to return to Fable later. Completed tasks and project memory are untouched by the switch.
 
 ## 5. Report
 
-Relay the orchestrator's report: completed / failed / blocked tasks, evidence, open findings, next step. Metrics for finished AgentNexus subagents are imported automatically by this skill's `PostToolUse` hook (on the `Agent` tool) when the project is initialised; `agentnexus metrics summary` shows them. Report tokens and runtime models only as that command shows them.
+Relay the orchestrator's report: completed / failed / blocked tasks, evidence, open findings, next step. If a critical task waits for approval, tell the user they can approve it themselves in their own terminal with `agentnexus task approve <ID>`; never record an approval for them. Metrics for finished AgentNexus subagents are imported automatically by this skill's `PostToolUse` hook (on the `Agent` tool) when the project is initialised; `agentnexus metrics summary` shows them. Report tokens and runtime models only as that command shows them.
 
 ## Safety
 

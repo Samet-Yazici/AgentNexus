@@ -6,6 +6,8 @@ import hashlib
 import os
 import tempfile
 import time
+from contextlib import contextmanager
+from typing import Iterator
 from pathlib import Path
 
 
@@ -72,3 +74,62 @@ def atomic_write_text(path: Path, text: str) -> None:
         except FileNotFoundError:
             pass
         raise
+
+
+class LockTimeout(TimeoutError):
+    """Kilit süresinde alınamadı."""
+
+
+if os.name == "nt":  # pragma: no cover - Windows'ta CI kapsar
+    import msvcrt
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def file_lock(path: Path, timeout: float = 10.0) -> Iterator[None]:
+    """İşletim sistemi düzeyinde özel kilit (POSIX `flock`, Windows `msvcrt.locking`).
+
+    Kilit dosyası kalıcıdır ve silinmez; süreç ölürse işletim sistemi kilidi
+    bırakır, bu yüzden "bayat kilidi temizle" mantığına — ve yarışlarına — gerek yoktur.
+    """
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o644)
+    except OSError as exc:
+        raise LockTimeout(f"cannot open lock file {path}: {exc}") from exc
+    deadline = time.monotonic() + timeout
+    try:
+        while not _try_lock(fd):
+            if time.monotonic() > deadline:
+                raise LockTimeout(f"timed out waiting for {path}; another agentnexus process holds it")
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Iterator
 
 from agentnexus import gates
-from agentnexus.fsutil import atomic_write_text, safe_join
+from agentnexus.fsutil import LockTimeout, atomic_write_text, file_lock, safe_join
 from agentnexus.memory import MEMORY_DIRNAME
 from agentnexus.profiles import READ_ONLY_ROLES, ROLES
 from agentnexus.settings import PRIORITIES, SEVERITIES
@@ -813,23 +813,11 @@ class TaskStore:
         lock = safe_join(self.project_dir, LOCK_RELPATH)
         if not lock.parent.is_dir():
             raise TaskError(f"{lock.parent} not found (run 'agentnexus init')")
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(str(lock), flags, 0o644)
-        except OSError as exc:
-            raise TaskError(f"cannot open lock file {lock}: {exc}") from exc
-        deadline = time.monotonic() + self.lock_timeout
-        try:
-            while not _try_lock(fd):
-                if time.monotonic() > deadline:
-                    raise TaskError(f"timed out waiting for {lock}; another agentnexus process holds it")
-                time.sleep(0.05)
-            try:
+            with file_lock(lock, self.lock_timeout):
                 yield
-            finally:
-                _unlock(fd)
-        finally:
-            os.close(fd)
+        except LockTimeout as exc:
+            raise TaskError(str(exc)) from exc
 
     @contextmanager
     def transaction(self) -> Iterator[Board]:
@@ -843,32 +831,3 @@ class TaskStore:
                     atomic_write_text(self.path, board.to_json())
                 raise
             atomic_write_text(self.path, board.to_json())
-
-
-if os.name == "nt":  # pragma: no cover - Windows'ta CI kapsar
-    import msvcrt
-
-    def _try_lock(fd: int) -> bool:
-        try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            return True
-        except OSError:
-            return False
-
-    def _unlock(fd: int) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-
-else:
-    import fcntl
-
-    def _try_lock(fd: int) -> bool:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except OSError:
-            return False
-
-    def _unlock(fd: int) -> None:
-        fcntl.flock(fd, fcntl.LOCK_UN)

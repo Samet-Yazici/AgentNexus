@@ -102,12 +102,20 @@ def plan_install(
         elif asset.relpath not in recorded:
             if on_disk is None:
                 plan.actions.append(Action(CREATE, asset.relpath, "", asset.content, new_digest))
+            elif on_disk == new_digest:
+                # İçerik yazacağımızla birebir aynı: yarıda kesilmiş bir kurulumdan
+                # kalmış dosya. Sahiplenilir (üzerine yazılacak bir fark yok).
+                plan.actions.append(Action(UNCHANGED, asset.relpath, "identical file adopted", digest=new_digest))
             else:
                 plan.actions.append(
                     Action(CONFLICT, asset.relpath, "file exists and is not managed by AgentNexus")
                 )
         elif on_disk is None:
             plan.actions.append(Action(CREATE, asset.relpath, "was missing", asset.content, new_digest))
+        elif on_disk == new_digest:
+            # Kayıtlı özetten farklı olsa da hedef içerikle aynı: yarıda kesilmiş bir
+            # yükseltmede dosya yazılmış ama manifesto güncellenememiş.
+            plan.actions.append(Action(UNCHANGED, asset.relpath, digest=new_digest))
         elif on_disk != recorded[asset.relpath]:
             plan.actions.append(
                 Action(PRESERVE, asset.relpath, "modified by user; not overwritten", digest=on_disk)
@@ -197,7 +205,24 @@ def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
     target = plan.target_dir
     if plan.operation == "install":
         previous = load_manifest(target)
-        files: dict[str, str] = {}
+        # Manifesto her değişiklikten sonra yazılır: süreç yarıda ölürse diskteki
+        # dosyalar ile manifesto en fazla tek dosya kadar ayrışır ve bir sonraki
+        # `install` kaldığı yerden tamamlar (çakışma ya da "kullanıcı düzenledi"
+        # yanlış teşhisi olmadan).
+        files: dict[str, str] = dict(previous.files) if previous else {}
+
+        def checkpoint() -> None:
+            save_manifest(
+                target,
+                Manifest(
+                    provider=adapter.name,
+                    version=__version__,
+                    profile=plan.profile,
+                    models=plan.models,
+                    files=files,
+                ),
+            )
+
         for action in plan.actions:
             if action.kind in _WRITES and not _still_as_planned(target, action):
                 _demote(action, CONFLICT if action.kind == CREATE else PRESERVE)
@@ -205,6 +230,7 @@ def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
                 assert action.content is not None and action.digest is not None
                 atomic_write_text(safe_join(target, action.relpath), action.content)
                 files[action.relpath] = action.digest
+                checkpoint()
             elif action.kind == UNCHANGED:
                 assert action.digest is not None
                 files[action.relpath] = action.digest
@@ -212,6 +238,8 @@ def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
                 # Kullanıcının düzenlediği dosyayı sahipliğinden çıkarmıyoruz; orijinal
                 # özeti tutuyoruz ki kaldırma sırasında yine "düzenlenmiş" olarak korunsun.
                 files[action.relpath] = previous.files[action.relpath]
+            elif action.kind == CONFLICT:
+                files.pop(action.relpath, None)
             elif action.kind == REMOVE_STALE:
                 if not _still_as_planned(target, action):
                     _demote(action, PRESERVE)
@@ -219,16 +247,11 @@ def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
                 path = safe_join(target, action.relpath)
                 path.unlink()
                 _prune_empty_parents(path, target)
-        save_manifest(
-            target,
-            Manifest(
-                provider=adapter.name,
-                version=__version__,
-                profile=plan.profile,
-                models=plan.models,
-                files=files,
-            ),
-        )
+                files.pop(action.relpath, None)
+                checkpoint()
+            elif action.kind in (MISSING,):
+                files.pop(action.relpath, None)
+        checkpoint()
         return
 
     if plan.operation == "uninstall":

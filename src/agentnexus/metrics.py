@@ -22,11 +22,14 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agentnexus.fsutil import safe_join
+from agentnexus.fsutil import LockTimeout, file_lock, safe_join
 from agentnexus.manifest import ManifestError, load_manifest
 from agentnexus.memory import MEMORY_DIRNAME, memory_root
 
 METRICS_RELPATH = f"{MEMORY_DIRNAME}/metrics.jsonl"
+METRICS_LOCK_RELPATH = f"{MEMORY_DIRNAME}/metrics.lock"
+MAX_MODELS = 8            # bir transcript'ten kaydedilecek en fazla farklı model
+MAX_TOKEN_VALUE = 10**12  # bundan büyük sayaç bozuk veri sayılır
 TRANSCRIPT_SOURCE = "claude-code-transcript"
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 _SESSION_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
@@ -129,13 +132,16 @@ def parse_transcript(path: Path) -> dict:
     usage_seen = False
     for msg in messages.values():
         model = msg.get("model")
-        if isinstance(model, str) and model and not model.startswith("<") and model not in models:
+        if (isinstance(model, str) and 0 < len(model) <= 100 and not model.startswith("<")
+                and model not in models and len(models) < MAX_MODELS):
             models.append(model)
         u = msg.get("usage")
         if isinstance(u, dict):
             for k in USAGE_KEYS:
                 v = u.get(k)
-                if isinstance(v, int) and not isinstance(v, bool):
+                # Yalnız makul, negatif olmayan tamsayılar: biçim değişirse ya da veri
+                # bozulursa sayı uydurmak yerine alan atlanır.
+                if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_TOKEN_VALUE:
                     usage[k] += v
                     usage_seen = True
     duration = None
@@ -174,6 +180,7 @@ def import_transcript(
     session: str | None,
     configured: dict[str, str] | None = None,
     dry_run: bool = False,
+    partial: bool = False,
 ) -> dict | None:
     """Tek bir alt ajan transcript'ini içe alır.
 
@@ -194,6 +201,9 @@ def import_transcript(
         "configured_model": (configured or {}).get(role) if role else None,
         **parsed,
     }
+    if partial:
+        # Alt ajanın bittiği doğrulanamadı: sayılar eksik olabilir.
+        entry["partial"] = True
     if not dry_run:
         record(project_dir, "agent_invocation", **{k: v for k, v in entry.items() if k != "event"})
     return entry
@@ -218,39 +228,63 @@ def import_session(
     configured: dict[str, str] | None = None,
     dry_run: bool = False,
     only_finished: bool = False,
+    include_unfinished: bool = False,
 ) -> list[dict]:
-    """Bir oturumun alt ajan transcript'lerini içe alır (tekrar içe alma yapmaz)."""
+    """Bir oturumun alt ajan transcript'lerini içe alır (tekrar içe alma yapmaz).
+
+    * `only_finished` (hook'lar): yalnız `meta.json`'da `finished: true` olanlar.
+    * Elle içe almada: açıkça `finished: false` olanlar atlanır; `include_unfinished`
+      ile alınırsa kayıt `partial: true` olarak işaretlenir (yarıda kesilmiş oturum).
+    * Okuma-kontrol-yazma bir dosya kilidi altındadır: aynı anda çalışan iki hook
+      aynı çağrıyı iki kez kaydedemez.
+    """
     sub = session_dir / "subagents"
     if not sub.is_dir():
         raise MetricsError(f"{sub} not found; nothing to import")
+    if dry_run or not memory_root(project_dir).is_dir():
+        return _import_session_locked(project_dir, sub, session_dir.name, include_all, configured or {},
+                                      True, only_finished, include_unfinished)
+    try:
+        with file_lock(safe_join(project_dir, METRICS_LOCK_RELPATH)):
+            return _import_session_locked(project_dir, sub, session_dir.name, include_all, configured or {},
+                                          dry_run, only_finished, include_unfinished)
+    except LockTimeout as exc:
+        raise MetricsError(str(exc)) from exc
+
+
+def _import_session_locked(project_dir, sub, session, include_all, configured, dry_run, only_finished,
+                           include_unfinished) -> list[dict]:
     events, _ = load_events(project_dir)
     known = {e.get("agent_id") for e in events if e.get("event") == "agent_invocation" and e.get("agent_id")}
-    configured = configured or {}
     out = []
     for transcript in sorted(sub.glob("agent-*.jsonl")):
         agent_id = transcript.stem.removeprefix("agent-")
         if agent_id in known:
             continue
         meta_path = transcript.with_suffix(".meta.json")
-        agent_type = None
         meta: dict = {}
         if meta_path.is_file():
             try:
-                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                loaded = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
                 meta = loaded if isinstance(loaded, dict) else {}
-            except json.JSONDecodeError:
+            except (OSError, json.JSONDecodeError):
                 meta = {}
-            agent_type = meta.get("agentType")
-        if only_finished and meta.get("finished") is not True:
+        agent_type = meta.get("agentType") if isinstance(meta.get("agentType"), str) else None
+        finished = meta.get("finished")
+        if only_finished and finished is not True:
             # Hâlâ çalışan (ör. arka plan) alt ajanın yarım transcript'i içe
             # alınırsa tekilleştirme yüzünden eksik sayılar kalıcılaşır.
             continue
-        if not isinstance(agent_type, str):
-            agent_type = None
+        if finished is False and not include_unfinished:
+            continue
         if not include_all and not (agent_type or "").startswith("nexus-"):
             continue
-        entry = import_transcript(project_dir, transcript, agent_type=agent_type, agent_id=agent_id,
-                                  session=session_dir.name, configured=configured, dry_run=dry_run)
+        try:
+            entry = import_transcript(project_dir, transcript, agent_type=agent_type, agent_id=agent_id,
+                                      session=session, configured=configured, dry_run=dry_run,
+                                      partial=finished is not True)
+        except OSError:
+            continue  # okunamayan transcript: atla, uydurma
         if entry is not None:
             out.append(entry)
     return out
@@ -274,9 +308,16 @@ def task_durations(board) -> list[dict]:
 
 def summarize(events: list[dict], configured: dict[str, str]) -> dict:
     agents: dict[str, dict] = {}
+    seen_ids: set[str] = set()
     for e in events:
         if e.get("event") not in ("agent_invocation", "agent_invocation_reported"):
             continue
+        # Savunma: aynı alt ajan iki kez kaydedilmişse (eski sürüm) bir kez say.
+        agent_id = e.get("agent_id")
+        if isinstance(agent_id, str):
+            if agent_id in seen_ids:
+                continue
+            seen_ids.add(agent_id)
         name = e.get("agent") or "unknown"
         a = agents.setdefault(name, {
             "invocations": 0, "from_transcript": 0, "reported_only": 0,

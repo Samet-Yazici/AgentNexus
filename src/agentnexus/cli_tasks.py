@@ -192,9 +192,23 @@ def _line(t: Task) -> str:
     return f"  {t.id} {t.state:<9} {t.priority:<8} {t.title}{agent}{deps}{extra}"
 
 
+def json_text(data) -> str:
+    """Okunur (UTF-8) JSON; konsol kodlayamıyorsa ASCII-güvenli JSON.
+
+    `backslashreplace` JSON için geçersiz `\\xNN` kaçışları üretir; makine-okunur
+    çıktı her kod sayfasında geçerli JSON kalmalıdır (ör. Windows cp1252).
+    """
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    try:
+        text.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+    except (UnicodeEncodeError, LookupError):
+        text = json.dumps(data, indent=2, ensure_ascii=True)
+    return text
+
+
 def _emit(args: argparse.Namespace, data, text: str) -> None:
     if getattr(args, "json", False):
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+        print(json_text(data))
     else:
         print(text)
 
@@ -412,7 +426,7 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
     elif cmd == "show":
         t = board.get(args.task_id)
         if args.json:
-            print(json.dumps(t.to_dict(), indent=2, ensure_ascii=False))
+            print(json_text(t.to_dict()))
         else:
             print(_line(t).strip())
             if t.description:
