@@ -169,6 +169,9 @@ class Task:
     claim: dict | None = None
     # Görev çalışma alanı: {mode: "worktree"|"shared", path, branch, base, reason, ...}.
     workspace: dict | None = None
+    # Bu görevin gidermeyi üstlendiği, BAŞKA görevlere ait bulgular: ["T-0001:F-3", …].
+    # Görev kalite kapılarından geçip tamamlandığında bu bulgular kanıtla birlikte kapatılır.
+    fixes: list[str] = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
     attempts: list[dict] = field(default_factory=list)
@@ -234,6 +237,7 @@ class OwnershipError(TaskError):
 _FIELD_TYPES = {
     "title": str, "description": str, "blocked_reason": str, "created_at": str, "updated_at": str,
     "depends_on": list, "files": list, "attempts": list, "evidence": list, "findings": list, "history": list,
+    "fixes": list,
     "auto_blocked": bool,
 }
 _OPTIONAL_TYPES = {"key": str, "session": str, "heartbeat_at": str, "significant": bool, "requires_tests": bool}
@@ -435,6 +439,7 @@ class Board:
         significant: bool | None = None,
         requires_tests: bool | None = None,
         kind: str = "change",
+        fixes: list[str] | None = None,
     ) -> tuple[Task, bool]:
         """Görev ekler. Aynı `key` ile görev varsa onu döndürür (created=False)."""
         title = title.strip()
@@ -456,6 +461,9 @@ class Board:
         scopes = [f.strip() for f in (files or []) if f.strip()]
         for f in scopes:
             normalize_scope(f)
+        refs = list(dict.fromkeys(fixes or []))
+        for ref in refs:
+            self._finding_ref(ref)  # görev ve bulgu var mı? (yoksa TaskError)
         task = Task(
             id=f"T-{self.next_id:04d}",
             title=title,
@@ -468,6 +476,7 @@ class Board:
             significant=significant,
             requires_tests=requires_tests,
             kind=kind,
+            fixes=refs,
             created_at=iso(now),
             updated_at=iso(now),
         )
@@ -853,19 +862,90 @@ class Board:
         self._touch(task, now)
         return finding
 
-    def resolve_finding(self, task_id: str, finding_id: str, *, note: str, now: datetime) -> dict:
+    def _finding_ref(self, ref: str) -> tuple[Task, dict]:
+        """`T-0001:F-3` → (görev, bulgu)."""
+        task_id, sep, finding_id = ref.partition(":")
+        if not sep or not _ID_RE.match(task_id) or not re.match(r"^F-\d+$", finding_id):
+            raise TaskError(f"invalid finding reference {ref!r}; expected the form T-0001:F-3")
         task = self.get(task_id)
-        self._require_open(task)
         for f in task.findings:
             if f["id"] == finding_id:
-                if not note.strip():
-                    raise TaskError("a resolution note is required")
-                f["status"] = "resolved"
-                f["resolution"] = note.strip()[:2000]
-                f["resolved_at"] = iso(now)
-                task.updated_at = iso(now)
-                return f
+                return task, f
         raise TaskError(f"{task_id} has no finding {finding_id!r}")
+
+    def _corrective_evidence(self, corrective: Task, finding: dict) -> dict:
+        """Bir düzeltme görevinin bir bulguyu kapatabilmesi için gereken DOĞRULANMIŞ kanıt.
+
+        Düzeltme görevi kalite kapılarından geçip tamamlanmış ve bulgudan SONRA
+        tamamlanmış olmalıdır. Kanıt olarak son geçen (AgentNexus'un koşturduğu) test
+        koşusu ve varsa bütünleştirme commit'i kaydedilir.
+        """
+        if corrective.state != COMPLETED:
+            raise TaskError(f"{corrective.id} is {corrective.state}; a finding can only be closed by a corrective "
+                            "task that has completed (passed its quality gates)")
+        done = next((h["at"] for h in reversed(corrective.history) if h.get("to") == COMPLETED), "")
+        if not done or done < finding.get("at", ""):
+            raise TaskError(f"{corrective.id} was completed before the finding was recorded; it cannot be its fix")
+        tests = [e for e in corrective.evidence if e.get("kind") == "test" and e.get("source") == "executed"
+                 and e.get("exit_code") == 0 and e.get("epoch", 0) == corrective.epoch]
+        integration = next((e for e in reversed(corrective.evidence) if e.get("kind") == "integration"), None)
+        return {"task": corrective.id, "completed_at": done,
+                "test": tests[-1]["id"] if tests else None,
+                "commit": integration.get("commit") if integration else None}
+
+    def resolve_finding(self, task_id: str, finding_id: str, *, note: str, now: datetime,
+                        by: str | None = None) -> dict:
+        """Bir bulguyu kapatır.
+
+        Görev açıkken: not yeterlidir (v0.2.x davranışı). Görev TAMAMLANMIŞSA bulgu
+        yalnız, kapılardan geçip tamamlanmış bir düzeltme görevi gösterilerek (`by`)
+        kapatılabilir; kayda o görevin kimliği ve kanıtı yazılır. Bulgunun kendisi,
+        görevin kanıtları ve onayları değişmez; görev geçmişine bir satır eklenir.
+        """
+        task = self.get(task_id)
+        if not note.strip():
+            raise TaskError("a resolution note is required")
+        finding = next((f for f in task.findings if f["id"] == finding_id), None)
+        if finding is None:
+            raise TaskError(f"{task_id} has no finding {finding_id!r}")
+        evidence = None
+        if by is not None:
+            if by == task_id:
+                raise TaskError("a task cannot be the corrective task for its own finding")
+            evidence = self._corrective_evidence(self.get(by), finding)
+        elif task.state == COMPLETED:
+            raise TaskError(f"{task_id} is completed. Its findings are closed by a later corrective task: add one "
+                            f"with '--fixes {task_id}:{finding_id}' (closed automatically when it completes), or "
+                            f"name a completed one: 'agentnexus task resolve {task_id} {finding_id} --by T-xxxx "
+                            "--note …'")
+        if finding.get("status") == "resolved":
+            return finding
+        finding["status"] = "resolved"
+        finding["resolution"] = note.strip()[:2000]
+        finding["resolved_at"] = iso(now)
+        if evidence is not None:
+            finding["resolved_by"] = evidence
+            task.history.append({"at": iso(now), "from": task.state, "to": task.state, "session": None,
+                                 "note": f"finding {finding_id} resolved by {evidence['task']}"
+                                         + (f" (test {evidence['test']})" if evidence["test"] else "")
+                                         + (f" (commit {str(evidence['commit'])[:10]})" if evidence["commit"] else "")})
+        task.updated_at = iso(now)
+        return finding
+
+    def close_linked_findings(self, task_id: str, now: datetime) -> list[str]:
+        """Tamamlanan düzeltme görevinin üstlendiği (`fixes`) bulguları kanıtla kapatır."""
+        task = self.get(task_id)
+        closed = []
+        for ref in task.fixes:
+            try:
+                owner, finding = self._finding_ref(ref)
+                if finding.get("status") != "resolved":
+                    self.resolve_finding(owner.id, finding["id"], note=f"fixed by {task.id}: {task.title}",
+                                         now=now, by=task.id)
+                    closed.append(ref)
+            except TaskError:
+                continue  # bulgu artık yoksa ya da kanıt koşulu sağlanmıyorsa açık kalır
+        return closed
 
     def attempt(self, task_id: str, *, agent: str | None, note: str, max_attempts: int,
                 session: str | None, now: datetime) -> Task:
@@ -918,6 +998,7 @@ class Board:
             raise GateError(task_id, results)
         task.session = None
         self._log(task, COMPLETED, "quality gates passed", session, now)
+        self.close_linked_findings(task.id, now)
         return results
 
     def fail(self, task_id: str, *, reason: str, session: str | None, now: datetime) -> Task:

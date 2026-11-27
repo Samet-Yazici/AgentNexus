@@ -105,12 +105,24 @@ def parse_review_command(words: list[str]) -> dict | None:
             "verdict": options["--verdict"]}
 
 
+def _matching_segments(command: str, task_id: str, verdict: str, reviewer: str = "orchestrator") -> list[int]:
+    """Komut içinde, birebir bu görev/kimlik/karar için olan `task review` çağrılarının sıra numaraları.
+
+    Bir araç çağrısı birden çok komutu zincirleyebilir (`…review A ; …review B`); her biri
+    AYRI bir çağrıdır ve ayrı bir kaydı doğrular.
+    """
+    wanted = {"task_id": task_id, "reviewer": reviewer, "verdict": verdict}
+    return [i for i, words in enumerate(_segments(command)) if parse_review_command(words) == wanted]
+
+
 def _matches(command: str, task_id: str, verdict: str, reviewer: str = "orchestrator") -> bool:
-    for words in _segments(command):
-        parsed = parse_review_command(words)
-        if parsed == {"task_id": task_id, "reviewer": reviewer, "verdict": verdict}:
-            return True
-    return False
+    return bool(_matching_segments(command, task_id, verdict, reviewer))
+
+
+def legacy_marker(call_id: str, reviewer: str, verdict: str) -> str:
+    """v0.3.0 öncesi kayıtlar araç çağrısının TAMAMINI tek kimlikle tüketirdi (`dosya:kimlik`).
+    Öyle bir kaydın tükettiği şey, o çağrıdaki kendi kimlik/karar komutudur."""
+    return f"{call_id}|{reviewer}|{verdict}"
 
 
 def _transcripts(session: str, projects_dir: Path) -> list[tuple[Path, str]]:
@@ -143,9 +155,12 @@ def find_issuer(session: str, projects_dir: Path, project_root: Path, task_id: s
     Aday: bu projede (`cwd`), kayıttan en fazla `WINDOW` önce verilmiş, kayıttan
     SONRA verilmemiş, başka bir kayıt tarafından TÜKETİLMEMİŞ ve birebir bu
     görev/kimlik/karar için olan `agentnexus task review` çağrısı. Birden çok
-    aday varsa kayda en yakın (en geç) olan seçilir. Her araç çağrısı yalnız bir
-    kaydı doğrulayabilir: bir kez verilmiş gerçek onay, sonradan kaydedilen
-    başka bir kayda "tekrar oynatılamaz".
+    aday varsa kayda en yakın (en geç) olan seçilir.
+
+    Bağlama birimi araç çağrısının içindeki TEK komuttur (`dosya:çağrı#sıra`): zincirlenmiş
+    bir Bash çağrısındaki her `task review` komutu yalnız bir kaydı doğrulayabilir. Böylece
+    aynı çağrıda verilen inceleyici, güvenlik ve orkestratör kararları ayrı ayrı doğrulanır;
+    bir kez verilmiş gerçek bir onay ise sonradan yazılan başka bir kayda "tekrar oynatılamaz".
     """
     recorded = _parse_time(recorded_at)
     if recorded is None:
@@ -183,15 +198,20 @@ def find_issuer(session: str, projects_dir: Path, project_root: Path, task_id: s
                             and block.get("name") in _SHELL_TOOLS):
                         continue
                     command = (block.get("input") or {}).get("command")
-                    if not (isinstance(command, str) and _matches(command, task_id, verdict, reviewer)):
+                    if not isinstance(command, str):
                         continue
                     raw_id = block.get("id") if isinstance(block.get("id"), str) else f"{number}:{index}"
                     call_id = f"{path.name}:{raw_id}"  # transcript'e özgü: kimlik çakışması tüketimi bozmasın
-                    if call_id in consumed:
-                        continue
-                    if best is None or stamp > best["_stamp"]:
-                        best = {"_stamp": stamp, "model": model, "agent_type": agent_type,
-                                "transcript": path.name, "tool_use_id": call_id}
+                    if legacy_marker(call_id, reviewer, verdict) in consumed:
+                        continue  # eski biçimli bir kayıt bu çağrıdaki aynı kimlik/karar komutunu tüketmiş
+                    for segment in _matching_segments(command, task_id, verdict, reviewer):
+                        key = f"{call_id}#{segment}"
+                        if key in consumed:
+                            continue
+                        if best is None or stamp > best["_stamp"]:
+                            best = {"_stamp": stamp, "model": model, "agent_type": agent_type,
+                                    "transcript": path.name, "tool_use_id": key}
+                        break  # bu çağrıdaki ilk tüketilmemiş eşleşen komut
     if best is None:
         return None
     best.pop("_stamp")
@@ -210,6 +230,10 @@ def verify_task_approvals(task, project_root: Path, projects_dir: Path, now: dat
     """
     reviews = [e for e in task.evidence if e.get("kind") == "review"]
     consumed = {e["issuer_tool_use_id"] for e in reviews if e.get("issuer_tool_use_id")}
+    for e in reviews:
+        used = e.get("issuer_tool_use_id")
+        if used and "#" not in used:
+            consumed.add(legacy_marker(used, e.get("reviewer", ""), e.get("verdict", "")))
     verified = 0
     for ev in reviews:
         if ev.get("issuer_tool_use_id") or not ev.get("session") or ev.get("reviewer") == "user":

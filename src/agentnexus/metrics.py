@@ -334,6 +334,9 @@ def summarize(events: list[dict], configured: dict[str, str]) -> dict:
             "invocations": 0, "from_transcript": 0, "reported_only": 0,
             "configured_model": configured.get(name.removeprefix("nexus-")),
             "runtime_models": [], "tokens": None, "duration_s": 0.0, "reported_duration_s": 0.0,
+            # Model çağrısı sayısı: dökümdeki tekil asistan mesajları. Dökümü olmayan (yalnız
+            # bildirilmiş) çağrılar için bilinmez → None kalır, sıfır yazılmaz.
+            "model_calls": None,
         })
         a["invocations"] += 1
         if e.get("source") == TRANSCRIPT_SOURCE:
@@ -345,6 +348,8 @@ def summarize(events: list[dict], configured: dict[str, str]) -> dict:
                 a["tokens"] = a["tokens"] or {k: 0 for k in USAGE_KEYS}
                 for k in USAGE_KEYS:
                     a["tokens"][k] += int(e["tokens"].get(k, 0))
+            if isinstance(e.get("messages"), int) and not isinstance(e.get("messages"), bool):
+                a["model_calls"] = (a["model_calls"] or 0) + e["messages"]
         else:
             a["reported_only"] += 1
         # Ölçülen (transcript) ve bildirilen süre ayrı tutulur; karıştırılmaz.
@@ -352,8 +357,22 @@ def summarize(events: list[dict], configured: dict[str, str]) -> dict:
             key = "duration_s" if e.get("source") == TRANSCRIPT_SOURCE else "reported_duration_s"
             a[key] = round(a.get(key, 0.0) + e["duration_s"], 3)
     verifications = [e for e in events if e.get("event") == "verification"]
+    measured = [a for a in agents.values() if a["tokens"]]
+    totals = {
+        "invocations": sum(a["invocations"] for a in agents.values()),
+        "model_calls": sum(a["model_calls"] or 0 for a in agents.values()) if any(
+            a["model_calls"] is not None for a in agents.values()) else None,
+        "tokens": ({k: sum(a["tokens"][k] for a in measured) for k in USAGE_KEYS} if measured else None),
+        "agent_duration_s": round(sum(a["duration_s"] for a in agents.values()), 3),
+    }
     return {
         "agents": agents,
+        "totals": totals,
+        # Claude Code bu değerleri AgentNexus'a vermez: tahmin edilmez, "bilinmiyor" yazılır.
+        "cost_usd": None,
+        "remaining_quota": None,
+        "unavailable": {"cost_usd": "not reported to AgentNexus by Claude Code",
+                        "remaining_quota": "not exposed by Claude Code"},
         "verifications": {
             "runs": len(verifications),
             "passed": sum(1 for e in verifications if e.get("exit_code") == 0),

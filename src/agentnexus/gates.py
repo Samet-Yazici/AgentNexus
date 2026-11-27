@@ -147,8 +147,10 @@ def _fingerprint_problem(evidence: dict, fingerprint: str | None, what: str) -> 
 
 
 # Bu metni ajanlar da görür: onayın KULLANICIYA ait olduğunu ve ajanın onu çalıştırmaması gerektiğini söyler.
-_USER_ALTERNATIVE = ("otherwise only the USER can approve it, in their own terminal ('agentnexus task approve "
-                     "{id}'); agents must not run that command — report this to the user instead")
+_USER_ALTERNATIVE = ("otherwise only the USER can approve it, by running 'agentnexus task approve {id}' in a "
+                     "terminal application OUTSIDE Claude (in Claude Desktop the built-in terminal panel and '!' "
+                     "commands run inside Claude and are refused: open Terminal, iTerm or PowerShell); agents must "
+                     "not run that command — report this to the user instead")
 
 
 def _user_confirmation(evidence: dict, gate: str, settings: dict) -> GateResult:

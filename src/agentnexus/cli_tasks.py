@@ -77,6 +77,9 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     g = p.add_mutually_exclusive_group()
     g.add_argument("--tests", dest="requires_tests", action="store_true", default=None)
     g.add_argument("--no-tests", dest="requires_tests", action="store_false")
+    p.add_argument("--fixes", action="append", default=[], metavar="TASK_ID:FINDING_ID",
+                   help="a finding of ANOTHER task that this task corrects, e.g. T-0001:F-3 (repeatable); it is "
+                        "closed, with this task's evidence, when this task completes")
     p.add_argument("--kind", choices=("change", "fix"), default=None,
                    help="fix = bug fix: completion needs a failing run recorded before the passing one "
                         "(default: fix for the debugger role, otherwise change)")
@@ -174,6 +177,9 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("task_id")
     p.add_argument("finding_id")
     p.add_argument("--note", required=True)
+    p.add_argument("--by", default=None, metavar="TASK_ID",
+                   help="the completed corrective task that fixed it (required when the finding's task is "
+                        "already completed)")
 
     p = common(tsub.add_parser("attempt", help="record a correction attempt (bounded)"))
     p.add_argument("task_id")
@@ -426,6 +432,7 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
                 description=args.description, depends_on=args.depends, files=args.files,
                 key=args.key, significant=args.significant, requires_tests=args.requires_tests,
                 kind=args.kind or ("fix" if (args.agent or "").removeprefix("nexus-") == "debugger" else "change"),
+                fixes=args.fixes,
             )
             result = {"created": created, "task": _summary(task)}
             text = (f"Added: {task.id} {task.title}" if created
@@ -469,9 +476,11 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
             result = {"finding": finding}
             text = f"{args.task_id}: finding {finding['id']} ({finding['severity']}) recorded"
         elif cmd == "resolve":
-            finding = board.resolve_finding(args.task_id, args.finding_id, note=args.note, now=now)
+            finding = board.resolve_finding(args.task_id, args.finding_id, note=args.note, now=now, by=args.by)
             result = {"finding": finding}
-            text = f"{args.task_id}: finding {finding['id']} resolved"
+            text = f"{args.task_id}: finding {finding['id']} resolved" + (
+                f" by {args.by} ({(finding.get('resolved_by') or {}).get('test') or 'no test evidence'})"
+                if args.by else "")
         elif cmd == "attempt":
             task = board.attempt(args.task_id, agent=args.agent, note=args.note,
                                  max_attempts=max_attempts, session=session, now=now)
@@ -571,7 +580,10 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
                     from agentnexus.cli_flow import _evidence_line
                     print(f"  {_evidence_line(e)}")
             for f in t.findings:
-                print(f"  {f['id']} [{f['severity']}] {f['status']}: {f['summary']}")
+                by = f" (by {f['resolved_by']['task']})" if isinstance(f.get("resolved_by"), dict) else ""
+                print(f"  {f['id']} [{f['severity']}] {f['status']}{by}: {f['summary']}")
+            if t.fixes:
+                print(f"  corrects: {', '.join(t.fixes)}")
             for h in t.history[-8:]:
                 print(f"  {h['at']} {h['from']} -> {h['to']} {h['note']}")
     elif cmd == "next":

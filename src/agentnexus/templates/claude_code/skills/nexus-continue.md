@@ -9,7 +9,7 @@ Resume work where the last session stopped — without losing or repeating work.
 3. **Verify finished-looking work first.** `agentnexus task begin <ID>` then `agentnexus task finish <ID>`: if the earlier work was already complete, the tests and gates pass and the task is done without redoing it.
 4. **Completed tasks are final.** Reopen one (`agentnexus task reopen <ID> --reason "…"`) only if the user asks or a test proves a regression.
 5. **Tasks active in another live session** are not yours: leave them, tell the user.
-6. **Continue**: hand the remaining work to the `nexus-orchestrator` agent in the foreground with the user's request, `Project root: <root>`, a fresh `agentnexus brief` output under `Brief:`, and `Follow your procedure.` If the next step is unclear, ask one question.
+6. **Continue**: hand the remaining work to the `nexus-orchestrator` agent — once; if it is launched in the background, wait for its completion notification instead of invoking it again — with the user's request, `Project root: <root>`, a fresh `agentnexus brief` output under `Brief:`, and `Follow your procedure.` If the next step is unclear, ask one question.
 7. **Summarise**: recovered tasks and what was verified, completed, failed/blocked with reasons, what is ready next, and whether integrated work waits to be applied (`agentnexus integrate`).
 
 ## Safety

@@ -325,3 +325,112 @@ def test_board_rejects_unconfirmed_user_review():
     b.start("T-0001", session="s", now=T0)
     with pytest.raises(TaskError, match="interactively"):
         b.record_review("T-0001", reviewer="user", verdict="approve", summary="", now=T0)
+
+
+# --- Claude Desktop: zincirlenmiş onay komutları, arka plan alt ajanı, Fable sürümleri -----------
+# Gerçek bir Desktop oturumundan (macOS, 2026-11-27) alınan yapı: orkestratör arka plan alt ajanı
+# olarak `claude-fable-5-1` ile çalıştı ve inceleyici, güvenlik ve kendi kararını TEK Bash çağrısında
+# zincirledi. Eski doğrulama araç çağrısını tek kayda bağladığı için orkestratör onayı UNVERIFIED kaldı.
+
+CHAINED = ('agentnexus task review T-0001 --reviewer nexus-reviewer --verdict approve --summary "F-5 çözüldü; kalan: info" ; '
+           'agentnexus task review T-0001 --reviewer nexus-security --verdict approve --summary "round DoS çözüldü" ; '
+           'agentnexus task finding T-0001 --severity info --summary "** zinciri derinlik sayacına girmiyor" ; '
+           'agentnexus task review T-0001 --reviewer orchestrator --verdict approve --summary "Çekirdek motor onaylandı"')
+
+
+def desktop_transcript(home, project, *, model="claude-fable-5-1", command=CHAINED, when=None, agent_id="aea79573ae23ba4eb"):
+    """Desktop'ın yazdığı biçimde arka plan alt ajanı dökümü (ek alanlar ve meta dahil)."""
+    sub = home / ".claude" / "projects" / "-Users-x-Library-Application-Support-Claude-scratch" / SESSION / "subagents"
+    sub.mkdir(parents=True, exist_ok=True)
+    when = when or datetime.now(timezone.utc)
+    line = {"type": "assistant", "cwd": str(project), "sessionId": SESSION, "agentId": agent_id, "isSidechain": True,
+            "entrypoint": "claude-desktop", "userType": "external", "requestedModel": "fable", "effort": {"level": "medium"},
+            "timestamp": when.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "message": {"id": "msg_d1", "model": model, "role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_01FVqzegh1bXiWUzUxsNfR6m", "name": "Bash",
+                 "input": {"command": command, "description": "record verdicts"}}]}}
+    (sub / f"agent-{agent_id}.meta.json").write_text(json.dumps({
+        "agentType": "nexus-orchestrator", "launchedWithDefaults": True, "toolUseId": "toolu_01PHkv", "spawnDepth": 1,
+        "requestShape": "background", "requestNonInteractive": True, "finished": True}), encoding="utf-8")
+    path = sub / f"agent-{agent_id}.jsonl"
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "user", "cwd": str(project), "message": {"role": "user", "content": "go"}}) + "\n")
+        handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+    return path
+
+
+def record_chain(project):
+    for reviewer in ("nexus-security", "orchestrator"):
+        assert run("task", "review", "T-0001", "--reviewer", reviewer, "--verdict", "approve", "--project-dir", project) == 0
+
+
+def test_desktop_chained_approval_is_verified_per_command(proj, isolated_home, capsys):
+    """P0: zincirlenmiş tek çağrıdaki orkestratör onayı, Fable 5.1 arka plan alt ajanından doğrulanır."""
+    desktop_transcript(isolated_home, proj)
+    record_chain(proj)
+    mark_guards(proj)
+    code, data = out_json(capsys, "task", "verify-approval", "T-0001", "--project-dir", proj, "--json")
+    assert code == 0 and data["verified_now"] == 3                 # inceleyici, güvenlik ve orkestratör: üç ayrı komut
+    approval = data["approvals"][-1]
+    assert approval["verified_runtime_model"] == "claude-fable-5-1" and approval["issuer_agent_type"] == "nexus-orchestrator"
+    assert approval["issuer_tool_use_id"].endswith("toolu_01FVqzegh1bXiWUzUxsNfR6m#3")   # çağrıdaki 4. komut
+    task = json.loads(state_file(proj, "tasks.json").read_text(encoding="utf-8"))["tasks"][0]
+    bound = [e["issuer_tool_use_id"].rsplit("#", 1)[1] for e in task["evidence"] if e["kind"] == "review"]
+    assert bound == ["0", "1", "3"]                                # her kayıt kendi komutuna bağlı
+    assert run("task", "complete", "T-0001", "--project-dir", proj) == 0   # terminal onayı gerekmeden tamamlanır
+    assert "claude-fable-5-1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("model,ok", [("claude-fable-5-1", True), ("claude-fable-5-2", True), ("claude-fable-6", True),
+                                      ("claude-opus-5-5", True), ("claude-sonnet-5-5", False),
+                                      ("claude-fablex-1", False), ("fable", True), ("<synthetic>", False)])
+def test_runtime_model_variants_are_judged_by_the_verified_identity(proj, isolated_home, capsys, model, ok):
+    """Gerçek Fable sürümleri kabul edilir; Fable'a benzeyen uydurma adlar ve kısıtlı modeller edilmez."""
+    desktop_transcript(isolated_home, proj, model=model)
+    record_chain(proj)
+    mark_guards(proj)
+    code, data = out_json(capsys, "task", "gates", "T-0001", "--project-dir", proj, "--json")
+    approval = next(g for g in data["gates"] if g["gate"] == "approval")
+    assert (approval["status"] == "pass") is ok, approval
+
+
+def test_one_chained_command_cannot_verify_two_records(proj, isolated_home, capsys):
+    """Tekrar oynatma: çağrıda TEK orkestratör onay komutu varsa ikinci bir onay kaydı doğrulanmaz."""
+    desktop_transcript(isolated_home, proj)
+    record_chain(proj)
+    assert run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve", "--summary",
+               "second record, no second command", "--project-dir", proj) == 0
+    code, data = out_json(capsys, "task", "verify-approval", "T-0001", "--project-dir", proj, "--json")
+    orchestrator = data["approvals"]
+    assert [bool(e["verified_runtime_model"]) for e in orchestrator] == [True, False]
+    mark_guards(proj)
+    code, data = out_json(capsys, "task", "gates", "T-0001", "--project-dir", proj, "--json")
+    approval = next(g for g in data["gates"] if g["gate"] == "approval")
+    assert approval["status"] == "fail" and "unverified" in approval["detail"]   # en son kayıt doğrulanmamış
+
+
+def test_configured_fable_alone_never_passes_the_gate(proj, isolated_home, capsys):
+    """Yapılandırılmış model Fable olsa da, onay komutu dökümde yoksa kapı geçilmez."""
+    record_chain(proj)                                              # döküm yok: komutu kimin verdiği bilinmiyor
+    mark_guards(proj)
+    code, data = out_json(capsys, "task", "gates", "T-0001", "--project-dir", proj, "--json")
+    approval = next(g for g in data["gates"] if g["gate"] == "approval")
+    assert approval["status"] == "fail" and "unverified" in approval["detail"]
+
+
+def test_records_verified_by_an_older_version_keep_blocking_replay(proj, isolated_home):
+    """Eski biçimli kimlik (`dosya:çağrı`, sıra numarasız) taşıyan kayıt, aynı komutun yeniden kullanılmasını önler."""
+    path = desktop_transcript(isolated_home, proj, command="agentnexus task review T-0001 --reviewer orchestrator "
+                                                           "--verdict approve --summary once")
+    run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve", "--project-dir", proj)
+    run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve", "--project-dir", proj)
+    snapshot = state_file(proj, "tasks.json")
+    data = json.loads(snapshot.read_text(encoding="utf-8"))
+    first = [e for e in data["tasks"][0]["evidence"] if e.get("reviewer") == "orchestrator"][0]
+    first.update({"issuer_tool_use_id": f"{path.name}:toolu_01FVqzegh1bXiWUzUxsNfR6m", "issuer_agent_type": "nexus-orchestrator",
+                  "verified_runtime_model": "claude-fable-5-1", "verification_source": "claude-code-transcript"})
+    snapshot.write_text(json.dumps(data), encoding="utf-8")
+    assert run("task", "verify-approval", "T-0001", "--project-dir", proj) == 0
+    task = json.loads(snapshot.read_text(encoding="utf-8"))["tasks"][0]
+    second = [e for e in task["evidence"] if e.get("reviewer") == "orchestrator"][1]
+    assert second.get("verified_runtime_model") is None             # tek komut ikinci kaydı doğrulamadı

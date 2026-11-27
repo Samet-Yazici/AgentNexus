@@ -102,6 +102,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--project-dir", type=Path, default=Path.cwd())
     p_init.add_argument("--profile", choices=PROFILE_NAMES, default=DEFAULT_PROFILE)
     p_init.add_argument("--dry-run", action="store_true", help="show what would be created")
+    p_init.add_argument("--allow-temporary", action="store_true",
+                        help="initialise even inside a temporary scratch workspace of the Claude desktop app "
+                             "(only after the user chose to keep the project there)")
     p_init.add_argument("--git", action="store_true",
                         help="also create a git repository if there is none, so each task can get its own "
                              "isolated workspace (an empty directory gets an empty first commit)")
@@ -204,6 +207,17 @@ def _targets(args: argparse.Namespace):
 
 
 def cmd_init(args: argparse.Namespace) -> int:
+    from agentnexus.detect import temporary_workspace
+    from agentnexus.memory import memory_root
+    temp = temporary_workspace(Path(args.project_dir))
+    if temp and temp["kind"] == "desktop-scratch" and not args.allow_temporary \
+            and not memory_root(Path(args.project_dir)).is_dir():
+        # Sessizce kalıcı bir proje kurulmaz: kullanıcı riski görüp karar vermelidir.
+        print(f"agentnexus: {Path(args.project_dir).resolve()}\n  {temp['reason']}.\n"
+              "  Nothing was created. Ask the user to choose:\n"
+              "  (a) a permanent project directory — open that folder in Claude and run /nexus there, or\n"
+              "  (b) keep the project here anyway: agentnexus init --allow-temporary [--git]", file=sys.stderr)
+        return EXIT_ERROR
     result = init_project(args.project_dir, args.profile, dry_run=args.dry_run)
     prefix = "would create" if args.dry_run else "created"
     for path in result.created:
@@ -211,6 +225,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     for path in result.existing:
         print(f"  = exists (kept): {path}")
     print(f"{len(result.created)} {prefix}, {len(result.existing)} already present.")
+    if temp:
+        print(f"warning: {temp['reason']}.")
     if args.git and not args.dry_run:
         _init_git(Path(args.project_dir))
     return EXIT_OK
@@ -429,13 +445,24 @@ def cmd_metrics(args: argparse.Namespace) -> int:
     print("Agents:")
     if not summary["agents"]:
         print("  no invocations recorded")
+    def usage_text(tokens, calls, duration) -> str:
+        if not tokens:
+            return "tokens unavailable"
+        return (f"model calls={calls if calls is not None else 'unknown'} | tokens: input={tokens['input_tokens']} "
+                f"output={tokens['output_tokens']} cache-read={tokens['cache_read_input_tokens']} "
+                f"cache-write={tokens['cache_creation_input_tokens']} | agent time={duration:.0f}s")
+
     for name, a in sorted(summary["agents"].items()):
-        tokens = a["tokens"]
-        tok = (f"tokens in={tokens['input_tokens']} out={tokens['output_tokens']}" if tokens
-               else "tokens unavailable")
         print(f"  {name}: {a['invocations']} invocation(s) ({a['from_transcript']} from transcript, "
               f"{a['reported_only']} reported), configured={a['configured_model'] or '-'}, "
-              f"runtime={','.join(a['runtime_models']) or 'unverified'}, {tok}")
+              f"runtime={','.join(a['runtime_models']) or 'unverified'}")
+        print(f"      {usage_text(a['tokens'], a['model_calls'], a['duration_s'])}")
+    if summary["agents"]:
+        totals = summary["totals"]
+        print(f"  TOTAL: {totals['invocations']} invocation(s)")
+        print(f"      {usage_text(totals['tokens'], totals['model_calls'], totals['agent_duration_s'])}")
+    print("Cost: unknown (Claude Code does not report it to AgentNexus) | Remaining quota: unknown (not exposed "
+          "by Claude Code)")
     v = summary["verifications"]
     print(f"Verifications: {v['runs']} run(s), {v['passed']} passed, {v['failed']} failed")
     print("Tasks:")

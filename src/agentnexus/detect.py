@@ -65,6 +65,33 @@ def _git_root(start: Path) -> Path | None:
     return None
 
 
+def temporary_workspace(path: Path) -> dict | None:
+    """Yol, kalıcı olmayan bir çalışma alanında mı? {kind, reason} ya da None.
+
+    * `desktop-scratch`: Claude Desktop'ın bir sohbet için açtığı geçici çalışma dizini
+      (`…/Claude/scratch-workspaces/…`). Uygulama bu dizinleri kendisi yönetir ve
+      temizleyebilir; kalıcı bir proje için uygun yer değildir.
+    * `system-temp`: işletim sisteminin geçici dizini (yeniden başlatmada silinebilir).
+    """
+    import tempfile
+    resolved = Path(path).resolve()
+    parts = [p.casefold() for p in resolved.parts]
+    for i, part in enumerate(parts[:-1]):
+        if part == "scratch-workspaces" and i > 0 and "claude" in parts[i - 1]:
+            return {"kind": "desktop-scratch",
+                    "reason": "this is a temporary scratch workspace of the Claude desktop app: it is tied to one "
+                              "conversation and managed (and possibly cleaned up) by the app, so a project created "
+                              "here is hard to find again and may not persist"}
+    for root in {tempfile.gettempdir(), "/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"}:
+        try:
+            resolved.relative_to(Path(root).resolve())
+        except (ValueError, OSError):
+            continue
+        return {"kind": "system-temp",
+                "reason": "this is inside the system's temporary directory, which may be cleared on restart"}
+    return None
+
+
 def detect(start: Path) -> dict:
     start = Path(start).resolve()
     root = find_project_root(start)
@@ -117,6 +144,9 @@ def detect(start: Path) -> dict:
         "initialized": initialized,
         "refuse_reason": refuse,
         "git": (root / ".git").exists(),
+        # Kalıcı olmayan çalışma alanı uyarısı (yoksa null). `/nexus` kalıcı bir uygulama
+        # kurmadan önce bunu kullanıcıya açıklar ve kalıcı bir dizin seçmesine izin verir.
+        "temporary_workspace": temporary_workspace(root),
         "markers": [m for m in _MARKERS if (root / m).exists()],
         "top_level_entries": len(visible),
         "file_count": file_count if file_count < _SCAN_LIMIT else f">={_SCAN_LIMIT}",

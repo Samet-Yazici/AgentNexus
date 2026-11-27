@@ -12,6 +12,8 @@ Run `agentnexus detect --json`. If the command is missing, tell the user that Ag
 
 Use only the reported `project_root` from now on — pass `--project-dir <project_root>` to every `agentnexus` command. If `refuse_reason` is set (home directory, filesystem root …), tell the user why and stop.
 
+**Temporary workspace.** If `temporary_workspace` is set and `kind` is not `initialized`, create nothing yet. Tell the user its `reason` in plain words and let them choose: (a) a permanent project directory — they open that folder in Claude and run `/nexus` there (never move, copy or delete anything yourself); or (b) keep the project in this directory anyway. Only after they choose (b) continue, and use `agentnexus init --allow-temporary` in step 2. If the request already says explicitly that a temporary location is fine, treat that as (b).
+
 ## 2. Initialise — only with permission
 
 | `kind` | Do this |
@@ -35,7 +37,7 @@ Run `agentnexus brief --project-dir <project_root>` and keep its output.
 
 ## 5. Hand over to the orchestrator
 
-Invoke the `nexus-orchestrator` agent **in the foreground** (`run_in_background: false`) and wait for its report. Its prompt is exactly:
+Invoke the `nexus-orchestrator` agent once, **in the foreground** if the Agent tool allows it (`run_in_background: false`), and wait for its report. Some environments (the Claude desktop app) start it in the background regardless: if the tool answers that the agent was launched and will notify you, do **not** invoke it again and do not do its work yourself — say that the work is running and end your turn; when its completion notification arrives, continue with step 6. To answer a progress question meanwhile, show `agentnexus brief --project-dir <project_root>`; never start a second orchestrator while that brief lists active tasks. Its prompt is exactly:
 
 ```
 <the user's request, verbatim>
@@ -57,7 +59,7 @@ Relay the orchestrator's report: completed / failed / blocked tasks, evidence, o
 
 Verified work is integrated on the branch `agentnexus/integration` first. If the report (or `agentnexus integrate --project-dir <project_root>`) says commits are waiting, the result is **not yet in the user's files**: say so and ask "Apply it to your branch now? (fast-forward only; your uncommitted changes are never overwritten)". Yes: `agentnexus integrate --apply --project-dir <project_root>` and relay what it printed. If they want this every time: `agentnexus config set integration.apply auto --project-dir <project_root>`.
 
-If a critical task waits for approval, tell the user they can approve it in their own terminal with `agentnexus task approve <ID>`; never record an approval for them. Report tokens and runtime models only as `agentnexus metrics summary` shows them.
+A critical task approved by the orchestrator on a verified Fable or Opus model completes by itself. Only if the report says a task still waits for the **user's** approval, give them the exact command and where to run it: `agentnexus task approve <ID> --project-dir <project_root>` in a terminal application **outside Claude** (Terminal, iTerm, PowerShell). In the Claude desktop app the built-in terminal panel and `!` commands run inside Claude and are refused. Never record an approval for them and never run that command yourself. Report tokens and runtime models only as `agentnexus metrics summary` shows them.
 
 ## Safety
 

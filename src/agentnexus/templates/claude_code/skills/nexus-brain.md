@@ -7,7 +7,7 @@ Request: $ARGUMENTS
 ## Steps
 
 1. Run `agentnexus brief`. If it reports that AgentNexus is not initialised here (exit 1), switch to the `nexus` skill procedure instead.
-2. Invoke the `nexus-orchestrator` agent in the foreground (`run_in_background: false`) with exactly: the request verbatim, a line `Project root: <project root from the brief>`, the brief output verbatim under `Brief:`, and `Follow your procedure.`
+2. Invoke the `nexus-orchestrator` agent once, in the foreground if the Agent tool allows it (`run_in_background: false`); if it is launched in the background instead, do not invoke it again — wait for its completion notification. Its prompt is exactly: the request verbatim, a line `Project root: <project root from the brief>`, the brief output verbatim under `Brief:`, and `Follow your procedure.`
 3. If it returns `QUESTION:`, ask the user, then invoke it again with the answer and its `CONTEXT:`.
 4. Relay its report. If integrated work is waiting (`agentnexus integrate`), ask the user whether to apply it (`agentnexus integrate --apply`). If the orchestrator could not run, say so and show `agentnexus orchestrator status`; do not do the orchestration yourself silently.
 
