@@ -36,6 +36,15 @@ jobs:
           agentnexus install --claude-dir "$tmp/claude" --project-dir "$tmp/proj"
           agentnexus status --claude-dir "$tmp/claude" --project-dir "$tmp/proj"
           agentnexus doctor --claude-dir "$tmp/claude" --project-dir "$tmp/proj" --no-detect
+          agentnexus install --scope project --project-dir "$tmp/proj"
+          agentnexus status --project-dir "$tmp/proj" --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['effective_scope']=='project', d"
+          agentnexus doctor --project-dir "$tmp/proj" --no-detect --json
+          agentnexus task add "smoke" --project-dir "$tmp/proj" --files src
+          agentnexus task start T-0001 --project-dir "$tmp/proj" --session ci
+          agentnexus task verify T-0001 --project-dir "$tmp/proj" --session ci -- python -c "print('ok')"
+          agentnexus task complete T-0001 --project-dir "$tmp/proj" --session ci
+          agentnexus metrics summary --project-dir "$tmp/proj"
+          agentnexus uninstall --scope project --project-dir "$tmp/proj"
           agentnexus uninstall --claude-dir "$tmp/claude" --project-dir "$tmp/proj"
           test ! -e "$tmp/claude/agentnexus/manifest.json"
 

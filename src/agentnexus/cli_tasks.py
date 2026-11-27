@@ -102,7 +102,9 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     p = common(tsub.add_parser("verify", help="run the test command and record executed evidence"))
     p.add_argument("task_id")
     p.add_argument("--timeout", type=float, default=1800.0)
-    p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- <command> [args...]")
+    # Doğrulama komutu `--` ayracından sonra gelir; cli.main bunu ayrıştırmadan
+    # önce ayırır (argparse REMAINDER, kimlikten sonraki seçenekleri de yutuyordu).
+    p.set_defaults(cmd=[])
 
     p = common(tsub.add_parser("review", help="record an independent review verdict"))
     p.add_argument("task_id")
@@ -403,8 +405,6 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
 
 def _verify(args: argparse.Namespace, store: TaskStore, session) -> int:
     command = list(args.cmd)
-    if command and command[0] == "--":
-        command = command[1:]
     settings = load_settings(args.project_dir)
     # Önce görevin uygun durumda olduğunu doğrula; komutu kilit dışında koştur.
     board = store.load()

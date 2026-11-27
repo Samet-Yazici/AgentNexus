@@ -390,7 +390,17 @@ _COMMANDS = {
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # `task verify ID [seçenekler] -- <komut>`: ayraçtan sonrası olduğu gibi komuttur.
+    trailing: list[str] | None = None
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, trailing = argv[:cut], argv[cut + 1:]
     args = parser.parse_args(argv)
+    if trailing is not None:
+        if getattr(args, "task_command", None) != "verify":
+            parser.error("'--' is only valid for 'agentnexus task verify'")
+        args.cmd = trailing
     try:
         return _COMMANDS[args.command](args)
     except (

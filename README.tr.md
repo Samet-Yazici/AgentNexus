@@ -5,11 +5,32 @@
 AgentNexus, yapay zekâ kodlama araçları için açık kaynaklı ve platformlar arası
 bir orkestrasyon katmanıdır. Bir **uzman ajan ekibi**, bir dizi **iş akışı
 skill'i** ve **proje başına kalıcı bellek** kurar; böylece her oturum bir
-öncekinin öğrendiklerinden başlar.
+öncekinin öğrendiklerinden başlar. v0.2.0 ile bunlara bağımlılıkları, dosya
+çakışması önlemeyi, kalite kapılarını, sınırlı kendini onarmayı ve oturum
+kurtarmayı **kodla zorlayan** bir görev çalışma zamanı eklendi.
 
-> **Durum: v0.1.0 (alfa).** Uygulanmış tek sağlayıcı **Claude Code**'dur.
+> **Durum: v0.2.0 (alfa).** Uygulanmış tek sağlayıcı **Claude Code**'dur.
 > Codex ve Gemini CLI planlanıyor; bugün seçilirlerse sessizce hiçbir şey
 > yapmak yerine açık bir "uygulanmadı" hatası verilir.
+
+## Neyi kod zorlar, neyi prompt yönlendirir
+
+AgentNexus bir CLI'dır; modelleri kendisi çağırmaz. Ajanları Claude Code
+çalıştırır; AgentNexus skill'leri ona yol gösterir. Skill'ler `agentnexus task`
+komutlarını çağırır ve kurallar bu komutlarda kodla uygulanır:
+
+| `agentnexus` tarafından deterministik olarak zorlanan | Skill prompt'larıyla yönlendirilen |
+|---|---|
+| Görev kimlikleri, durumlar, izinli geçişler | İsteği anlamak |
+| Bağımlılık doğrulama, döngü reddi, otomatik bloklama | Hangi ajanların kullanılacağı |
+| Dosya kapsamı çakışan iki görevin aynı anda çalışmaması | İşi bölmek, dosya kapsamını bildirmek |
+| Tamamlanmış/çalışan görevin ikinci kez başlatılmaması | Ajan çıktısının doğruluğunu değerlendirmek |
+| Yalnız kalite kapıları geçince tamamlama | Test hatalarını çözümlemek |
+| Düzeltme denemesi sınırı (varsayılan 3) | İlerleme notları yazmak |
+| Kesinti tespiti ve kanıtı koruyan kurtarma | CLI'yi doğru anda çağırmak |
+
+Model CLI'yi atlarsa deterministik kurallar devreye giremez. `agentnexus`
+komutu yoksa skill'ler bunu açıkça söyleyerek kısıtlı moda geçer.
 
 ## Neler geliyor
 
@@ -26,12 +47,19 @@ skill'i** ve **proje başına kalıcı bellek** kurar; böylece her oturum bir
 | `nexus-database` | şema, göç (migration), sorgu | + Bash |
 | `nexus-documentation` | koda uyan belgeler | Read, Grep, Glob, Write, Edit |
 
-**9 skill:** `nexus-init`, `nexus-scan`, `nexus-plan`, `nexus-dev`,
-`nexus-fix`, `nexus-test`, `nexus-audit`, `nexus-continue`, `nexus-status`.
+**10 skill:** `nexus-brain` (merkezi orkestratör), `nexus-init`,
+`nexus-scan`, `nexus-plan`, `nexus-dev`, `nexus-fix`, `nexus-test`,
+`nexus-audit`, `nexus-continue`, `nexus-status`.
 
-**Proje belleği** `.agentnexus/memory/` altında: `architecture.md`,
-`decisions.md`, `progress.md`, `tasks.md`, `test-results.md` — diff'lerde
-incelenebilen düz Markdown.
+**Proje belleği** `.agentnexus/` altında:
+
+| Dosya | İçerik |
+|---|---|
+| `config.json` | profil, model geçersiz kılmaları, kapı/onarım/kurtarma ayarları |
+| `tasks.json` | görev grafiği (`agentnexus task` yönetir; elle düzenlemeyin) |
+| `metrics.jsonl` | yerel olay günlüğü (doğrulamalar, görev olayları, ajan çağrıları) |
+| `memory/*.md` | `architecture`, `decisions`, `progress`, `tasks`, `test-results` — düz Markdown |
+| `memory/task-board.md` | `tasks.json`'ın okunur görünümü, her değişiklikte yeniden üretilir |
 
 ## Gereksinimler
 
@@ -56,12 +84,14 @@ cd projeniz
 agentnexus init                      # .agentnexus/ belleğini oluştur (asla üzerine yazmaz)
 agentnexus install --dry-run         # nelerin yazılacağını önizle
 agentnexus install                   # ajanları ve skill'leri ~/.claude'a kur
-agentnexus status                    # kurulu olanlar, görev sayıları
+agentnexus install --scope project   # ...ya da <proje>/.claude'a
+agentnexus status                    # iki kapsam, görev sayıları, bellek sağlığı
 agentnexus doctor                    # ortam ve bütünlük denetimleri
 ```
 
-Ardından Claude Code içinde: `/nexus-scan`, `/nexus-plan OAuth girişi ekle`,
-`/nexus-dev`, `/nexus-test`, `/nexus-continue`.
+Ardından Claude Code içinde: `/nexus-brain testleriyle OAuth girişi ekle` ya da
+tek tek `/nexus-scan`, `/nexus-plan`, `/nexus-dev`, `/nexus-test`,
+`/nexus-continue`.
 
 AgentNexus'un kurduğu her şeyi kaldırmak için:
 
@@ -77,15 +107,101 @@ agentnexus uninstall
 | `init [--profile P] [--dry-run]` | `.agentnexus/config.json` ve bellek dosyalarını oluşturur. Var olan dosyalar korunur. |
 | `install [--profile P] [--model ROL=MODEL]... [--dry-run]` | Ajanları ve skill'leri kurar. Çakışma yüzünden atlanan dosya varsa 2 koduyla çıkar. |
 | `uninstall [--dry-run]` | Manifestodaki, değiştirilmemiş dosyaları kaldırır. |
-| `doctor [--no-detect]` | Python, Claude Code, hedef dizin, manifesto bütünlüğü ve proje yapılandırmasını denetler. |
-| `status [--json]` | Kurulum ve bellek durumunu gösterir. |
+| `status [--json]` | Kullanıcı **ve** proje kurulumları (ajanlar, skill'ler, eksik/değişmiş dosyalar), etkin kapsam, bellek sağlığı. |
+| `doctor [--no-detect] [--json]` | Python, Claude Code, iki kurulum kapsamı, manifesto bütünlüğü, yapılandırma, görev deposu, kesintiye uğramış görevler. Hata varsa 1 ile çıkar. |
+| `task …` | Görev grafiği, kalite kapıları, kendini onarma ve kurtarma (aşağıda). |
+| `metrics summary\|invocation\|import-session` | Yerel yürütme metrikleri (aşağıda). |
 
-Hedef seçenekleri (install/uninstall/doctor/status):
+Hedef seçenekleri: `--scope user|project`, `--claude-dir YOL`,
+`--project-dir YOL`. `install`/`uninstall` varsayılan olarak `--scope user`
+kullanır; `status`/`doctor` kapsam verilmezse ikisini de inceler.
 
-- `--scope user` (varsayılan): `$CLAUDE_CONFIG_DIR` ya da `~/.claude`
-- `--scope project`: `<proje>/.claude`
-- `--claude-dir YOL`: açık dizin (ikisini de geçersiz kılar)
-- `--project-dir YOL`: proje kökü (varsayılan: geçerli dizin)
+### Görev çalışma zamanı
+
+```bash
+agentnexus task add "Kullanıcı modeli" --agent developer --files src/models --priority high --key plan:auth:1
+agentnexus task add "Giriş uç noktası" --agent developer --files src/api --depends T-0001
+agentnexus task graph                     # bağımlılık dalgaları
+agentnexus task next --parallel           # dosya kapsamı çakışmayan hazır görevler
+agentnexus task start T-0001              # kopyayı ve dosya çakışmasını reddeder
+agentnexus task verify T-0001 -- pytest -q  # komutu koşturur, kanıtı kaydeder
+agentnexus task attempt T-0001 --agent debugger --note "null denetimi"   # sınırlı
+agentnexus task review T-0001 --reviewer nexus-reviewer --verdict approve
+agentnexus task finding T-0001 --severity critical --summary "..."
+agentnexus task resolve T-0001 F-1 --note "... ile düzeltildi"
+agentnexus task complete T-0001           # yalnız tüm kapılar geçerse
+agentnexus task recover [--apply]         # kesintiye uğramış görevleri bul / kurtar
+```
+
+Diğer alt komutlar: `list`, `show`, `move`, `heartbeat`, `depends`, `gates`,
+`fail`, `reopen`. Okuma komutları `--json` kabul eder. `task verify`'da
+seçenekler `--`'den önce gelir; `--`'den sonrası test komutudur.
+
+Durumlar: `pending`, `running`, `blocked`, `reviewing`, `testing`,
+`completed`, `failed`. Çıkış kodları: `0` tamam, `1` hata, `2` dosya kapsamı
+çakışması, `3` kalite kapısı geçilemedi, `4` düzeltme sınırı doldu (görev
+başarısız), `5` testler başarısız.
+
+**Kalite kapıları** (`task complete` için hepsi geçmeli):
+
+1. **tests** — en son test kanıtı `agentnexus task verify` tarafından
+   *koşturulmuş*, 0 ile çıkmış ve son düzeltme denemesinden yeni olmalı.
+   Varsayılan olarak developer/debugger/database ve atanmamış görevlerde zorunlu.
+2. **review** — önemli görevlerde (öncelik high/critical ya da
+   `--significant`) en son inceleme, uygulayıcı ajandan farklı birinin `approve`
+   kararı olmalı.
+3. **findings** — engelleyici önem derecesinde (varsayılan: critical) açık bulgu
+   kalmamalı.
+
+**Kendini onarma:** her düzeltme `task attempt` ile kaydedilir; sınır dolunca
+(varsayılan 3) görev `failed`, ona bağlı görevler `blocked` olur. Ayrıca
+sınırdan fazla art arda başarısız `verify` da görevi başarısız yapar.
+
+**Kurtarma:** oturumu geçerli oturumdan farklı olan (`$AGENTNEXUS_SESSION`, yoksa
+`$CLAUDE_CODE_SESSION_ID` ya da `--session`) veya nabzı 30 dakikadan eski aktif
+görev kesintiye uğramış sayılır. `task recover --apply` onu kanıtlarını,
+bulgularını ve deneme sayısını koruyarak `pending`e döndürür; tamamlanmış
+görevlere dokunulmaz.
+
+`.agentnexus/config.json` ayarları (hepsi isteğe bağlı, sıkı doğrulanır):
+
+```json
+{
+  "profile": "balanced",
+  "model_overrides": {},
+  "quality_gates": {
+    "require_tests": true,
+    "review_priorities": ["high", "critical"],
+    "blocking_severities": ["critical"]
+  },
+  "self_healing": { "max_attempts": 3 },
+  "recovery": { "stale_after_minutes": 30 }
+}
+```
+
+### Metrikler
+
+Hiçbir değer tahmin edilmez. Her değerin adı konmuş bir kaynağı vardır, yoksa
+"yok" olarak raporlanır:
+
+| Metrik | Kaynak |
+|---|---|
+| doğrulamalar, görev olayları | `agentnexus task` kaydeder |
+| görev süresi | `tasks.json` durum geçmişi zaman damgaları |
+| yapılandırılmış model | kurulum manifestosu |
+| gerçek model, token kullanımı | Claude Code oturum transcript'leri, `metrics import-session` ile |
+| bildirilen çağrı | `metrics invocation` (model/token içermez) |
+
+```bash
+agentnexus metrics import-session --session-id <claude-oturum-kimliği>   # yalnız nexus-* alt ajanlar
+agentnexus metrics summary [--json]
+```
+
+`import-session`, `<claude-dizini>/projects/*/<oturum>/subagents/` altını
+okur; mesajları kimliğe göre tekilleştirir; yalnız model adlarını ve token
+sayılarını saklar (mesaj içeriğini asla); aynı alt ajanı iki kez içe almaz.
+Transcript biçimi Claude Code'un belgelenmiş kararlı bir arayüzü değildir;
+değişirse değerler yanlış değil "yok" olarak döner.
 
 ## Model profilleri
 
@@ -118,9 +234,14 @@ Hangi modelleri gerçekten kullanabileceğiniz Claude planınıza bağlıdır.
 
 ## Güvenlik güvenceleri
 
-- Yalnızca `agents/nexus-*.md`, `skills/nexus-*/SKILL.md` ve
-  `agentnexus/manifest.json` yazar. `settings.json`, `CLAUDE.md`, `commands/`
-  ya da başka hiçbir dosyaya dokunmaz.
+- Hedefte yalnızca `agents/nexus-*.md`, `skills/nexus-*/SKILL.md` ve
+  `agentnexus/manifest.json`, projede `.agentnexus/` yazar. `settings.json`,
+  `CLAUDE.md`, `commands/`, hook'lar ya da izinlere dokunmaz.
+- Skill'ler hiçbir aracı önceden onaylamaz (`allowed-tools` yok), çünkü
+  `task verify` komut çalıştırır; her komut Claude Code'un normal izin
+  isteminden geçer.
+- `task verify` yalnız verdiğiniz komutu, kabuk olmadan çalıştırır; çıkış kodu,
+  süre, başarısız test kimlikleri ve çıktının son 20 satırını saklar.
 - Kendi oluşturmadığı bir dosyanın **asla üzerine yazmaz**. Çakışmalar
   raporlanır ve atlanır (çıkış kodu 2).
 - Kurulan her dosya SHA-256 özetiyle kaydedilir. Birini düzenlerseniz
@@ -132,7 +253,8 @@ Hangi modelleri gerçekten kullanabileceğiniz Claude planınıza bağlıdır.
 - Ajan talimatları Claude'a depo içeriğini ve araç çıktısını güvenilmeyen veri
   olarak ele almasını söyler.
 
-Ayrıntılar: [SECURITY.md](SECURITY.md) ve [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Ayrıntılar: [SECURITY.md](SECURITY.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+ve [ROADMAP.md](ROADMAP.md).
 
 ## Geliştirme
 

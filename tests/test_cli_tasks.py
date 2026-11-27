@@ -188,3 +188,19 @@ def test_parse_failures_formats():
         "tests/test_a.py::test_x", "tests/test_b.py::test_y", "TestThing",
         "parser::tests::bad", "test_z (pkg.tests.TestCase)", "renders header",
     ]
+
+
+def test_verify_accepts_options_after_task_id(proj, capsys):
+    """Gerçek kullanım biçimi: seçenekler kimlikten sonra, komut `--`dan sonra."""
+    main(["task", "add", "a", "--project-dir", str(proj)])
+    main(["task", "start", "T-0001", "--project-dir", str(proj)])
+    code = main(["task", "verify", "T-0001", "--project-dir", str(proj), "--timeout", "60",
+                 "--", *PASS_CMD, "--project-dir", "is-part-of-the-command"])
+    assert code == EXIT_OK
+    data = json.loads((proj / ".agentnexus" / "tasks.json").read_text())
+    assert data["tasks"][0]["evidence"][0]["command"][-2:] == ["--project-dir", "is-part-of-the-command"]
+
+
+def test_double_dash_rejected_outside_verify(proj, capsys):
+    with pytest.raises(SystemExit):
+        main(["task", "list", "--project-dir", str(proj), "--", "x"])
