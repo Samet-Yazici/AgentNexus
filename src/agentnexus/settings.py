@@ -24,6 +24,9 @@ DEFAULTS: dict = {
         "review_priorities": ["high", "critical"],
         # Bu önem derecesinde açık bulgu tamamlamayı engeller.
         "blocking_severities": ["critical"],
+        # Ayarlanırsa test kapısı yalnız bu komutla yapılmış koşuyu kabul eder ve
+        # `task verify ID` komutsuz çağrıldığında bu komut kullanılır.
+        "test_command": None,
     },
     "self_healing": {
         "max_attempts": 3,
@@ -71,6 +74,13 @@ def validate_settings(raw: dict) -> dict:
                 out[section][key] = _check_list(section, key, item, PRIORITIES)
             elif section == "quality_gates" and key == "blocking_severities":
                 out[section][key] = _check_list(section, key, item, SEVERITIES)
+            elif section == "quality_gates" and key == "test_command":
+                if item is not None and (
+                    not isinstance(item, list) or not item or not all(isinstance(x, str) and x for x in item)
+                ):
+                    raise ConfigError("quality_gates.test_command must be a non-empty list of strings, e.g. "
+                                      '["pytest", "-q"]')
+                out[section][key] = list(item) if item is not None else None
             elif section == "self_healing" and key == "max_attempts":
                 out[section][key] = _check_int(section, key, item, 0, 20)
             elif section == "recovery" and key == "stale_after_minutes":

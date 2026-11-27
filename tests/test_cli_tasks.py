@@ -129,6 +129,15 @@ def test_verify_refuses_inactive_task_and_missing_command(proj, capsys):
     assert data["evidence"] == []  # çalıştırılamayan komut kanıt sayılmaz
 
 
+def _age_heartbeat(proj, task_id, iso="2020-01-01T00:00:00+00:00"):
+    path = proj / ".agentnexus" / "tasks.json"
+    data = json.loads(path.read_text())
+    for t in data["tasks"]:
+        if t["id"] == task_id:
+            t["heartbeat_at"] = iso
+    path.write_text(json.dumps(data))
+
+
 def test_interruption_and_recovery_via_cli(proj, capsys):
     task(proj, "add", "done-already", "--no-tests")
     task(proj, "add", "in-progress", "--files", "src")
@@ -137,14 +146,13 @@ def test_interruption_and_recovery_via_cli(proj, capsys):
     task(proj, "start", "T-0002")
     assert task(proj, "verify", "T-0002", "--", *FAIL_CMD) == EXIT_TESTS_FAILED
 
-    # Yeni oturum: önceki oturumun aktif görevi kesintiye uğramış görünür.
+    # Önceki oturumun nabzı eskidi: yeni oturumda kesintiye uğramış görünür.
+    _age_heartbeat(proj, "T-0002")
     code, data = task_json(proj, capsys, "recover", "--session", "sess-2")
     assert [t["id"] for t in data["interrupted"]] == ["T-0002"]
-    # Raporlama hiçbir şey değiştirmez.
     code, data = task_json(proj, capsys, "show", "T-0002")
-    assert data["state"] == "testing"
-    # Yeni oturum aynı görevi doğrudan başlatamaz (çift çalıştırma koruması).
-    assert task(proj, "start", "T-0002", "--session", "sess-2") == 1
+    assert data["state"] == "testing"  # raporlama hiçbir şey değiştirmez
+    assert task(proj, "start", "T-0002", "--session", "sess-2") == 1  # çift çalıştırma koruması
     code, data = task_json(proj, capsys, "recover", "--apply", "--session", "sess-2")
     assert [t["id"] for t in data["recovered"]] == ["T-0002"]
     code, data = task_json(proj, capsys, "show", "T-0002")
@@ -153,6 +161,51 @@ def test_interruption_and_recovery_via_cli(proj, capsys):
     assert data["state"] == "completed"
     assert task(proj, "start", "T-0001", "--session", "sess-2") == 1
     assert task(proj, "start", "T-0002", "--session", "sess-2") == 0
+
+
+def test_live_other_session_is_not_taken_over_without_force(proj, capsys):
+    task(proj, "add", "a", "--files", "src")
+    task(proj, "start", "T-0001")  # sess-1, taze nabız
+    code, data = task_json(proj, capsys, "recover", "--session", "sess-2")
+    assert data["interrupted"] == [] and [t["id"] for t in data["active_elsewhere"]] == ["T-0001"]
+    capsys.readouterr()
+    assert task(proj, "recover", "--apply", "--ids", "T-0001", "--session", "sess-2") == 1
+    assert "--force" in capsys.readouterr().err
+    assert task(proj, "recover", "--apply", "--ids", "T-0001", "--session", "sess-2", "--force") == 0
+
+
+def test_attempt_limit_updates_board_and_metrics(proj, capsys):
+    cfg = proj / ".agentnexus" / "config.json"
+    data = json.loads(cfg.read_text())
+    data["self_healing"] = {"max_attempts": 0}
+    cfg.write_text(json.dumps(data))
+    task(proj, "add", "a")
+    task(proj, "start", "T-0001")
+    assert task(proj, "attempt", "T-0001") == EXIT_LIMIT
+    board = (proj / ".agentnexus" / "memory" / "task-board.md").read_text(encoding="utf-8")
+    assert "## failed (1)" in board
+    events, _ = load_events(proj)
+    assert any(e["event"] == "task_failed" for e in events)
+
+
+def test_verify_uses_configured_test_command(proj, capsys):
+    cfg = proj / ".agentnexus" / "config.json"
+    data = json.loads(cfg.read_text())
+    data["quality_gates"] = {"test_command": PASS_CMD}
+    cfg.write_text(json.dumps(data))
+    task(proj, "add", "a")
+    task(proj, "start", "T-0001")
+    assert task(proj, "verify", "T-0001") == EXIT_OK
+    assert task(proj, "complete", "T-0001") == EXIT_OK
+
+
+def test_verify_resolves_relative_script_against_project(proj, tmp_path, monkeypatch):
+    script = proj / "run-tests.py"
+    script.write_text("print('ok')\n")
+    monkeypatch.chdir(tmp_path)  # sürecin cwd'si proje değil
+    task(proj, "add", "a")
+    task(proj, "start", "T-0001")
+    assert task(proj, "verify", "T-0001", "--", PY, "run-tests.py") == EXIT_OK
 
 
 def test_session_defaults_to_claude_code_env(proj, capsys, monkeypatch):

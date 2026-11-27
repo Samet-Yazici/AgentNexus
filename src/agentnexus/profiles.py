@@ -20,6 +20,9 @@ ROLES: tuple[str, ...] = (
 # varsayılanları bu ayrıma dayanır; sağlayıcıdan bağımsızdır.
 READ_ONLY_ROLES: frozenset[str] = frozenset({"reviewer", "security", "researcher"})
 
+# Bağımsız inceleme kararı verebilecekler. "user" = insan onayı.
+REVIEWER_ROLES: frozenset[str] = frozenset({"reviewer", "security", "user"})
+
 # Varsayılan olarak test kanıtı isteyen roller (kod değiştiren roller).
 TEST_REQUIRED_ROLES: frozenset[str] = frozenset({"developer", "debugger", "database"})
 

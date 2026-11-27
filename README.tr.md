@@ -138,7 +138,7 @@ Diğer alt komutlar: `list`, `show`, `move`, `heartbeat`, `depends`, `gates`,
 seçenekler `--`'den önce gelir; `--`'den sonrası test komutudur.
 
 Durumlar: `pending`, `running`, `blocked`, `reviewing`, `testing`,
-`completed`, `failed`. Çıkış kodları: `0` tamam, `1` hata, `2` dosya kapsamı
+`completed`, `failed`. Çıkış kodları: `0` tamam, `1` hata, `2` kullanım hatası, `6` dosya kapsamı
 çakışması, `3` kalite kapısı geçilemedi, `4` düzeltme sınırı doldu (görev
 başarısız), `5` testler başarısız.
 

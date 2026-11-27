@@ -65,7 +65,7 @@ Show the user `agentnexus task graph` and a one-line summary per task. Proceed w
 Loop until no task is pending or running:
 
 1. `agentnexus task next --parallel --json` gives a batch whose file scopes do not overlap each other or running tasks.
-2. For each task in the batch: `agentnexus task start <ID>`. If it exits with code 2 (conflict), leave it for a later batch.
+2. For each task in the batch: `agentnexus task start <ID>`. If it exits with code 6 (file-scope conflict), leave it for a later batch.
 3. Invoke the agents for the whole batch **in one message** (several Agent tool calls) so they run concurrently. Give each agent: the task id and title, acceptance criteria, the declared files, the relevant memory excerpts, and the instruction "modify only the declared files; if you need others, stop and say which".
 4. While long work is running, `agentnexus task heartbeat <ID>` keeps the task from being treated as interrupted.
 
@@ -105,7 +105,7 @@ Resolve a finding only when it is actually fixed: `agentnexus task resolve <ID> 
 
 ## Exit codes of `agentnexus task`
 
-`0` ok · `1` error · `2` file-scope conflict · `3` quality gate failed · `4` correction limit reached (task failed) · `5` tests failed
+`0` ok · `1` error · `2` usage error · `3` quality gate failed · `4` correction limit reached (task failed) · `5` tests failed · `6` file-scope conflict
 
 ## Safety
 

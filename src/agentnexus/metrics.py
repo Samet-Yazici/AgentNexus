@@ -239,7 +239,7 @@ def summarize(events: list[dict], configured: dict[str, str]) -> dict:
         a = agents.setdefault(name, {
             "invocations": 0, "from_transcript": 0, "reported_only": 0,
             "configured_model": configured.get(name.removeprefix("nexus-")),
-            "runtime_models": [], "tokens": None, "duration_s": 0.0,
+            "runtime_models": [], "tokens": None, "duration_s": 0.0, "reported_duration_s": 0.0,
         })
         a["invocations"] += 1
         if e.get("source") == TRANSCRIPT_SOURCE:
@@ -253,8 +253,10 @@ def summarize(events: list[dict], configured: dict[str, str]) -> dict:
                     a["tokens"][k] += int(e["tokens"].get(k, 0))
         else:
             a["reported_only"] += 1
+        # Ölçülen (transcript) ve bildirilen süre ayrı tutulur; karıştırılmaz.
         if isinstance(e.get("duration_s"), (int, float)):
-            a["duration_s"] = round(a["duration_s"] + e["duration_s"], 3)
+            key = "duration_s" if e.get("source") == TRANSCRIPT_SOURCE else "reported_duration_s"
+            a[key] = round(a.get(key, 0.0) + e["duration_s"], 3)
     verifications = [e for e in events if e.get("event") == "verification"]
     return {
         "agents": agents,

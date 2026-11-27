@@ -10,7 +10,7 @@ from __future__ import annotations
 import shlex
 from dataclasses import dataclass
 
-from agentnexus.profiles import TEST_REQUIRED_ROLES
+from agentnexus.profiles import REVIEWER_ROLES, TEST_REQUIRED_ROLES
 
 PASS, FAIL, SKIP = "pass", "fail", "skip"
 
@@ -53,6 +53,7 @@ def evaluate(task, settings: dict) -> list[GateResult]:
     if tests_required(task, settings):
         latest = _latest(task.evidence, "test")
         last_attempt = task.attempts[-1]["at"] if task.attempts else ""
+        required_cmd = settings["quality_gates"].get("test_command")
         if latest is None:
             results.append(GateResult("tests", FAIL, "no test run recorded (use 'agentnexus task verify')"))
         elif latest.get("source") != "executed":
@@ -61,10 +62,17 @@ def evaluate(task, settings: dict) -> list[GateResult]:
             results.append(
                 GateResult("tests", FAIL, f"latest test run failed (exit {latest.get('exit_code')}, {latest['id']})")
             )
-        elif last_attempt and latest["at"] < last_attempt:
-            results.append(GateResult("tests", FAIL, "code was corrected after the last passing test run"))
+        elif last_attempt and latest.get("started_at", latest["at"]) <= last_attempt:
+            results.append(GateResult("tests", FAIL, "code was corrected after the last passing test run started"))
+        elif required_cmd and list(latest.get("command", [])) != list(required_cmd):
+            results.append(GateResult(
+                "tests", FAIL,
+                f"latest run `{shlex.join(latest.get('command', []))}` is not the configured test command "
+                f"`{shlex.join(required_cmd)}`"))
         else:
-            results.append(GateResult("tests", PASS, f"{latest['id']}: `{shlex.join(latest['command'])}` exit 0"))
+            note = "" if required_cmd else " (no quality_gates.test_command configured; command not checked)"
+            results.append(GateResult("tests", PASS,
+                                      f"{latest['id']}: `{shlex.join(latest['command'])}` exit 0{note}"))
     else:
         results.append(GateResult("tests", SKIP, "not required for this task"))
 
@@ -72,10 +80,17 @@ def evaluate(task, settings: dict) -> list[GateResult]:
     #    en son kararı "approve" olmalı.
     if review_required(task, settings):
         latest = _latest(task.evidence, "review")
+        last_attempt = task.attempts[-1]["at"] if task.attempts else ""
         if latest is None:
             results.append(GateResult("review", FAIL, "significant change: independent review required"))
-        elif task.agent and latest.get("reviewer") == task.agent:
+        elif latest.get("reviewer") not in REVIEWER_ROLES:
+            results.append(GateResult("review", FAIL,
+                                      f"reviewer {latest.get('reviewer')!r} is not an accepted independent reviewer "
+                                      f"({', '.join(sorted(REVIEWER_ROLES))})"))
+        elif latest.get("reviewer") == task.agent:
             results.append(GateResult("review", FAIL, "review was not independent (reviewer is the implementer)"))
+        elif last_attempt and latest["at"] <= last_attempt:
+            results.append(GateResult("review", FAIL, "code was corrected after the last review"))
         elif latest.get("verdict") != "approve":
             results.append(GateResult("review", FAIL, f"latest review verdict: {latest.get('verdict')}"))
         else:

@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 TAIL_LINES = 20
@@ -56,13 +57,21 @@ def run_verification(command: list[str], cwd: Path, timeout: float) -> dict:
     """Komutu çalıştırır; kanıt sözlüğü döndürür (kimlik/zaman damgası hariç)."""
     if not command:
         raise VerifyError("no verification command given (use: task verify ID -- <command>)")
-    exe = shutil.which(command[0], path=None)
-    if exe is None and not Path(command[0]).is_file():
-        raise VerifyError(f"command not found: {command[0]!r}")
+    first = command[0]
+    if "/" in first or "\\" in first:
+        # Göreli yol proje dizinine göre çözülür (sürecin cwd'sine göre değil).
+        candidate = Path(first) if Path(first).is_absolute() else Path(cwd) / first
+        exe = str(candidate) if candidate.is_file() else None
+    else:
+        # Tam yol: Windows'ta npm.CMD gibi uzantılı dosyalar ancak böyle çalışır.
+        exe = shutil.which(first)
+    if exe is None:
+        raise VerifyError(f"command not found: {first!r}")
+    started_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
     started = time.monotonic()
     try:
         proc = subprocess.run(
-            command,
+            [exe, *command[1:]],
             cwd=str(cwd),
             capture_output=True,
             text=True,
@@ -79,6 +88,7 @@ def run_verification(command: list[str], cwd: Path, timeout: float) -> dict:
     return {
         "source": "executed",
         "command": list(command),
+        "started_at": started_at,
         "exit_code": proc.returncode,
         "duration_s": duration,
         "failing": parse_failures(output),

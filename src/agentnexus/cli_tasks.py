@@ -28,7 +28,8 @@ from agentnexus.tasks import (
 )
 from agentnexus.verify import VerifyError, run_verification
 
-EXIT_OK, EXIT_ERROR, EXIT_CONFLICT, EXIT_GATE, EXIT_LIMIT, EXIT_TESTS_FAILED = 0, 1, 2, 3, 4, 5
+# 2 argparse kullanım hatasıdır; dosya çakışması ondan ayrı tutulur.
+EXIT_OK, EXIT_ERROR, EXIT_GATE, EXIT_LIMIT, EXIT_TESTS_FAILED, EXIT_CONFLICT = 0, 1, 3, 4, 5, 6
 
 BOARD_RELPATH = f"{MEMORY_DIRNAME}/memory/task-board.md"
 SESSION_ENV = ("AGENTNEXUS_SESSION", "CLAUDE_CODE_SESSION_ID")
@@ -148,6 +149,8 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--stale-minutes", type=int, default=None)
     p.add_argument("--all-active", action="store_true",
                    help="also list active tasks of the current session (they may predate a /clear or resume)")
+    p.add_argument("--force", action="store_true",
+                   help="with --apply --ids: also take over tasks active in another live session")
 
 
 # --- çıktı yardımcıları -----------------------------------------------------
@@ -251,7 +254,28 @@ def _dispatch(args: argparse.Namespace) -> int:
     max_attempts = settings["self_healing"]["max_attempts"]
     result: dict = {}
     text = ""
-    with store.transaction() as board:
+    events: list[tuple[str, dict]] = []  # metrikler yalnız commit'ten sonra yazılır
+    try:
+        with store.transaction() as board:
+            text = _mutate(cmd, args, board, settings, max_attempts, session, now, result, events)
+            _write_board(args.project_dir, board)
+    except AttemptLimitError:
+        # Başarısız durum commit edildi; panoyu ve metriği de güncelle.
+        board = store.load()
+        _write_board(args.project_dir, board)
+        task = board.get(args.task_id)
+        metrics.record(args.project_dir, "task_failed", task=task.id, agent=task.agent, session=session)
+        raise
+    for name, fields in events:
+        metrics.record(args.project_dir, name, **fields)
+    _emit(args, result, text)
+    return EXIT_OK
+
+
+def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: dict, events: list) -> str:
+    text = ""
+    result: dict = {}
+    if True:
         if cmd == "add":
             task, created = board.add(
                 args.title, now=now, agent=args.agent, priority=args.priority,
@@ -265,7 +289,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             result = {"started": changed, "task": _summary(task)}
             text = f"{'Started' if changed else 'Already running in this session'}: {task.id}"
             if changed:
-                metrics.record(args.project_dir, "task_started", task=task.id, agent=task.agent, session=session)
+                events.append(("task_started", {"task": task.id, "agent": task.agent, "session": session}))
         elif cmd == "move":
             task = board.transition(args.task_id, args.state, note=args.note, session=session, now=now)
             result = {"task": _summary(task)}
@@ -303,12 +327,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             result = {"completed": True, "task": _summary(task), "gates": [r.to_dict() for r in results]}
             text = "\n".join([f"Completed {task.id}:"] +
                              [f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results])
-            metrics.record(args.project_dir, "task_completed", task=task.id, agent=task.agent, session=session)
+            events.append(("task_completed", {"task": task.id, "agent": task.agent, "session": session}))
         elif cmd == "fail":
             task = board.fail(args.task_id, reason=args.reason, session=session, now=now)
             result = {"task": _summary(task)}
             text = f"{task.id} -> failed"
-            metrics.record(args.project_dir, "task_failed", task=task.id, agent=task.agent, session=session)
+            events.append(("task_failed", {"task": task.id, "agent": task.agent, "session": session}))
         elif cmd == "reopen":
             task = board.reopen(args.task_id, reason=args.reason, session=session, now=now)
             result = {"task": _summary(task)}
@@ -318,15 +342,19 @@ def _dispatch(args: argparse.Namespace) -> int:
             ids = args.ids if args.ids is not None else [
                 t.id for t in board.interrupted(session, now, stale)
             ]
+            live = {t.id for t in board.active_elsewhere(session, now, stale)} & set(ids)
+            if live and not args.force:
+                raise TaskError(
+                    f"{', '.join(sorted(live))} active in another session with a fresh heartbeat; "
+                    "confirm that session has stopped, then use --force")
             tasks = board.recover(ids, session=session, now=now)
             result = {"recovered": [_summary(t) for t in tasks]}
             text = (f"Recovered {len(tasks)} task(s): " + ", ".join(t.id for t in tasks)) if tasks \
                 else "No interrupted tasks."
         else:  # pragma: no cover - argparse sınırlar
             raise TaskError(f"unknown task command {cmd!r}")
-        _write_board(args.project_dir, board)
-    _emit(args, result, text)
-    return EXIT_OK
+    out.update(result)
+    return text
 
 
 def _stale(args: argparse.Namespace, settings: dict) -> timedelta:
@@ -388,14 +416,20 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
     elif cmd == "recover":
         stale = _stale(args, load_settings(args.project_dir))
         found = board.interrupted(session, now, stale)
-        current = [t for t in board.active() if t not in found] if args.all_active else []
+        elsewhere = board.active_elsewhere(session, now, stale)
+        current = [t for t in board.active() if t not in found and t not in elsewhere] if args.all_active else []
         data = {
             "session": session,
             "interrupted": [_summary(t) | {"session": t.session, "heartbeat_at": t.heartbeat_at} for t in found],
+            "active_elsewhere": [_summary(t) | {"session": t.session, "heartbeat_at": t.heartbeat_at}
+                                 for t in elsewhere],
             "active_current_session": [_summary(t) for t in current],
         }
-        lines = ["Interrupted tasks (report only; use --apply to return them to pending):"]
+        lines = ["Interrupted tasks (stale heartbeat; report only, use --apply to return them to pending):"]
         lines += [_line(t) + f"  session={t.session} heartbeat={t.heartbeat_at}" for t in found] or ["  none"]
+        if elsewhere:
+            lines.append("Active in another live session (not interrupted; do not take over without --force):")
+            lines += [_line(t) + f"  session={t.session} heartbeat={t.heartbeat_at}" for t in elsewhere]
         if args.all_active:
             lines.append("Active in this session:")
             lines += [_line(t) for t in current] or ["  none"]
@@ -404,8 +438,8 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
 
 
 def _verify(args: argparse.Namespace, store: TaskStore, session) -> int:
-    command = list(args.cmd)
     settings = load_settings(args.project_dir)
+    command = list(args.cmd) or list(settings["quality_gates"].get("test_command") or [])
     # Önce görevin uygun durumda olduğunu doğrula; komutu kilit dışında koştur.
     board = store.load()
     task = board.get(args.task_id)

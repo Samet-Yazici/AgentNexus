@@ -132,8 +132,8 @@ Other subcommands: `list`, `show`, `move`, `heartbeat`, `depends`, `gates`,
 in `task verify`; everything after `--` is the test command.
 
 States: `pending`, `running`, `blocked`, `reviewing`, `testing`, `completed`,
-`failed`. Exit codes: `0` ok, `1` error, `2` file-scope conflict, `3` quality
-gate failed, `4` correction limit reached (task failed), `5` tests failed.
+`failed`. Exit codes: `0` ok, `1` error, `2` usage error, `3` quality
+gate failed, `4` correction limit reached (task failed), `5` tests failed, `6` file-scope conflict.
 
 **Quality gates** (all must pass for `task complete`):
 

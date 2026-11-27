@@ -48,7 +48,7 @@ def test_every_referenced_cli_command_and_flag_exists():
 def test_brain_documents_enforcement_boundary_and_exit_codes():
     brain = SKILLS["nexus-brain"]
     assert "Enforced by the `agentnexus` CLI" in brain and "Your judgement" in brain
-    for code in ("`2` file-scope conflict", "`3` quality gate failed", "`4` correction limit", "`5` tests failed"):
+    for code in ("`6` file-scope conflict", "`3` quality gate failed", "`4` correction limit", "`5` tests failed"):
         assert code in brain
     assert "$ARGUMENTS" in brain
 

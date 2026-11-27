@@ -43,7 +43,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     REVIEWING: frozenset({RUNNING, TESTING, FAILED, PENDING}),
     TESTING: frozenset({RUNNING, REVIEWING, FAILED, PENDING}),
     BLOCKED: frozenset({PENDING, FAILED}),
-    FAILED: frozenset({PENDING}),
+    FAILED: frozenset(),  # yalnız gerekçeli reopen()
     COMPLETED: frozenset(),
 }
 
@@ -79,11 +79,12 @@ class AttemptLimitError(TaskError):
 
 
 def now_utc() -> datetime:
-    return datetime.now(timezone.utc).replace(microsecond=0)
+    return datetime.now(timezone.utc)
 
 
 def iso(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+    # Mikro saniye korunur: aynı saniyedeki düzeltme ve test koşusu sıralanabilmeli.
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 def parse_iso(text: str) -> datetime:
@@ -122,6 +123,8 @@ def normalize_scope(path: str) -> str:
 
 
 def scopes_overlap(a: str, b: str) -> bool:
+    # macOS/Windows dosya sistemleri büyük/küçük harfe duyarsızdır: muhafazakâr karşılaştır.
+    a, b = a.casefold(), b.casefold()
     if a == "" or b == "" or a == b:
         return True
     return a.startswith(b + "/") or b.startswith(a + "/")
@@ -182,7 +185,33 @@ class Task:
         if task.priority not in PRIORITIES:
             raise TaskError(f"{task.id}: invalid priority {task.priority!r}")
         normalize_role(task.agent)
+        _check_types(task)
         return task
+
+
+_FIELD_TYPES = {
+    "title": str, "description": str, "blocked_reason": str, "created_at": str, "updated_at": str,
+    "depends_on": list, "files": list, "attempts": list, "evidence": list, "findings": list, "history": list,
+    "auto_blocked": bool,
+}
+_OPTIONAL_TYPES = {"key": str, "session": str, "heartbeat_at": str, "significant": bool, "requires_tests": bool}
+
+
+def _check_types(task: Task) -> None:
+    """Elle düzenlenmiş dosyada yanlış türler sessizce yanlış anlam kazanmasın."""
+    for name, typ in _FIELD_TYPES.items():
+        if not isinstance(getattr(task, name), typ):
+            raise TaskError(f"{task.id}: field {name!r} must be {typ.__name__}")
+    for name, typ in _OPTIONAL_TYPES.items():
+        value = getattr(task, name)
+        if value is not None and not isinstance(value, typ):
+            raise TaskError(f"{task.id}: field {name!r} must be {typ.__name__} or null")
+    for name in ("depends_on", "files"):
+        if not all(isinstance(x, str) for x in getattr(task, name)):
+            raise TaskError(f"{task.id}: {name!r} must be a list of strings")
+    for name in ("attempts", "evidence", "findings", "history"):
+        if not all(isinstance(x, dict) for x in getattr(task, name)):
+            raise TaskError(f"{task.id}: {name!r} must be a list of objects")
 
 
 def _conflicting(task: Task, others: list[Task]) -> list[Task]:
@@ -237,7 +266,8 @@ class Board:
         next_id = data.get("next_id", 1)
         if not isinstance(next_id, int) or next_id < 1:
             raise TaskError("tasks.json: invalid next_id")
-        board = cls(tasks, max(next_id, len(tasks) + 1))
+        highest = max((int(t.id[2:]) for t in tasks), default=0)
+        board = cls(tasks, max(next_id, highest + 1))
         board._check_acyclic()
         return board
 
@@ -298,19 +328,25 @@ class Board:
         return order
 
     def interrupted(self, session: str | None, now: datetime, stale_after: timedelta) -> list[Task]:
-        """Kesintiye uğramış görünen aktif görevler.
+        """Kesintiye uğramış görünen aktif görevler: nabzı `stale_after`dan eski olanlar.
 
-        Başka bir oturuma aitse ya da nabzı `stale_after`dan eskiyse kesintiye
-        uğramış sayılır. Oturum bilinmiyorsa yalnız nabız eskimesine bakılır.
+        Başka bir oturuma ait ama nabzı taze görev kesinti SAYILMAZ (o oturum hâlâ
+        çalışıyor olabilir); `active_elsewhere()` onu ayrıca listeler. Onu
+        devralmak açık bir `force` ister.
         """
-        out = []
-        for t in self.active():
-            other_session = session is not None and t.session is not None and t.session != session
-            beat = t.heartbeat_at or t.updated_at
-            stale = not beat or now - parse_iso(beat) > stale_after
-            if other_session or stale:
-                out.append(t)
-        return out
+        return [t for t in self.active() if self._stale(t, now, stale_after)]
+
+    def active_elsewhere(self, session: str | None, now: datetime, stale_after: timedelta) -> list[Task]:
+        """Başka bir oturumda, nabzı taze olarak aktif görünen görevler."""
+        if session is None:
+            return []
+        return [t for t in self.active()
+                if t.session not in (None, session) and not self._stale(t, now, stale_after)]
+
+    @staticmethod
+    def _stale(task: Task, now: datetime, stale_after: timedelta) -> bool:
+        beat = task.heartbeat_at or task.updated_at
+        return not beat or now - parse_iso(beat) > stale_after
 
     # --- değişiklikler ------------------------------------------------------
     def _log(self, task: Task, to: str, note: str, session: str | None, now: datetime) -> None:
@@ -389,10 +425,16 @@ class Board:
 
     def set_depends(self, task_id: str, depends_on: list[str], now: datetime) -> Task:
         task = self.get(task_id)
+        self._require_open(task)
         for dep in depends_on:
             self.get(dep)
             if dep == task_id:
                 raise TaskError("a task cannot depend on itself")
+        if task.state in ACTIVE:
+            unfinished = [d for d in depends_on if self.tasks[d].state != COMPLETED and d not in task.depends_on]
+            if unfinished:
+                raise TaskError(f"{task_id} is {task.state}; cannot add unfinished dependencies: "
+                                + ", ".join(unfinished))
         old = task.depends_on
         task.depends_on = list(dict.fromkeys(depends_on))
         try:
@@ -405,12 +447,25 @@ class Board:
         return task
 
     def refresh(self, now: datetime) -> list[Task]:
-        """Bağımlılığı başarısız olan pending görevleri bloklar; düzelenleri açar."""
+        """Bağımlılığı başarısız/bloklu olan pending görevleri bloklar; düzelenleri açar.
+
+        Kademeli: A failed → B blocked → C blocked. Kararlı hâle gelene dek tekrarlanır.
+        """
+        changed: list[Task] = []
+        while True:
+            step = self._refresh_once(now)
+            if not step:
+                return changed
+            changed.extend(step)
+
+    def _refresh_once(self, now: datetime) -> list[Task]:
         changed = []
         for t in self.tasks.values():
-            failed = [d for d in t.depends_on if self.tasks[d].state == FAILED]
+            failed = [d for d in t.depends_on
+                      if self.tasks[d].state == FAILED
+                      or (self.tasks[d].state == BLOCKED and self.tasks[d].auto_blocked)]
             if t.state == PENDING and failed:
-                t.blocked_reason = f"dependency failed: {', '.join(failed)}"
+                t.blocked_reason = f"dependency failed or blocked: {', '.join(failed)}"
                 t.auto_blocked = True
                 self._log(t, BLOCKED, t.blocked_reason, None, now)
                 changed.append(t)
@@ -497,11 +552,15 @@ class Board:
         return f"{prefix}-{len(items) + 1}"
 
     def record_test(self, task_id: str, evidence: dict, *, max_attempts: int, now: datetime) -> Task:
-        """Koşturulmuş test sonucunu kaydeder.
+        """Koşturulmuş test sonucunu kaydeder; düzeltme döngüsünü kodla sınırlar.
 
-        Görev `running` ise `testing`e geçer. Son başarılı çalıştırmadan bu yana
-        art arda başarısız çalıştırma sayısı `max_attempts`ı aşarsa görev
-        `failed` olur: düzeltme döngüsü kodla sınırlıdır.
+        Görev `running` ise `testing`e geçer. Başarısız bir koşu görevi `failed`
+        yapar, eğer:
+
+        - düzeltme denemeleri tükenmişse (`len(attempts) >= max_attempts`) ve bu
+          koşu son denemeden sonra başlamışsa — tek sayaç: deneme sayısı; ya da
+        - son denemeden bu yana `max_attempts`tan fazla başarısız koşu varsa
+          (deneme kaydedilmeden yapılan düzeltmeler de sınırsız olamaz).
         """
         task = self.get(task_id)
         self._require_open(task)
@@ -509,22 +568,27 @@ class Board:
             raise TaskError(f"{task_id} must be running, testing or reviewing to record a test run")
         entry = dict(evidence)
         entry.update({"id": self._next_sub_id(task.evidence, "E"), "kind": "test", "at": iso(now)})
+        entry.setdefault("started_at", entry["at"])
         task.evidence.append(entry)
         task.updated_at = iso(now)
         if task.state == RUNNING:
             self._log(task, TESTING, f"test run {entry['id']}", task.session, now)
         if entry.get("exit_code") != 0:
-            streak = 0
-            for e in reversed(task.evidence):
-                if e.get("kind") != "test":
-                    continue
+            last_attempt = task.attempts[-1]["at"] if task.attempts else ""
+            since = [e for e in task.evidence
+                     if e.get("kind") == "test" and e.get("started_at", e["at"]) > last_attempt]
+            failing_since = 0
+            for e in reversed(since):
                 if e.get("exit_code") == 0:
                     break
-                streak += 1
-            # İlk başarısızlık + max_attempts düzeltme denemesinden sonra da hâlâ başarısızsa dur.
-            if streak > max_attempts:
-                self._log(task, FAILED, f"tests still failing after {max_attempts} correction attempt(s)",
-                          task.session, now)
+                failing_since += 1
+            reason = ""
+            if len(task.attempts) >= max_attempts and entry["started_at"] > last_attempt:
+                reason = f"tests still failing after {max_attempts} correction attempt(s)"
+            elif failing_since > max_attempts:
+                reason = f"{failing_since} failing runs without a recorded correction attempt"
+            if reason:
+                self._log(task, FAILED, reason, task.session, now)
                 self.refresh(now)
         return task
 
@@ -670,12 +734,17 @@ class Board:
 
 
 class TaskStore:
-    """`tasks.json` için kilitli, atomik okuma-yazma."""
+    """`tasks.json` için kilitli, atomik okuma-yazma.
 
-    def __init__(self, project_dir: Path, lock_timeout: float = 10.0, stale_lock_after: float = 60.0):
+    Kilit işletim sistemi düzeyindedir (POSIX `fcntl.flock`, Windows
+    `msvcrt.locking`): süreç ölürse kilit kendiliğinden bırakılır, bu yüzden
+    "bayat kilidi sil" mantığına — ve onun yarış koşullarına — gerek yoktur.
+    Kilit dosyası kalıcıdır; silinmez.
+    """
+
+    def __init__(self, project_dir: Path, lock_timeout: float = 10.0):
         self.project_dir = Path(project_dir)
         self.lock_timeout = lock_timeout
-        self.stale_lock_after = stale_lock_after
 
     @property
     def path(self) -> Path:
@@ -695,36 +764,23 @@ class TaskStore:
         lock = safe_join(self.project_dir, LOCK_RELPATH)
         if not lock.parent.is_dir():
             raise TaskError(f"{lock.parent} not found (run 'agentnexus init')")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(lock), flags, 0o644)
+        except OSError as exc:
+            raise TaskError(f"cannot open lock file {lock}: {exc}") from exc
         deadline = time.monotonic() + self.lock_timeout
-        while True:
-            try:
-                fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            except FileExistsError:
-                try:
-                    age = time.time() - lock.stat().st_mtime
-                except FileNotFoundError:
-                    continue
-                if age > self.stale_lock_after:
-                    # Kilidi tutan süreç çökmüş: kilit işlemleri milisaniyelik sürer.
-                    try:
-                        lock.unlink()
-                    except FileNotFoundError:
-                        pass
-                    continue
+        try:
+            while not _try_lock(fd):
                 if time.monotonic() > deadline:
                     raise TaskError(f"timed out waiting for {lock}; another agentnexus process holds it")
                 time.sleep(0.05)
-                continue
-            break
-        try:
-            os.write(fd, f"{os.getpid()}\n".encode())
-            os.close(fd)
-            yield
-        finally:
             try:
-                lock.unlink()
-            except FileNotFoundError:
-                pass
+                yield
+            finally:
+                _unlock(fd)
+        finally:
+            os.close(fd)
 
     @contextmanager
     def transaction(self) -> Iterator[Board]:
@@ -738,3 +794,32 @@ class TaskStore:
                     atomic_write_text(self.path, board.to_json())
                 raise
             atomic_write_text(self.path, board.to_json())
+
+
+if os.name == "nt":  # pragma: no cover - Windows'ta CI kapsar
+    import msvcrt
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)

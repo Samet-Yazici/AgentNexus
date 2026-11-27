@@ -414,16 +414,19 @@ def test_zero_attempts_means_no_correction_allowed():
 
 # --- kesinti ve kurtarma -----------------------------------------------------
 
-def test_interrupted_detection_by_session_and_staleness():
+def test_interrupted_only_when_heartbeat_is_stale():
     b = board_with("a", "b", ("c", {"agent": "reviewer"}))
     b.start("T-0001", session="old", now=at(0))
     b.start("T-0003", session="new", now=at(0))
     stale = timedelta(minutes=30)
-    assert [t.id for t in b.interrupted("new", at(5), stale)] == ["T-0001"]
-    assert [t.id for t in b.interrupted(None, at(5), stale)] == []
+    # Başka oturuma ait ama nabzı taze: kesinti değil, "başka canlı oturumda aktif".
+    assert b.interrupted("new", at(5), stale) == []
+    assert [t.id for t in b.active_elsewhere("new", at(5), stale)] == ["T-0001"]
+    assert b.active_elsewhere(None, at(5), stale) == []
     assert {t.id for t in b.interrupted(None, at(31), stale)} == {"T-0001", "T-0003"}
     b.heartbeat("T-0003", session="new", now=at(30))
-    assert [t.id for t in b.interrupted(None, at(31), stale)] == ["T-0001"]
+    assert [t.id for t in b.interrupted("new", at(31), stale)] == ["T-0001"]
+    assert b.active_elsewhere("new", at(31), stale) == []
 
 
 def test_recover_preserves_evidence_attempts_and_completed_work():
@@ -433,7 +436,7 @@ def test_recover_preserves_evidence_attempts_and_completed_work():
     b.start("T-0002", session="old", now=at(2))
     b.record_test("T-0002", failing(), max_attempts=3, now=at(3))
     b.attempt("T-0002", agent="debugger", note="half done", max_attempts=3, session="old", now=at(4))
-    ids = [t.id for t in b.interrupted("new", at(5), timedelta(minutes=30))]
+    ids = [t.id for t in b.interrupted("new", at(40), timedelta(minutes=30))]
     assert ids == ["T-0002"]
     b.recover(ids, session="new", now=at(6))
     t = b.get("T-0002")
@@ -468,7 +471,6 @@ def test_store_transaction_round_trip_and_rollback(project):
             b.add("b", now=at())
             b.get("T-0099")
     assert list(store.load().tasks) == ["T-0001"]
-    assert not (project / ".agentnexus" / "tasks.lock").exists()
 
 
 def test_attempt_limit_failure_is_persisted(project):
@@ -506,22 +508,29 @@ def test_concurrent_writers_do_not_lose_updates(project):
     assert len(board.tasks) == 40 and board.next_id == 41
 
 
-def test_stale_lock_is_broken(project):
+def test_leftover_lock_file_does_not_block(project):
+    """Kilit dosyası kalıcıdır; kilidi tutan süreç yoksa içerik önemsizdir."""
     init_project(project)
-    lock = project / ".agentnexus" / "tasks.lock"
-    lock.write_text("999999\n")
-    old = lock.stat().st_mtime - 3600
-    os.utime(lock, (old, old))
+    (project / ".agentnexus" / "tasks.lock").write_text("999999\n")
     with TaskStore(project, lock_timeout=1).transaction() as b:
         b.add("a", now=at())
 
 
-def test_live_lock_times_out(project):
+@pytest.mark.skipif(os.name == "nt", reason="flock semantics checked on POSIX")
+def test_held_lock_times_out(project):
+    import fcntl
     init_project(project)
-    (project / ".agentnexus" / "tasks.lock").write_text("1\n")
-    with pytest.raises(TaskError, match="timed out"):
-        with TaskStore(project, lock_timeout=0.2).transaction():
-            pass
+    lock = project / ".agentnexus" / "tasks.lock"
+    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with pytest.raises(TaskError, match="timed out"):
+            with TaskStore(project, lock_timeout=0.2).transaction():
+                pass
+    finally:
+        os.close(fd)
+    with TaskStore(project, lock_timeout=1).transaction() as b:  # bırakıldıktan sonra alınır
+        b.add("a", now=at())
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
@@ -534,3 +543,130 @@ def test_symlinked_task_file_is_refused(project, tmp_path):
         with TaskStore(project).transaction() as b:
             b.add("a", now=at())
     assert outside.read_text() == "{}"
+
+
+# --- bağımsız inceleme bulgularının regresyon testleri ----------------------
+
+def test_review_invalidated_by_later_correction():
+    b = board_with(("a", {"agent": "developer", "priority": "high"}))
+    b.start("T-0001", session="s", now=at())
+    b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=at(1))
+    b.attempt("T-0001", agent="debugger", note="rewrite", max_attempts=3, session="s", now=at(2))
+    b.record_test("T-0001", passing() | {"started_at": at(3).isoformat()}, max_attempts=3, now=at(3))
+    with pytest.raises(GateError, match="corrected after the last review"):
+        b.complete("T-0001", SETTINGS, session="s", now=at(4))
+
+
+@pytest.mark.parametrize("reviewer", ["developer", "developer-2", "anyone"])
+def test_only_accepted_reviewers_count(reviewer):
+    b = board_with(("a", {"priority": "critical", "requires_tests": False}))  # ajan atanmamış
+    b.start("T-0001", session="s", now=at())
+    b.record_review("T-0001", reviewer=reviewer, verdict="approve", summary="", now=at(1))
+    assert _gate(b, "T-0001")["review"] == gates.FAIL
+
+
+def test_user_approval_is_accepted():
+    b = board_with(("a", {"priority": "critical", "requires_tests": False}))
+    b.start("T-0001", session="s", now=at())
+    b.record_review("T-0001", reviewer="user", verdict="approve", summary="looked at diff", now=at(1))
+    assert _gate(b, "T-0001")["review"] == gates.PASS
+
+
+def test_configured_test_command_must_match():
+    settings = validate_settings({"quality_gates": {"test_command": ["pytest", "-q"]}})
+    b = board_with("a")
+    b.start("T-0001", session="s", now=at())
+    b.record_test("T-0001", passing() | {"command": ["true"]}, max_attempts=3, now=at(1))
+    assert {r.gate: r.status for r in gates.evaluate(b.get("T-0001"), settings)}["tests"] == gates.FAIL
+    b.record_test("T-0001", passing() | {"command": ["pytest", "-q"]}, max_attempts=3, now=at(2))
+    assert {r.gate: r.status for r in gates.evaluate(b.get("T-0001"), settings)}["tests"] == gates.PASS
+
+
+def test_unconfigured_test_command_is_disclosed():
+    b = board_with("a")
+    b.start("T-0001", session="s", now=at())
+    b.record_test("T-0001", passing(), max_attempts=3, now=at(1))
+    detail = next(r.detail for r in gates.evaluate(b.get("T-0001"), SETTINGS) if r.gate == "tests")
+    assert "test_command configured" in detail
+
+
+def test_full_attempt_budget_is_available_despite_reproduction_runs():
+    """nexus-dev'in verify'ı + nexus-fix'in yeniden üretme verify'ı bütçeyi yememeli."""
+    b = board_with("a")
+    b.start("T-0001", session="s", now=at())
+    b.record_test("T-0001", failing(), max_attempts=3, now=at(1))   # nexus-dev
+    b.record_test("T-0001", failing(), max_attempts=3, now=at(2))   # nexus-fix reproduce
+    for n in range(3):
+        b.attempt("T-0001", agent="debugger", note=str(n), max_attempts=3, session="s", now=at(10 + 2 * n))
+        assert b.get("T-0001").state != FAILED
+        b.record_test("T-0001", failing() | {"started_at": at(11 + 2 * n).isoformat()}, max_attempts=3,
+                      now=at(11 + 2 * n))
+    assert b.get("T-0001").state == FAILED
+    assert "after 3 correction attempt" in b.get("T-0001").history[-1]["note"]
+
+
+def test_test_run_started_before_correction_does_not_count():
+    b = board_with("a")
+    b.start("T-0001", session="s", now=at())
+    b.attempt("T-0001", agent="debugger", note="fix", max_attempts=3, session="s", now=at(5))
+    early = passing() | {"started_at": at(4).isoformat()}  # koşu düzeltmeden önce başladı
+    b.record_test("T-0001", early, max_attempts=3, now=at(6))
+    assert _gate(b, "T-0001")["tests"] == gates.FAIL
+
+
+def test_completed_task_dependencies_are_immutable():
+    b = board_with(("a", {"requires_tests": False}), "b")
+    b.start("T-0001", session="s", now=at())
+    b.complete("T-0001", SETTINGS, session="s", now=at(1))
+    with pytest.raises(TaskError):
+        b.set_depends("T-0001", ["T-0002"], at(2))
+
+
+def test_active_task_cannot_gain_unfinished_dependency():
+    b = board_with("a", "b")
+    b.start("T-0001", session="s", now=at())
+    with pytest.raises(TaskError, match="unfinished"):
+        b.set_depends("T-0001", ["T-0002"], at(1))
+
+
+def test_scope_overlap_is_case_insensitive():
+    b = board_with(("a", {"files": ["src/App.py"]}), ("b", {"files": ["src/app.py"]}))
+    b.start("T-0001", session="s1", now=at())
+    with pytest.raises(ConflictError):
+        b.start("T-0002", session="s2", now=at())
+
+
+def test_failed_task_needs_reopen_with_reason():
+    b = board_with("a")
+    b.start("T-0001", session="s", now=at())
+    b.fail("T-0001", reason="x", session="s", now=at(1))
+    with pytest.raises(TaskError):
+        b.transition("T-0001", PENDING, session="s", now=at(2))
+    b.reopen("T-0001", reason="new info", session="s", now=at(3))
+    assert b.get("T-0001").state == PENDING
+
+
+def test_blocking_cascades_through_chain():
+    b = board_with("a", ("b", {"depends_on": ["T-0001"]}), ("c", {"depends_on": ["T-0002"]}))
+    b.start("T-0001", session="s", now=at())
+    b.fail("T-0001", reason="x", session="s", now=at(1))
+    assert b.get("T-0002").state == BLOCKED and b.get("T-0003").state == BLOCKED
+    b.reopen("T-0001", reason="retry", session="s", now=at(2))
+    assert b.get("T-0002").state == PENDING and b.get("T-0003").state == PENDING
+
+
+@pytest.mark.parametrize("field,value", [("files", "src"), ("significant", "false"), ("depends_on", "T-0001")])
+def test_wrong_field_types_rejected(field, value):
+    data = json.loads(board_with("a").to_json())
+    data["tasks"][0][field] = value
+    with pytest.raises(TaskError, match=field):
+        Board.from_json(json.dumps(data))
+
+
+def test_next_id_never_reuses_existing_ids():
+    data = json.loads(board_with("a", "b", "c").to_json())
+    data["tasks"] = [data["tasks"][2]]  # yalnız T-0003 kaldı
+    data["next_id"] = 2
+    b = Board.from_json(json.dumps(data))
+    t, _ = b.add("new", now=at())
+    assert t.id == "T-0004"
