@@ -264,6 +264,8 @@ fast-forward).
 | 7 | + documentation, scope-ownership check, worktree cleanup (640 tests) | **21 / 21 passed** |
 | 8 | + release gate: real-shell execution of rewritten commands; 2 new *Claude Code presence* jobs (23 jobs) | **23 / 23 passed** |
 | 9 | + fixes for the independent security review (650 tests; 23 jobs) | **23 / 23 passed** |
+| 10 | + Claude Desktop compatibility fixes (673 tests; 23 jobs) | **23 / 23 passed** |
+| 11 | + sandbox fallback, documentation (674 tests; 23 jobs) | **23 / 23 passed** |
 
 A further job, *Claude Code presence* (Ubuntu and Windows), installs Claude
 Code itself without an account and checks that AgentNexus installs into its
@@ -516,7 +518,7 @@ all protections are advisory there.
 | Check | Result |
 |---|---|
 | Remote references | only `refs/heads/main`; the local recovery reference was not pushed |
-| Visibility | private |
+| Visibility | created private (11:43 UTC) and private at the 14:05 UTC audit on 2026-11-27; **observed public at 15:38 UTC**. No command of this work changed it (session and test records were searched); the last push (run 11) therefore went to a public repository. Whether it stays public is the owner's decision — nothing further is pushed until then |
 | Commit identities on `main` | one: the owner's GitHub noreply address (author and committer of every commit) |
 | Full history scanned for personal paths, private addresses, hosts and key-shaped strings | no match (the only hit is the redaction pattern in `verify.py`) |
 | Tracked files | 97; none above 200 KB; no evidence, lock or build files |
