@@ -47,8 +47,9 @@ built to be conservative:
   subagent transcripts for the session you name and stores only model names,
   token counts and timestamps — never message content. It is never run
   automatically.
-- **Hook.** The `/nexus` skill declares one skill-scoped `PostToolUse` hook
-  on the `Agent` tool (`agentnexus hook post-agent`). Claude Code registers it
+- **Hooks.** The `/nexus` skill declares two skill-scoped hooks —
+  `PostToolUse` on the `Agent` tool and `Stop` — both running
+  `agentnexus hook post-agent`. Claude Code registers it
   only for the session in which `/nexus` is used; it is never written to a
   settings file. It reads the session's transcript path from the hook input,
   imports only *finished* `nexus-*` subagents in an initialised project whose

@@ -13,12 +13,12 @@ real CLI on an authenticated account.
 | Model per agent | `model:` = `fable`, `opus`, `sonnet`, `haiku`, `inherit` or a full id | docs; all four aliases live |
 | Orchestrator delegating to specialists | Nested subagents: `nexus-orchestrator` has the `Agent` tool; nesting is allowed up to three layers below the main conversation | docs + live |
 | Entry point | Skill `skills/nexus/SKILL.md` → `/nexus <request>` | docs + live |
-| Natural-language activation | The skill's `description`; Claude decides whether to invoke it | docs; live **measurement**, not a guarantee |
+| Natural-language activation | The skill's `description`; Claude decides whether to invoke it | live: with the current description Claude invoked `Skill(nexus)` on its own in 3 of 3 runs and completed the work end to end once permitted; with an earlier, weaker description 0 of 1. A measurement, not a guarantee |
 | Parallel execution | Several Agent tool calls in one message | docs |
 | Runtime model verification | `claude -p --output-format json` → `modelUsage` keys (full model ids) | live |
 | Unavailable-model detection | `is_error: true`, `api_error_status: 404`, empty `modelUsage` | live |
 | Automatic model fallback | Claude Code's own `--fallback-model` / `fallbackModel` chain (applies to subagents too) | docs + live (main model) |
-| Subagent metrics | Skill-scoped `PostToolUse` hook (matcher `Agent`) in the `/nexus` frontmatter → `agentnexus hook post-agent` imports the session's finished `nexus-*` subagents | live |
+| Subagent metrics | Skill-scoped `PostToolUse` (matcher `Agent`) and `Stop` hooks in the `/nexus` frontmatter → `agentnexus hook post-agent` imports the session's finished `nexus-*` subagents, nested ones included | live |
 | Session id | `$CLAUDE_CODE_SESSION_ID` in Bash; `${CLAUDE_SESSION_ID}` in skills | docs |
 | Session recovery | Persistent `.agentnexus/tasks.json` + `agentnexus task recover`; Claude Code's own `--continue` / `--resume` for the conversation | docs + live |
 | Permission management | Nothing pre-approved: no `allowed-tools`, no settings changes | — |
@@ -31,7 +31,7 @@ real CLI on an authenticated account.
 | Remaining quota / usage | Only status-line commands receive `rate_limits` (Pro/Max/Ultra, after the first response). No hook, CLI or JSON field exposes it. | Reported as **unknown**. Never estimated. |
 | Automatic switch when Fable's **usage limit** is reached | `--fallback-model` explicitly does **not** trigger on rate-limit, auth or billing errors — only on overloaded/unavailable/non-retryable server errors. | Manual, deterministic procedure below. |
 | Per-subagent fallback field in frontmatter | Not documented. | Session-level `--fallback-model` (your launch flag) or `agentnexus orchestrator use`. |
-| Guaranteed natural-language activation | Skills are invoked by Claude's judgement. | `/nexus` is the reliable entry; the description is written to make automatic activation likely. |
+| Guaranteed natural-language activation | Skills are invoked by Claude's judgement, and the first use of a skill asks for permission (`Skill(nexus)`); in `-p` runs it must be allowed explicitly or it is denied and Claude does the work itself. | `/nexus` is the reliable entry; the description is written to make automatic activation likely. |
 | Verified runtime model inside a normal interactive session | Only transcripts and `-p` JSON show it. | `/nexus`'s hook imports it from subagent transcripts; `agentnexus models check --live` probes it on demand. |
 | Skill-scoped `SubagentStop` hook | Documented, and registered (debug log: *Added session hook for event SubagentStop*), but **never fired** in live tests on 2.1.332, with or without a matcher. A skill-scoped `PostToolUse` hook does fire. | `/nexus` uses `PostToolUse` on the `Agent` tool and imports finished subagents of the session (nested ones included). |
 | Hooks for project-scope subagents in `-p` runs | Project subagent frontmatter hooks need workspace trust; `-p` sessions do not count. | AgentNexus puts its hook on the skill, not on agents; metrics are optional either way. |

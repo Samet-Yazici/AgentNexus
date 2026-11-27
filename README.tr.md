@@ -277,8 +277,8 @@ Hangi modelleri gerçekten kullanabileceğiniz Claude planınıza bağlıdır.
 - Hedefte yalnızca `agents/nexus-*.md`, `skills/nexus-*/SKILL.md` ve
   `agentnexus/manifest.json`, projede `.agentnexus/` yazar. `settings.json`,
   `CLAUDE.md`, `commands/`, hook'lar ya da izinlere dokunmaz.
-- `/nexus`, çalıştığı oturum için skill'e özel tek bir hook kaydeder
-  (`Agent` aracı için `PostToolUse` → `agentnexus hook post-agent`). Bu hook
+- `/nexus`, çalıştığı oturum için skill'e özel iki hook kaydeder (`Agent`
+  aracı için `PostToolUse` ve `Stop`, ikisi de → `agentnexus hook post-agent`). Bu hook
   yalnız o oturumun *bitmiş* `nexus-*` alt ajanlarının transcript'lerini okur,
   model ve token sayılarını geçerli projenin `.agentnexus/metrics.jsonl`
   dosyasına alır ve her zaman 0 ile çıkar. Hiçbir ayar dosyasına hook yazılmaz.

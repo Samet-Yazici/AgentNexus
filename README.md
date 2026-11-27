@@ -278,8 +278,9 @@ the runtime model only when it can read it from a transcript.
 - Skills do **not** pre-approve any tool (`allowed-tools`), because
   `task verify` runs a command; every command still goes through Claude Code's
   normal permission prompt.
-- `/nexus` registers one skill-scoped hook (`PostToolUse` on the `Agent` tool
-  → `agentnexus hook post-agent`) for the session in which it runs. It only
+- `/nexus` registers two skill-scoped hooks (`PostToolUse` on the `Agent` tool
+  and `Stop`, both → `agentnexus hook post-agent`) for the session in which it
+  runs. It only
   reads transcripts of *finished* `nexus-*` subagents of that session, imports
   model and token counts into the current project's
   `.agentnexus/metrics.jsonl`, and always exits 0. No hook is written to any
