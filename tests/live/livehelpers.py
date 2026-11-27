@@ -168,9 +168,15 @@ def run_claude(prompt: str, cwd: Path, *, model: str | None = None, fallback: st
     data["_stderr"] = (stderr or "")[-2000:]
     data["_killed"] = killed
     data["_duration_s"] = round(time.monotonic() - started, 1)
+    cost = data.get("total_cost_usd")
+    estimated = False
+    if not isinstance(cost, (int, float)):
+        # Maliyet raporlanmadı (ör. süreç öldürüldü): toplam sınırı güvenle korumak için
+        # bu koşu, izin verilen en yüksek tutarı harcamış sayılır.
+        cost, estimated = budget_usd, True
     record_run({"label": label or prompt[:60], "cwd": str(cwd), "model": model, "killed": killed,
                 "exit": proc.returncode, "duration_s": data["_duration_s"],
-                "cost_usd": data.get("total_cost_usd"), "session_id": data.get("session_id"),
+                "cost_usd": cost, "cost_is_worst_case": estimated, "session_id": data.get("session_id"),
                 "runtime_models": sorted(runtime_models(data)), "num_turns": data.get("num_turns")})
     return data
 

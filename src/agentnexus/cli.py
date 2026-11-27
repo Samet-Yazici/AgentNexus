@@ -14,6 +14,9 @@ from agentnexus import metrics
 from agentnexus.cli_runtime import (
     add_project_parsers,
     add_runtime_parsers,
+    add_user_parsers,
+    cmd_approval,
+    cmd_sandbox_settings,
     cmd_agents_json,
     cmd_config,
     cmd_memory,
@@ -133,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_task_parser(sub)
     add_runtime_parsers(sub)
     add_project_parsers(sub)
+    add_user_parsers(sub)
 
     p_metrics = sub.add_parser("metrics", help="local execution metrics (never estimated)")
     msub = p_metrics.add_subparsers(dest="metrics_command", required=True)
@@ -408,6 +412,8 @@ _COMMANDS = {
     "agents-json": cmd_agents_json,
     "config": cmd_config,
     "memory": cmd_memory,
+    "approval": cmd_approval,
+    "sandbox-settings": cmd_sandbox_settings,
 }
 
 

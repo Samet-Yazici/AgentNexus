@@ -17,7 +17,8 @@ from agentnexus.profiles import (
     is_restricted_orchestrator,
 )
 
-PASS, FAIL, SKIP = "pass", "fail", "skip"
+PASS, FAIL, SKIP, WARN = "pass", "fail", "skip", "warn"
+USER_SOURCES = ("interactive-tty", "passphrase")
 
 
 @dataclass
@@ -74,11 +75,21 @@ _USER_ALTERNATIVE = ("otherwise only the USER can approve it, in their own termi
                      "{id}'); agents must not run that command — report this to the user instead")
 
 
-def _user_confirmation(evidence: dict, gate: str) -> GateResult:
-    if evidence.get("verification_source") != "interactive-tty":
+def _user_confirmation(evidence: dict, gate: str, settings: dict) -> GateResult:
+    source = evidence.get("verification_source")
+    if source not in USER_SOURCES:
         return GateResult(gate, FAIL, "user verdict was not confirmed interactively (use 'agentnexus task approve')")
-    return GateResult(gate, PASS, f"{evidence['id']}: approved by the user (interactive terminal, "
-                                  f"{evidence.get('verified_at')})")
+    if settings["quality_gates"]["require_approval_passphrase"] and source != "passphrase":
+        return GateResult(gate, FAIL, "this project requires the approval passphrase; terminal presence alone "
+                                      "is not accepted (agentnexus approval set-passphrase, then task approve)")
+    how = ("approval passphrase" if source == "passphrase"
+           else "interactive terminal only — presence at a terminal, not authentication")
+    return GateResult(gate, PASS, f"{evidence['id']}: approved by the user ({how}, {evidence.get('verified_at')})")
+
+
+def _user_approved_this_round(task) -> bool:
+    return any(e.get("reviewer") == "user" and e.get("verdict") == "approve"
+               and e.get("verification_source") in USER_SOURCES for e in _current(task, "review"))
 
 
 def _orchestrator_approval(task, evidence: dict, settings: dict) -> GateResult:
@@ -116,7 +127,8 @@ def approval_required(task, settings: dict) -> bool:
     return task.priority in settings["quality_gates"]["approval_priorities"]
 
 
-def evaluate(task, settings: dict, fingerprint: str | None = None) -> list[GateResult]:
+def evaluate(task, settings: dict, fingerprint: str | None = None,
+             guards_observed: bool | None = None) -> list[GateResult]:
     """Kapıları değerlendirir.
 
     `fingerprint`: görevin dosya kapsamının şu anki içerik özeti (yoksa içerik
@@ -188,7 +200,7 @@ def evaluate(task, settings: dict, fingerprint: str | None = None) -> list[GateR
                                       + _stale_note(task, "review", REVIEWER_ROLES)))
         elif latest.get("reviewer") == task.agent:
             results.append(GateResult("review", FAIL, "review was not independent (reviewer is the implementer)"))
-        elif latest.get("reviewer") == "user" and latest.get("verification_source") != "interactive-tty":
+        elif latest.get("reviewer") == "user" and latest.get("verification_source") not in USER_SOURCES:
             results.append(GateResult("review", FAIL, "user review was not confirmed interactively "
                                                       "(use 'agentnexus task approve')"))
         elif implementer and latest.get("issuer_agent_type") == implementer:
@@ -223,13 +235,40 @@ def evaluate(task, settings: dict, fingerprint: str | None = None) -> list[GateR
             results.append(GateResult("approval", FAIL, _fingerprint_problem(latest, fingerprint,
                                                                              "the final approval")))
         elif latest.get("reviewer") == "user":
-            results.append(_user_confirmation(latest, "approval"))
+            results.append(_user_confirmation(latest, "approval", settings))
         else:
             results.append(_orchestrator_approval(task, latest, settings))
     else:
         results.append(GateResult("approval", SKIP, "not a critical task"))
 
-    # 4. Engelleyici bulgular: açık kritik (ya da yapılandırılmış) bulgu kalmamalı.
+    # 4. Zorlama: AgentNexus'un koruyucu hook'ları (kapsam, durum dosyaları, komut
+    #    kısıtları) bu oturumda gerçekten çalıştı mı? Claude Code onları her kipte
+    #    çalıştırmaz (ör. `claude -p` + proje düzeyi ajan dosyaları). Çalışmadıysa
+    #    bu SESSİZCE geçilmez: kritik görev yalnız kullanıcının onayıyla tamamlanır,
+    #    diğerlerinde sonuç açıkça [WARN] yazar. `guards_observed is None`: CLI dışı
+    #    değerlendirme (bilgi yok) → kapı değerlendirilmez.
+    if guards_observed is not None:
+        if not task.writes:
+            results.append(GateResult("enforcement", SKIP, "read-only role: it has no mutating tools to guard"))
+        elif guards_observed:
+            results.append(GateResult("enforcement", PASS, "guard hooks ran in this task's session"))
+        elif _user_approved_this_round(task):
+            results.append(GateResult("enforcement", PASS, "guard hooks were NOT observed; accepted because the "
+                                                           "user approved this task"))
+        elif task.priority in settings["quality_gates"]["enforce_guards_for"]:
+            results.append(GateResult(
+                "enforcement", FAIL,
+                "guard hooks were not observed in this task's session, so file-scope, state-file and command "
+                "restrictions were NOT enforced (Claude Code does not run agent hooks in every mode — see "
+                "'agentnexus doctor'). A task of this priority then needs the user's approval: "
+                + _USER_ALTERNATIVE.format(id=task.id).removeprefix("otherwise ")))
+        else:
+            results.append(GateResult(
+                "enforcement", WARN,
+                "guard hooks were NOT observed in this task's session: file-scope, state-file and command "
+                "restrictions were not enforced by AgentNexus for this work"))
+
+    # 5. Engelleyici bulgular: açık kritik (ya da yapılandırılmış) bulgu kalmamalı.
     blocking = set(settings["quality_gates"]["blocking_severities"])
     open_blocking = [f for f in task.findings if f.get("status") == "open" and f.get("severity") in blocking]
     if open_blocking:

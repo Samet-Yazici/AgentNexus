@@ -33,6 +33,12 @@ DEFAULTS: dict = {
         # doğrulanmışsa sayılır. Kapatılırsa yapılandırılmış modele güvenilir ve
         # kapı sonucu bunu "NOT verified" diye yazar.
         "require_verified_approval": True,
+        # Bu önceliklerdeki yazan görevler, koruyucu hook'ların o oturumda gerçekten
+        # çalıştığı gözlenmediyse yalnız kullanıcının onayıyla tamamlanır (kapalı-başarısız).
+        # Diğer görevlerde eksiklik sonuçta açıkça [WARN] olarak yazılır.
+        "enforce_guards_for": ["critical"],
+        # Açılırsa kullanıcı onayı yalnız onay parolasıyla kabul edilir (terminal varlığı yetmez).
+        "require_approval_passphrase": False,
     },
     "self_healing": {
         "max_attempts": 3,
@@ -72,13 +78,14 @@ def validate_settings(raw: dict) -> dict:
         if unknown:
             raise ConfigError(f"'{section}': unknown key(s) {sorted(unknown)}")
         for key, item in value.items():
-            if section == "quality_gates" and key in ("require_tests", "require_verified_approval"):
+            if section == "quality_gates" and key in ("require_tests", "require_verified_approval",
+                                                      "require_approval_passphrase"):
                 if not isinstance(item, bool):
                     raise ConfigError(f"quality_gates.{key} must be true or false")
                 out[section][key] = item
             elif section == "quality_gates" and key == "review_priorities":
                 out[section][key] = _check_list(section, key, item, PRIORITIES)
-            elif section == "quality_gates" and key == "approval_priorities":
+            elif section == "quality_gates" and key in ("approval_priorities", "enforce_guards_for"):
                 out[section][key] = _check_list(section, key, item, PRIORITIES)
             elif section == "quality_gates" and key == "blocking_severities":
                 out[section][key] = _check_list(section, key, item, SEVERITIES)

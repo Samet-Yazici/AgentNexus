@@ -33,6 +33,7 @@ from agentnexus.providers.claude_code import orchestrator_mode
 from agentnexus.tasks import TaskError, TaskStore
 
 EXIT_OK, EXIT_ERROR, EXIT_UNAVAILABLE, EXIT_BUSY = 0, 1, 7, 8
+MEMORY_LOCK_RELPATH = ".agentnexus/memory.lock"
 
 
 def claude_home(explicit: Path | None = None) -> Path:
@@ -407,6 +408,62 @@ def cmd_hook(args: argparse.Namespace) -> int:
 
 
 _KEEP_ALIVE_EVERY = 300  # saniye
+GUARD_STATE_RELPATH = ".agentnexus/guard-state.json"
+_GUARD_MARK_EVERY = 30  # saniye
+
+
+def mark_guard(root: Path | None, session_id, kind: str, agent_type=None) -> None:
+    """Koruyucu hook'un bu oturumda GERÇEKTEN çalıştığının izi.
+
+    Claude Code ajan hook'larını her kipte çalıştırmaz; AgentNexus bunu ancak
+    hook çalıştığında bıraktığı bu izden bilebilir. `task complete` izi arar:
+    yoksa zorlama yapılmamış demektir ve bu sessizce geçilmez.
+    En iyi çaba: hata araç çağrısını etkilemez.
+    """
+    if root is None or not isinstance(session_id, str) or not session_id:
+        return
+    try:
+        from agentnexus.tasks import iso, now_utc, parse_iso
+        path = safe_join(root, GUARD_STATE_RELPATH)
+        now = now_utc()
+        state: dict = {}
+        if path.is_file():
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            state = loaded if isinstance(loaded, dict) else {}
+        sessions = state.setdefault("sessions", {})
+        entry = sessions.get(session_id) if isinstance(sessions.get(session_id), dict) else None
+        label = f"{kind}:{agent_type}" if isinstance(agent_type, str) else kind
+        if entry and label in entry.get("seen", []) and \
+                (now - parse_iso(entry["last"])).total_seconds() < _GUARD_MARK_EVERY:
+            return
+        with file_lock(safe_join(root, MEMORY_LOCK_RELPATH), timeout=1.0):
+            if path.is_file():
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                state = loaded if isinstance(loaded, dict) else {}
+            sessions = state.setdefault("sessions", {})
+            entry = sessions.get(session_id) if isinstance(sessions.get(session_id), dict) else {"first": iso(now),
+                                                                                              "seen": []}
+            entry["last"] = iso(now)
+            if label not in entry["seen"]:
+                entry["seen"] = (entry["seen"] + [label])[-40:]
+            sessions[session_id] = entry
+            for old in sorted(sessions, key=lambda k: sessions[k].get("last", ""))[:-50]:
+                del sessions[old]  # en fazla 50 oturum tut
+            atomic_write_text(path, json.dumps(state, indent=1) + "\n")
+    except Exception:  # noqa: BLE001
+        return
+
+
+def guards_observed(root: Path, session: str | None, since: str | None) -> bool:
+    """Bu oturumda, `since` anından beri bir koruyucu hook çalıştı mı?"""
+    if not session:
+        return False
+    try:
+        state = json.loads(safe_join(root, GUARD_STATE_RELPATH).read_text(encoding="utf-8"))
+        entry = state["sessions"][session]
+        return bool(entry.get("last")) and (since is None or entry["last"] >= since)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def _keep_alive(root: Path | None, session_id) -> None:
@@ -444,6 +501,7 @@ def _hook_guard_bash(role: str) -> int:
         cwd = Path(data["cwd"]) if isinstance(data.get("cwd"), str) else None
         root = find_project_root(cwd) if cwd is not None else None
         _keep_alive(root, data.get("session_id"))
+        mark_guard(root, data.get("session_id"), f"bash-{role}", data.get("agent_type"))
         check_bash(role, command, cwd, root)
     except Denied as exc:
         print(f"AgentNexus guard ({role}): {exc}", file=sys.stderr)
@@ -488,6 +546,7 @@ def _hook_guard_write() -> int:
                 # proje dışı kuralları yine uygulanır.
                 print(f"agentnexus hook: task store unreadable ({exc}); scope not enforced", file=sys.stderr)
         _keep_alive(root, data.get("session_id"))
+        mark_guard(root, data.get("session_id"), "write", data.get("agent_type"))
         check_write(file_path, Path(cwd), root, scopes)
     except Denied as exc:
         print(f"AgentNexus guard (write): {exc}", file=sys.stderr)
@@ -575,7 +634,6 @@ def _stop_failure(data: dict, category: str) -> None:
 # --- config / memory / review packet -------------------------------------------
 
 MEMORY_NOTES = {"progress": "progress.md", "decisions": "decisions.md", "test-results": "test-results.md"}
-MEMORY_LOCK_RELPATH = ".agentnexus/memory.lock"
 PACKET_DIR_RELPATH = ".agentnexus/reviews"
 MAX_DIFF_CHARS = 200_000
 
@@ -725,3 +783,71 @@ def write_review_packet(project: Path, task) -> Path:
     target = safe_join(project, f"{PACKET_DIR_RELPATH}/{task.id}.md")
     atomic_write_text(target, "\n".join(lines) + "\n")
     return target
+
+
+# --- onay parolası ve sandbox önerisi --------------------------------------------
+
+def add_user_parsers(sub: argparse._SubParsersAction) -> None:
+    p_appr = sub.add_parser("approval", help="approval passphrase: a knowledge factor for 'task approve'")
+    asub = p_appr.add_subparsers(dest="approval_command", required=True)
+    asub.add_parser("status", help="is an approval passphrase set?")
+    asub.add_parser("set-passphrase", help="set or change the passphrase (interactive terminal only)")
+    asub.add_parser("clear", help="remove the passphrase (asks for it first)")
+
+    p = sub.add_parser("sandbox-settings", help="print Claude Code sandbox settings JSON for "
+                                                "'claude --settings \"$(agentnexus sandbox-settings)\"'")
+    p.add_argument("--project-dir", type=Path, default=None)
+
+
+def cmd_approval(args: argparse.Namespace) -> int:
+    import getpass
+
+    from agentnexus import userauth
+    from agentnexus.cli_tasks import _is_interactive
+
+    if args.approval_command == "status":
+        print("approval passphrase: " + ("set" if userauth.is_configured() else "not set")
+              + f" ({userauth.user_dir() / 'approval.json'})")
+        return EXIT_OK
+    if not _is_interactive():
+        print("agentnexus: the approval passphrase can only be managed by you in your own terminal "
+              "(not from inside a Claude Code session, a script or a pipe).", file=sys.stderr)
+        return EXIT_ERROR
+    if userauth.is_configured() and not userauth.verify(getpass.getpass("Current approval passphrase: ")):
+        print("agentnexus: wrong passphrase; nothing changed.", file=sys.stderr)
+        return EXIT_ERROR
+    if args.approval_command == "clear":
+        userauth.clear()
+        print("approval passphrase removed")
+        return EXIT_OK
+    first = getpass.getpass("New approval passphrase: ")
+    if first != getpass.getpass("Repeat: "):
+        print("agentnexus: the two entries differ; nothing changed.", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        path = userauth.set_passphrase(first)
+    except ValueError as exc:
+        print(f"agentnexus: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"approval passphrase set ({path}). 'agentnexus task approve' will now ask for it.")
+    return EXIT_OK
+
+
+def cmd_sandbox_settings(args: argparse.Namespace) -> int:
+    """Claude Code'un Bash sandbox'ı için önerilen OTURUM ayarları (hiçbir dosyaya yazılmaz).
+
+    Sandbox oturum düzeyindedir: Bash'i çalışma dizinine hapseder ama görev
+    başına dosya kapsamı uygulayamaz. `.agentnexus` durum dosyaları bilerek
+    listede YOKTUR: onları yasaklamak, ajanların sandbox içinden çağırdığı
+    `agentnexus` komutunun kendisini de engellerdi.
+    """
+    from agentnexus import userauth
+    from agentnexus.cli_tasks import resolve_project_dir
+
+    root = resolve_project_dir(args.project_dir).resolve()
+    print(json.dumps({"sandbox": {
+        "enabled": True,
+        "filesystem": {"denyWrite": [str(root / ".claude"), str(root / ".git" / "hooks"),
+                                     str(root / ".git" / "config"), str(userauth.user_dir())]},
+    }}, indent=2))
+    return EXIT_OK

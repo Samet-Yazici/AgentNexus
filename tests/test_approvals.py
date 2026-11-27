@@ -71,6 +71,20 @@ def proj(project, monkeypatch, isolated_home):
     return project
 
 
+def mark_guards(project, session=SESSION, agent_type="nexus-developer"):
+    """Koruyucu hook'un bu oturumda çalıştığının izini bırakır (Claude Code'un yapacağı çağrı)."""
+    import io
+    import sys
+    payload = json.dumps({"cwd": str(project), "session_id": session, "agent_type": agent_type,
+                          "tool_input": {"file_path": ".agentnexus/memory/progress.md"}})
+    old = sys.stdin
+    sys.stdin = io.StringIO(payload)
+    try:
+        assert main(["hook", "guard-write"]) == 0
+    finally:
+        sys.stdin = old
+
+
 def approve_as_orchestrator(project):
     assert run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve",
                "--project-dir", project) == 0
@@ -98,6 +112,7 @@ def test_unverified_orchestrator_approval_does_not_pass(proj, capsys):
 def test_verified_fable_approval_passes_and_records_all_fields(proj, capsys, isolated_home):
     approve_as_orchestrator(proj)
     write_transcript(isolated_home, proj)
+    mark_guards(proj)
     assert run("task", "complete", "T-0001", "--project-dir", proj) == 0
     _, task = out_json(capsys, "task", "show", "T-0001", "--project-dir", proj, "--json")
     ev = next(e for e in task["evidence"] if e.get("reviewer") == "orchestrator")

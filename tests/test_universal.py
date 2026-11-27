@@ -297,11 +297,12 @@ def test_fallback_refuses_user_edited_orchestrator(installed, capsys):
 def test_restricted_orchestrator_cannot_give_final_approval(installed, capsys, isolated_home):
     """v0.2.1: kısıtlılık artık YAPILANDIRILMIŞ modele değil, transcript'ten doğrulanan
     çalışma modeline göre değerlendirilir (ayrıntılı testler: test_approvals.py)."""
-    from test_approvals import SESSION, write_transcript
+    from test_approvals import SESSION, mark_guards, write_transcript
 
     run("orchestrator", "use", "sonnet", "--project-dir", installed)
     run("task", "add", "core schema", "--priority", "critical", "--no-tests", "--project-dir", installed)
     run("task", "start", "T-0001", "--project-dir", installed, "--session", SESSION)
+    mark_guards(installed)   # koruyucu hook'lar görev sırasında çalıştı
     run("task", "review", "T-0001", "--reviewer", "nexus-reviewer", "--verdict", "approve",
         "--project-dir", installed)
     run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve",

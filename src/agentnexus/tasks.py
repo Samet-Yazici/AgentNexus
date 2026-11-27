@@ -650,7 +650,8 @@ class Board:
 
     def record_review(self, task_id: str, *, reviewer: str, verdict: str, summary: str, now: datetime,
                       orchestrator_model: str | None = None, session: str | None = None,
-                      user_confirmed: bool = False, fingerprint: str | None = None) -> Task:
+                      user_confirmed: bool = False, fingerprint: str | None = None,
+                      user_source: str = "interactive-tty") -> Task:
         """Bir inceleme ya da onay kararı kaydeder.
 
         * `orchestrator`: yapılandırılmış model ve oturum kimliği saklanır; gerçek
@@ -697,7 +698,7 @@ class Board:
                 "verified_at": None,
             })
         elif reviewer == "user":
-            entry.update({"source": "interactive", "verification_source": "interactive-tty",
+            entry.update({"source": "interactive", "verification_source": user_source,
                           "verified_at": iso(now)})
         task.evidence.append(entry)
         task.updated_at = iso(now)
@@ -796,7 +797,7 @@ class Board:
         return task
 
     def complete(self, task_id: str, settings: dict, *, session: str | None, now: datetime,
-                 fingerprint: str | None = None) -> list[gates.GateResult]:
+                 fingerprint: str | None = None, guards_observed: bool | None = None) -> list[gates.GateResult]:
         """Kalite kapıları geçerse görevi tamamlar.
 
         `fingerprint`: görevin dosya kapsamının ŞU ANKİ içerik özeti (CLI hesaplar).
@@ -810,7 +811,7 @@ class Board:
         self._check_owner(task, session)
         if not self.deps_completed(task):
             raise TaskError(f"{task_id} has unfinished dependencies")
-        results = gates.evaluate(task, settings, fingerprint)
+        results = gates.evaluate(task, settings, fingerprint, guards_observed)
         if not gates.passed(results):
             raise GateError(task_id, results)
         task.session = None

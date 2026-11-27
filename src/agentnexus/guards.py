@@ -70,7 +70,7 @@ _DESTRUCTIVE = (
                 r"core\.hookspath|core\.sshcommand|alias\.|credential\.|filter\.)", re.I),
      "git configuration that makes git run other programs"),
 )
-_USER_ONLY_CLI = re.compile(r"\bagentnexus(?:\.exe)?\b.*\b(?:task\s+approve|config\s+test-command|"
+_USER_ONLY_CLI = re.compile(r"\bagentnexus(?:\.exe)?\b.*\b(?:task\s+approve|approval\s|config\s+test-command|"
                             r"orchestrator\s+(?:use|fallback|restore)|uninstall|install)\b")
 _GIT_INTERNALS = re.compile(r"(?:^|[\s/\\'\"=])\.git[/\\](?:hooks|config|info)\b", re.I)
 _PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python[0-9.]*)\b")

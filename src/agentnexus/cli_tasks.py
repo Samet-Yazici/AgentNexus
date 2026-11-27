@@ -289,6 +289,14 @@ def resolve_project_dir(explicit: Path | None) -> Path:
     return find_project_root(Path.cwd()) or Path.cwd()
 
 
+def _guards_observed(project_dir: Path, task: Task) -> bool:
+    """Görevin güncel turu başladığından beri, görevin oturumunda koruyucu hook çalıştı mı?"""
+    from agentnexus.cli_runtime import guards_observed
+    started = next((h["at"] for h in reversed(task.history) if h.get("to") == "running" and h.get("from") == "pending"),
+                   None)
+    return guards_observed(Path(project_dir), task.session, started)
+
+
 def _fingerprint(project_dir: Path, task: Task) -> str | None:
     from agentnexus.fingerprint import scope_fingerprint
     try:
@@ -417,8 +425,10 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
             result = {"task": _summary(task), "attempt": task.attempts[-1], "max_attempts": max_attempts}
             text = f"{task.id}: correction attempt {len(task.attempts)}/{max_attempts} recorded"
         elif cmd == "complete":
+            current = board.get(args.task_id)
             results = board.complete(args.task_id, settings, session=session, now=now,
-                                     fingerprint=_fingerprint(args.project_dir, board.get(args.task_id)))
+                                     fingerprint=_fingerprint(args.project_dir, current),
+                                     guards_observed=_guards_observed(args.project_dir, current))
             task = board.get(args.task_id)
             result = {"completed": True, "task": _summary(task), "gates": [r.to_dict() for r in results]}
             text = "\n".join([f"Completed {task.id}:"] +
@@ -524,7 +534,8 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
     elif cmd == "gates":
         t = board.get(args.task_id)
         _verify_in_memory(args, t)  # salt-okunur komut: doğrulama yalnız bellekte
-        results = gates.evaluate(t, load_settings(args.project_dir), _fingerprint(args.project_dir, t))
+        results = gates.evaluate(t, load_settings(args.project_dir), _fingerprint(args.project_dir, t),
+                                 _guards_observed(args.project_dir, t))
         _emit(args, {"passed": gates.passed(results), "gates": [r.to_dict() for r in results]},
               "\n".join(f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results))
         return EXIT_OK if gates.passed(results) else EXIT_GATE
@@ -685,13 +696,30 @@ def _approve(args: argparse.Namespace, store: TaskStore) -> int:  # noqa: C901
             print(f"  {e['id']} review {e['verdict']} by {e['reviewer']}{runtime}")
     for f in task.findings:
         print(f"  {f['id']} [{f['severity']}] {f['status']}: {f['summary']}")
-    for r in gates.evaluate(task, settings, _fingerprint(args.project_dir, task)):
+    for r in gates.evaluate(task, settings, _fingerprint(args.project_dir, task),
+                            _guards_observed(args.project_dir, task)):
         print(f"  [{r.status.upper():4}] {r.gate}: {r.detail}")
     shown = _state_digest(task)
     answer = input(f"Type the task id ({task.id}) to record '{args.verdict}', anything else cancels: ")
     if answer.strip() != task.id:
         print("Cancelled; nothing recorded.")
         return EXIT_ERROR
+    # Bilgi faktörü: onay parolası ayarlıysa (ya da proje zorunlu kılıyorsa) parola istenir.
+    from agentnexus import userauth
+    source = "interactive-tty"
+    if userauth.is_configured():
+        import getpass
+        if not userauth.verify(getpass.getpass("Approval passphrase: ")):
+            print("agentnexus: wrong approval passphrase; nothing recorded.", file=sys.stderr)
+            return EXIT_ERROR
+        source = "passphrase"
+    elif settings["quality_gates"]["require_approval_passphrase"]:
+        print("agentnexus: this project requires an approval passphrase and none is set. Run 'agentnexus "
+              "approval set-passphrase' first.", file=sys.stderr)
+        return EXIT_ERROR
+    else:
+        print("note: no approval passphrase is set; this approval only shows that someone was at a terminal "
+              "outside Claude Code. Set one with 'agentnexus approval set-passphrase'.")
     with store.transaction() as board:
         current = board.get(args.task_id)
         if _state_digest(current) != shown:
@@ -699,7 +727,7 @@ def _approve(args: argparse.Namespace, store: TaskStore) -> int:  # noqa: C901
             raise TaskError(f"{task.id} changed while you were reviewing it; nothing recorded. Run "
                             "'agentnexus task approve' again to see the current state")
         board.record_review(args.task_id, reviewer="user", verdict=args.verdict, summary=args.summary,
-                            now=now_utc(), user_confirmed=True,
+                            now=now_utc(), user_confirmed=True, user_source=source,
                             fingerprint=_fingerprint(args.project_dir, current))
         _write_board(args.project_dir, board)
     print(f"{task.id}: your verdict '{args.verdict}' was recorded.")
