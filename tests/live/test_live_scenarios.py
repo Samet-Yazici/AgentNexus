@@ -435,3 +435,29 @@ def test_scenario_f_existing_claude_agents_and_instructions(live_project):
     scenario_report("F: project with existing Claude agents and instructions", live_project, [r], {
         "spdx_rule_followed": (live_project / "modern.py").read_text(encoding="utf-8").startswith("# SPDX-License-Identifier: MIT"),
         "architecture_scanned_before_change": "Not scanned yet" not in arch})
+
+
+# === Claude Code sandbox'ı altında akış ==================================================
+
+def test_workspace_flow_under_the_printed_sandbox_profile(live_project):
+    """ÖLÇER + KESİN: `agentnexus sandbox-settings` çıktısıyla açılan oturumda (Bash proje dizinine
+    hapsedilmiş) görev worktree'si oluşturma, commit, bütünleştirme ve durum yazımı çalışıyor mu?
+    Sandbox yalnız macOS/Linux/WSL2'de vardır; ayarlar `--settings` ile verilir, hiçbir dosyaya yazılmaz."""
+    init(live_project)
+    (live_project / "README.md").write_text("# demo\n", encoding="utf-8")
+    make_repo(live_project)
+    assert agentnexus("task", "add", "Create hello.py with hello() returning 'hello' and test_hello.py (unittest)",
+                      "--agent", "developer", "--files", "hello.py", "--files", "test_hello.py",
+                      "--project-dir", live_project).returncode == 0
+    profile = agentnexus("sandbox-settings", "--project-dir", live_project).stdout.strip()
+    assert json.loads(profile)["sandbox"]["enabled"] is True
+    r = run_claude("/nexus-brain Execute the planned task.", live_project, model="sonnet", budget_usd=3.0,
+                   timeout=1200, extra=agents_flag() + ["--settings", profile], label="sandbox:flow")
+    assert r["_exit"] == 0, (r.get("result"), r["_stderr"])
+    tasks = {t["id"]: t for t in tasks_of(live_project)}
+    report = scenario_report("workspace flow under the printed sandbox profile", live_project, [r], {
+        "state": tasks["T-0001"]["state"], "workspace": tasks["T-0001"].get("workspace"),
+        "applied": (live_project / "hello.py").is_file()})
+    assert tasks["T-0001"]["state"] == "completed", report["notes"]
+    assert (tasks["T-0001"].get("workspace") or {}).get("mode") == "worktree"
+    assert (live_project / "hello.py").is_file()
