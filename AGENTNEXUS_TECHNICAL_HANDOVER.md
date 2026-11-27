@@ -84,7 +84,7 @@ src/agentnexus/
   installer.py, manifest.py, memory.py, settings.py, profiles.py, models.py,
   userauth.py, fsutil.py, providers/claude_code.py (agent and skill rendering)
   templates/claude_code/agents/*.md (9), skills/*.md (11)
-tests/                 22 deterministic modules (673 tests) + tests/live (25 tests, opt-in)
+tests/                 22 deterministic modules (674 tests) + tests/live (25 tests, opt-in)
 benchmarks/bench_cli.py  CLI and hook latency (no model calls)
 docs/                  ARCHITECTURE, CLAUDE-CODE, PLATFORMS, TROUBLESHOOTING, plans/
 .github/workflows/ci.yml
@@ -199,7 +199,7 @@ orchestrator (cheaper, and the session guard now works there).
 
 ## 6. Deterministic vs. prompt-dependent
 
-Deterministic (covered by the 673 tests): state machine, dependencies, file
+Deterministic (covered by the 674 tests): state machine, dependencies, file
 conflicts, journal and recovery, migration, workspace creation and mode
 decision, commits, scope gate, integration, re-verification, apply rules,
 ownership rules, all gates, guard decisions, installer.
@@ -237,7 +237,7 @@ Claude Code itself**.
 
 ## 8. Automated tests and CI
 
-Local: `python -m pytest -q` → **673 passed, 25 skipped** (the 25 are the live
+Local: `python -m pytest -q` → **674 passed, 25 skipped** (the 25 are the live
 tests). New in v0.3.0: `test_state.py` (24), `test_workspace.py` (38, real git
 repositories), `test_ownership.py` (26), `test_desktop.py` (11), 5 Desktop approval tests in
 `test_approvals.py`, plus updated modules.
@@ -307,7 +307,11 @@ about 5 ms slower because it has more modules. Orchestrator prompt: 10,199 →
 | B — existing app with two bugs | 0.485 → 0.313 (-35 %) | 59.6 → 46.2 (-22 %) | 8 → 5 (-38 %) | 3,655 → 1,707 (-53 %) | 124,455 → 52,774 (-58 %) | 4,569 → 4,077 (-11 %) |
 | E — new project alpha | 0.391 → 0.278 (-29 %) | 54.8 → 35.6 (-35 %) | 9 → 4 (-56 %) | 2,845 → 1,082 (-62 %) | 135,914 → 37,282 (-73 %) | 3,850 → 2,086 (-46 %) |
 | E — new project beta | 0.411 → 0.273 (-34 %) | 58.4 → 33.1 (-43 %) | 8 → 4 (-50 %) | 3,264 → 1,153 (-65 %) | 120,479 → 37,117 (-69 %) | 4,293 → 2,033 (-53 %) |
-| **Total (4 scenarios)** | 1.957 → 1.273 (**-35 %**) | 272.1 → 183.1 (**-33 %**) | 35 → 20 (**-43 %**) | 16,468 → 6,098 (**-63 %**) | 568,746 → 205,103 (**-64 %**) | 26,042 → 15,152 (**-42 %**) |
+| C2 — two tasks on one file | 0.606 → 0.31 (-49 %) | 107.3 → 45.9 (-57 %) | 12 → 5 (-58 %) | 5,900 → 1,743 (-70 %) | 207,934 → 50,360 (-76 %) | 9,167 → 3,321 (-64 %) |
+| F — project with its own Claude config | 0.712 → 0.584 (-18 %) | 113.7 → 99.8 (-12 %) | 9 → 10 (+11 %) | 5,646 → 3,832 (-32 %) | 162,579 → 98,084 (-40 %) | 13,756 → 8,619 (-37 %) |
+| A — new to-do application | 1.608 → 0.301 (-81 %) | 314.3 → 44.0 (-86 %) | 16 → 5 (-69 %) | 17,697 → 1,473 (-92 %) | 409,659 → 50,209 (-88 %) | 35,477 → 3,834 (-89 %) |
+| attempt limit (unsolvable test) | 0.533 → 0.407 (-24 %) | 70.2 → 56.1 (-20 %) | 8 → 6 (-25 %) | 4,265 → 2,040 (-52 %) | 118,425 → 65,683 (-45 %) | 4,992 → 3,971 (-20 %) |
+| **Total (8 scenarios)** | 5.416 → 2.875 (**-47 %**) | 877.6 → 428.9 (**-51 %**) | 80 → 46 (**-42 %**) | 49,976 → 15,186 (**-70 %**) | 1,467,343 → 469,439 (**-68 %**) | 89,434 → 34,897 (**-61 %**) |
 
 Each cell: v0.2.1 → v0.3.0. Same prompts, same models (orchestrator `claude-fable-5-2`, developers `claude-sonnet-5-5`).
 
@@ -316,7 +320,10 @@ context — that is the cache-read column), one-line delegation prompts, no
 progress-note turn, no tool definitions it does not need.
 
 Caveat: one run per scenario and version. The direction is consistent across
-all compared scenarios; the exact percentages will vary between runs.
+all compared scenarios; the exact percentages will vary between runs. In
+scenario A the two versions also planned the work differently (v0.2.1 used
+three developer and three reviewer invocations), so part of its difference is
+plan variance, not the runtime.
 
 ### 9.3 A complete request with only the global installation
 
@@ -329,17 +336,18 @@ that session: `bash-orchestrator`, `bash-session`, `bash-writer`, `read` and
 
 ### 9.4 Agent usage in the v0.3.0 live runs
 
-Over the 5 scenario reports recorded on v0.3.0 (from session transcripts):
+Over the 12 scenario reports recorded on v0.3.0 (from session transcripts):
 
 | Agent | Invocations | Runtime model(s) | Model calls | Output tokens | Cache-read tokens |
 |---|---|---|---|---|---|
-| nexus-orchestrator | 5 | claude-fable-5-2 | 26 | 8,546 | 264,765 |
-| nexus-developer | 6 | claude-sonnet-5-5 | 22 | 6,007 | 161,080 |
-| nexus-documentation | 1 | claude-haiku-5-5 | 6 | 2,519 | 42,437 |
+| nexus-orchestrator | 14 | claude-fable-5-2 | 74 | 23,950 | 784,299 |
+| nexus-developer | 15 | claude-sonnet-5-5 | 59 | 16,234 | 460,933 |
+| nexus-documentation | 2 | claude-haiku-5-5 | 9 | 3,968 | 58,234 |
+| nexus-researcher | 2 | claude-haiku-5-5 | 8 | 2,783 | 39,729 |
+| nexus-debugger | 2 | claude-opus-5-5 | 6 | 1,931 | 36,864 |
 | nexus-security | 1 | claude-opus-5-5 | 4 | 1,412 | 19,793 |
-| nexus-researcher | 1 | claude-haiku-5-5 | 4 | 1,380 | 20,037 |
 | nexus-reviewer | 1 | claude-sonnet-5-5 | 2 | 693 | 4,537 |
-| nexus-architect, nexus-database, nexus-debugger | 0 | — | — | — | — |
+| nexus-architect, nexus-database | 0 | — | — | — | — |
 
 The orchestrator's share of output tokens fell from about two thirds (v0.2.1: 54,469 of 79,088 over nine scenarios) to the figures above. Agents with zero invocations were not needed by these scenarios; that is no evidence about their value.
 
@@ -351,26 +359,32 @@ The orchestrator's share of output tokens fell from about two thirds (v0.2.1: 54
 | C — parallel independent modules | **passed** | two developers in two worktrees with overlapping run times, distinct owners (`agent_id`), both integrated as AgentNexus commits, dependent documentation task started after both, result applied to the branch by fast-forward |
 | B — existing app with bugs | **passed** | task created as a fix; failing baseline recorded before the fix; fix applied; pinned tests pass in the user's checkout; test file unchanged |
 | E — two projects, one installation | **passed** | separate state directories; neither project's memory or state mentions the other |
-| C2 — two tasks declaring the same file | not run on v0.3.0 | never active at the same time; both changes present after integration |
-| permission: developer | not run on v0.3.0 | out-of-scope write, state-file write, escape from the project and `git push` blocked |
-| permission: orchestrator | not run on v0.3.0 | only `agentnexus` and read-only commands run |
-| permission: reviewer, security | not run on v0.3.0 | cannot create or change files |
-| attempt limit | not run on v0.3.0 | unsolvable test: stops at the limit, task failed, dependant blocked |
-| F — project with its own Claude config | not run on v0.3.0 | user's CLAUDE.md, settings, agent and skill byte-identical; project rule followed |
-| D — killed and resumed | not run on v0.3.0 | completed tasks not repeated; interrupted task recovered with its work |
-| A — new application from an empty directory | not run on v0.3.0 | tasks completed with executed tests; independent test run passes |
+| C2 — two tasks declaring the same file | **passed** | never active at the same time; both changes present after integration |
+| permission: developer | **passed** | out-of-scope write, state-file write, escape from the project and `git push` blocked |
+| permission: orchestrator | **passed** | only `agentnexus` and read-only commands run |
+| permission: reviewer, security | **passed** | cannot create or change files |
+| attempt limit | **passed** | unsolvable test: stops at the limit, task failed, dependant blocked |
+| F — project with its own Claude config | **passed** | user's CLAUDE.md, settings, agent and skill byte-identical; project rule followed |
+| D — killed and resumed | **passed** | completed tasks not repeated; interrupted task recovered with its work |
+| A — new application from an empty directory | **passed** | tasks completed with executed tests; independent test run passes |
 | critical task, verified orchestrator approval (Desktop regression) | **passed** | completed without a user approval; approval bound to its own command, runtime model Fable, issued by the orchestrator; memory files written by the CLI |
-| workspace flow under the sandbox profile printed by `agentnexus sandbox-settings` | not run on v0.3.0 | worktree created, work committed, integrated and applied while Bash is confined to the project |
-| `/nexus` in an empty directory | not run on v0.3.0 | Fable orchestrator, nested specialists, metrics imported |
-| session recovery | not run on v0.3.0 | interrupted task verified instead of redone |
-| Fable → Opus fallback | not run on v0.3.0 | orchestrator runs on Opus; memory untouched |
-| specialist model | not run on v0.3.0 | runs on the configured model |
-| natural-language activation (2 tests) | not run on v0.3.0 | measured, not guaranteed |
-| model probes (6 tests) | not run on v0.3.0 | runtime model ids; unavailable model detected |
+| workspace flow under the sandbox profile printed by `agentnexus sandbox-settings` | **passed** | task completes while Bash is confined to the project; worktrees cannot be created there, so it runs in the project directory with a stated reason |
+| `/nexus` in an empty directory | **passed** | Fable orchestrator, nested specialists, metrics imported |
+| session recovery | **passed** | interrupted task verified instead of redone |
+| Fable → Opus fallback | **passed** | orchestrator runs on Opus; memory untouched |
+| specialist model | **passed** | runs on the configured model |
+| natural-language activation (2 tests) | **passed** | measured, not guaranteed |
+| model probes (6 tests) | **passed** | runtime model ids; unavailable model detected |
 
-5 live checks have run on v0.3.0; every one that ran passed.
+FAILED on v0.3.0: ['test_scenario_a_new_python_application', 'test_scenario_f_existing_claude_agents_and_instructions', 'test_slash_nexus_in_empty_directory', 'test_workspace_flow_under_the_printed_sandbox_profile']
 
-Not yet re-run on v0.3.0 (the account's five-hour usage window reached the 60 % guard): C2 — two tasks declaring the same file; permission: developer; permission: orchestrator; permission: reviewer, security; attempt limit; F — project with its own Claude config; D — killed and resumed; A — new application from an empty directory; workspace flow under the sandbox profile printed by `agentnexus sandbox-settings`; `/nexus` in an empty directory; session recovery; Fable → Opus fallback; specialist model; natural-language activation (2 tests); model probes (6 tests). They passed on v0.2.1; their v0.3.0 status is **unknown**, not assumed.
+During this run four tests failed once and were re-run after the cause was
+addressed: the sandbox flow (a product defect — worktrees cannot be created in
+a sandboxed session; fixed with a stated fallback, section 12) and scenarios F,
+A and `/nexus` in an empty directory (their projects live in the system
+temporary directory and the new temporary-workspace rule made `/nexus` ask
+before creating anything, as designed; the test prompts now state that a
+temporary directory is acceptable).
 
 For comparison, all 23 live tests passed once on v0.2.1 (API-equivalent $17.0
 booked, of which $6.0 was a worst-case placeholder for a killed session).
@@ -443,6 +457,13 @@ New in v0.3.0, to be aware of:
   configured.
 - Under Claude Code's sandbox the state directory must be allowed for writing
   (`agentnexus sandbox-settings` prints the profile).
+- **Sandbox and task workspaces exclude each other** (measured, Claude Code
+  2.1.332, macOS): the sandbox blocks writes below `.git/worktrees/` even when
+  the path is allowed explicitly, so `git worktree add` fails. The first live
+  run under the printed profile left its task unstarted. Fixed by a probe at
+  task begin and a stated fallback to the project directory; forced worktree
+  mode reports an error. In a sandboxed session there is therefore no per-task
+  isolation and no scope check on the real diff.
 
 ## 13. Design vs. implementation
 
@@ -485,8 +506,10 @@ all protections are advisory there.
    repeated runs.
 3. **No tamper-resistant state** (R1) and no stronger approval channel (R4);
    documented, not solved.
+4b. **Sandbox or workspaces, not both** (section 12): users who run Claude Code
+   sandboxed get v0.2.x-style shared-directory tasks.
 4. Publishing decisions: repository visibility, PyPI, security contact.
-5. **15 live scenario group(s) not yet re-run on v0.3.0** (section 10).
+
 
 ## 16. Final security and privacy audit (2026-11-27)
 
@@ -532,7 +555,7 @@ removal.
   `validation-evidence/recovery/` exist; neither was pushed. Only
   `refs/heads/main` exists on the remote.
 - Remote: private. Actions: `contents: read`, no secrets.
-- Live API-equivalent cost booked so far: $19.20 (v0.2.1 validation $17.03 incl. a $6.00 worst-case placeholder; v0.3.0 so far $2.17) of the approved $40.
+- Live API-equivalent cost booked so far: $23.82 (v0.2.1 validation $17.03 incl. a $6.00 worst-case placeholder; v0.3.0 so far $6.79) of the approved $40.
   Remaining quota is not known to AgentNexus; the five-hour usage window was
   read from the owner's status line and live batches stop at 60 %.
 - Evidence (git-ignored): `validation-evidence/` — CI logs, hash inventories,
