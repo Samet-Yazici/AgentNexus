@@ -16,6 +16,13 @@ ROLES: tuple[str, ...] = (
     "documentation",
 )
 
+# Dosya yazmayan (salt-okunur) roller. Görev çakışma denetimi ve test kapısı
+# varsayılanları bu ayrıma dayanır; sağlayıcıdan bağımsızdır.
+READ_ONLY_ROLES: frozenset[str] = frozenset({"reviewer", "security", "researcher"})
+
+# Varsayılan olarak test kanıtı isteyen roller (kod değiştiren roller).
+TEST_REQUIRED_ROLES: frozenset[str] = frozenset({"developer", "debugger", "database"})
+
 # Claude Code'un ajan ön bilgisinde kabul ettiği takma adlar.
 MODEL_ALIASES: frozenset[str] = frozenset({"haiku", "sonnet", "opus", "inherit"})
 

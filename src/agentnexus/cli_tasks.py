@@ -1,0 +1,433 @@
+"""`agentnexus task …` alt komutları: görev grafiği, kapılar, onarım, kurtarma."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+from datetime import timedelta
+from pathlib import Path
+
+from agentnexus import gates, metrics
+from agentnexus.fsutil import atomic_write_text, safe_join
+from agentnexus.memory import MEMORY_DIRNAME
+from agentnexus.settings import PRIORITIES, SEVERITIES, load_settings
+from agentnexus.tasks import (
+    ACTIVE,
+    FAILED,
+    STATES,
+    AttemptLimitError,
+    Board,
+    ConflictError,
+    GateError,
+    Task,
+    TaskError,
+    TaskStore,
+    now_utc,
+)
+from agentnexus.verify import VerifyError, run_verification
+
+EXIT_OK, EXIT_ERROR, EXIT_CONFLICT, EXIT_GATE, EXIT_LIMIT, EXIT_TESTS_FAILED = 0, 1, 2, 3, 4, 5
+
+BOARD_RELPATH = f"{MEMORY_DIRNAME}/memory/task-board.md"
+SESSION_ENV = ("AGENTNEXUS_SESSION", "CLAUDE_CODE_SESSION_ID")
+
+
+def default_session() -> str | None:
+    for name in SESSION_ENV:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value[:128]
+    return None
+
+
+# --- argüman ayrıştırma -----------------------------------------------------
+
+def add_task_parser(sub: argparse._SubParsersAction) -> None:
+    p_task = sub.add_parser("task", help="persistent task graph, quality gates and recovery")
+    tsub = p_task.add_subparsers(dest="task_command", required=True)
+
+    def common(p: argparse.ArgumentParser, json_flag: bool = True) -> argparse.ArgumentParser:
+        p.add_argument("--project-dir", type=Path, default=Path.cwd())
+        p.add_argument("--session", default=None,
+                       help="session id (default: $AGENTNEXUS_SESSION, then $CLAUDE_CODE_SESSION_ID)")
+        if json_flag:
+            p.add_argument("--json", action="store_true", help="machine-readable output")
+        return p
+
+    p = common(tsub.add_parser("add", help="add a task (idempotent with --key)"))
+    p.add_argument("title")
+    p.add_argument("--agent", help="specialist role, e.g. developer or nexus-developer")
+    p.add_argument("--priority", choices=PRIORITIES, default="normal")
+    p.add_argument("--depends", action="append", default=[], metavar="TASK_ID")
+    p.add_argument("--files", action="append", default=[], metavar="PATH",
+                   help="file or directory this task may modify (repeatable)")
+    p.add_argument("--description", default="")
+    p.add_argument("--key", help="dedupe key: adding the same key again returns the existing task")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--significant", dest="significant", action="store_true", default=None)
+    g.add_argument("--not-significant", dest="significant", action="store_false")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--tests", dest="requires_tests", action="store_true", default=None)
+    g.add_argument("--no-tests", dest="requires_tests", action="store_false")
+
+    p = common(tsub.add_parser("list", help="list tasks"))
+    p.add_argument("--state", choices=STATES, action="append", default=[])
+
+    p = common(tsub.add_parser("show", help="show one task with evidence and history"))
+    p.add_argument("task_id")
+
+    p = common(tsub.add_parser("next", help="ready tasks; --parallel gives a conflict-free batch"))
+    p.add_argument("--parallel", action="store_true")
+    p.add_argument("--limit", type=int, default=None)
+
+    common(tsub.add_parser("graph", help="dependency order and parallel waves"))
+
+    p = common(tsub.add_parser("start", help="claim a pending task (refuses duplicates and file conflicts)"))
+    p.add_argument("task_id")
+
+    p = common(tsub.add_parser("move", help="change task state (not to completed)"))
+    p.add_argument("task_id")
+    p.add_argument("state", choices=[s for s in STATES if s != "completed"])
+    p.add_argument("--note", default="")
+
+    p = common(tsub.add_parser("heartbeat", help="mark an active task as still being worked on"))
+    p.add_argument("task_id")
+
+    p = common(tsub.add_parser("depends", help="replace a task's dependencies (cycle-checked)"))
+    p.add_argument("task_id")
+    p.add_argument("depends_on", nargs="*")
+
+    p = common(tsub.add_parser("verify", help="run the test command and record executed evidence"))
+    p.add_argument("task_id")
+    p.add_argument("--timeout", type=float, default=1800.0)
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- <command> [args...]")
+
+    p = common(tsub.add_parser("review", help="record an independent review verdict"))
+    p.add_argument("task_id")
+    p.add_argument("--reviewer", required=True)
+    p.add_argument("--verdict", required=True, choices=("approve", "changes-requested"))
+    p.add_argument("--summary", default="")
+
+    p = common(tsub.add_parser("finding", help="record a review/audit finding"))
+    p.add_argument("task_id")
+    p.add_argument("--severity", required=True, choices=SEVERITIES)
+    p.add_argument("--summary", required=True)
+    p.add_argument("--agent", default=None)
+
+    p = common(tsub.add_parser("resolve", help="resolve a finding"))
+    p.add_argument("task_id")
+    p.add_argument("finding_id")
+    p.add_argument("--note", required=True)
+
+    p = common(tsub.add_parser("attempt", help="record a correction attempt (bounded)"))
+    p.add_argument("task_id")
+    p.add_argument("--agent", default=None)
+    p.add_argument("--note", default="")
+
+    p = common(tsub.add_parser("gates", help="evaluate quality gates without completing"))
+    p.add_argument("task_id")
+
+    p = common(tsub.add_parser("complete", help="complete a task if all quality gates pass"))
+    p.add_argument("task_id")
+
+    p = common(tsub.add_parser("fail", help="mark a task failed"))
+    p.add_argument("task_id")
+    p.add_argument("--reason", required=True)
+
+    p = common(tsub.add_parser("reopen", help="reopen a completed or failed task"))
+    p.add_argument("task_id")
+    p.add_argument("--reason", required=True)
+
+    p = common(tsub.add_parser("recover", help="detect interrupted tasks; --apply returns them to pending"))
+    p.add_argument("--apply", action="store_true", help="actually recover (default: report only)")
+    p.add_argument("--ids", nargs="*", default=None, help="recover only these task ids")
+    p.add_argument("--stale-minutes", type=int, default=None)
+    p.add_argument("--all-active", action="store_true",
+                   help="also list active tasks of the current session (they may predate a /clear or resume)")
+
+
+# --- çıktı yardımcıları -----------------------------------------------------
+
+def _summary(t: Task) -> dict:
+    return {
+        "id": t.id,
+        "title": t.title,
+        "state": t.state,
+        "agent": t.agent,
+        "priority": t.priority,
+        "depends_on": t.depends_on,
+        "files": t.files,
+        "attempts": len(t.attempts),
+        "blocked_reason": t.blocked_reason,
+    }
+
+
+def _line(t: Task) -> str:
+    deps = f" <- {','.join(t.depends_on)}" if t.depends_on else ""
+    agent = f" @{t.agent}" if t.agent else ""
+    extra = f"  [{t.blocked_reason}]" if t.blocked_reason else ""
+    return f"  {t.id} {t.state:<9} {t.priority:<8} {t.title}{agent}{deps}{extra}"
+
+
+def _emit(args: argparse.Namespace, data, text: str) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(text)
+
+
+def render_board(board: Board) -> str:
+    lines = [
+        "# Task Board",
+        "",
+        "<!-- Generated by AgentNexus from .agentnexus/tasks.json after every change. "
+        "Do not edit; use 'agentnexus task'. -->",
+        "",
+    ]
+    for state in STATES:
+        tasks = [t for t in board.tasks.values() if t.state == state]
+        if not tasks:
+            continue
+        lines.append(f"## {state} ({len(tasks)})")
+        for t in tasks:
+            deps = f" (after {', '.join(t.depends_on)})" if t.depends_on else ""
+            agent = f" — nexus-{t.agent}" if t.agent else ""
+            lines.append(f"- {t.id} [{t.priority}] {t.title}{agent}{deps}")
+        lines.append("")
+    if not board.tasks:
+        lines.append("_No tasks yet._")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _write_board(project_dir: Path, board: Board) -> None:
+    path = safe_join(project_dir, BOARD_RELPATH)
+    if path.parent.is_dir():
+        atomic_write_text(path, render_board(board))
+
+
+def _session(args: argparse.Namespace) -> str | None:
+    return args.session or default_session()
+
+
+# --- komutlar ---------------------------------------------------------------
+
+def cmd_task(args: argparse.Namespace) -> int:
+    try:
+        return _dispatch(args)
+    except GateError as exc:
+        _emit(args, {"completed": False, "gates": [r.to_dict() for r in exc.results]},
+              "\n".join([f"Cannot complete {args.task_id}:"] +
+                        [f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in exc.results]))
+        return EXIT_GATE
+    except AttemptLimitError as exc:
+        print(f"agentnexus: {exc}")
+        return EXIT_LIMIT
+    except ConflictError as exc:
+        print(f"agentnexus: conflict: {exc}")
+        return EXIT_CONFLICT
+    except VerifyError as exc:
+        print(f"agentnexus: verify: {exc}")
+        return EXIT_ERROR
+
+
+def _dispatch(args: argparse.Namespace) -> int:
+    store = TaskStore(args.project_dir)
+    cmd = args.task_command
+    session = _session(args)
+    now = now_utc()
+
+    if cmd in ("list", "show", "next", "graph", "gates") or (cmd == "recover" and not args.apply):
+        board = store.load()
+        return _read_only(cmd, args, board, store, session, now)
+
+    if cmd == "verify":
+        return _verify(args, store, session)
+
+    settings = load_settings(args.project_dir)
+    max_attempts = settings["self_healing"]["max_attempts"]
+    result: dict = {}
+    text = ""
+    with store.transaction() as board:
+        if cmd == "add":
+            task, created = board.add(
+                args.title, now=now, agent=args.agent, priority=args.priority,
+                description=args.description, depends_on=args.depends, files=args.files,
+                key=args.key, significant=args.significant, requires_tests=args.requires_tests,
+            )
+            result = {"created": created, "task": _summary(task)}
+            text = f"{'Added' if created else 'Exists (same key)'}: {task.id} {task.title}"
+        elif cmd == "start":
+            task, changed = board.start(args.task_id, session=session, now=now)
+            result = {"started": changed, "task": _summary(task)}
+            text = f"{'Started' if changed else 'Already running in this session'}: {task.id}"
+            if changed:
+                metrics.record(args.project_dir, "task_started", task=task.id, agent=task.agent, session=session)
+        elif cmd == "move":
+            task = board.transition(args.task_id, args.state, note=args.note, session=session, now=now)
+            result = {"task": _summary(task)}
+            text = f"{task.id} -> {task.state}"
+        elif cmd == "heartbeat":
+            task = board.heartbeat(args.task_id, session=session, now=now)
+            result = {"task": _summary(task)}
+            text = f"{task.id} heartbeat {task.heartbeat_at}"
+        elif cmd == "depends":
+            task = board.set_depends(args.task_id, args.depends_on, now)
+            result = {"task": _summary(task)}
+            text = f"{task.id} depends on: {', '.join(task.depends_on) or 'nothing'}"
+        elif cmd == "review":
+            task = board.record_review(args.task_id, reviewer=args.reviewer, verdict=args.verdict,
+                                       summary=args.summary, now=now)
+            result = {"task": _summary(task), "evidence": task.evidence[-1]}
+            text = f"{task.id}: review {args.verdict} by {task.evidence[-1]['reviewer']} ({task.evidence[-1]['id']})"
+        elif cmd == "finding":
+            finding = board.add_finding(args.task_id, severity=args.severity, summary=args.summary,
+                                        agent=args.agent, now=now)
+            result = {"finding": finding}
+            text = f"{args.task_id}: finding {finding['id']} ({finding['severity']}) recorded"
+        elif cmd == "resolve":
+            finding = board.resolve_finding(args.task_id, args.finding_id, note=args.note, now=now)
+            result = {"finding": finding}
+            text = f"{args.task_id}: finding {finding['id']} resolved"
+        elif cmd == "attempt":
+            task = board.attempt(args.task_id, agent=args.agent, note=args.note,
+                                 max_attempts=max_attempts, session=session, now=now)
+            result = {"task": _summary(task), "attempt": task.attempts[-1], "max_attempts": max_attempts}
+            text = f"{task.id}: correction attempt {len(task.attempts)}/{max_attempts} recorded"
+        elif cmd == "complete":
+            results = board.complete(args.task_id, settings, session=session, now=now)
+            task = board.get(args.task_id)
+            result = {"completed": True, "task": _summary(task), "gates": [r.to_dict() for r in results]}
+            text = "\n".join([f"Completed {task.id}:"] +
+                             [f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results])
+            metrics.record(args.project_dir, "task_completed", task=task.id, agent=task.agent, session=session)
+        elif cmd == "fail":
+            task = board.fail(args.task_id, reason=args.reason, session=session, now=now)
+            result = {"task": _summary(task)}
+            text = f"{task.id} -> failed"
+            metrics.record(args.project_dir, "task_failed", task=task.id, agent=task.agent, session=session)
+        elif cmd == "reopen":
+            task = board.reopen(args.task_id, reason=args.reason, session=session, now=now)
+            result = {"task": _summary(task)}
+            text = f"{task.id} reopened -> pending"
+        elif cmd == "recover":
+            stale = _stale(args, settings)
+            ids = args.ids if args.ids is not None else [
+                t.id for t in board.interrupted(session, now, stale)
+            ]
+            tasks = board.recover(ids, session=session, now=now)
+            result = {"recovered": [_summary(t) for t in tasks]}
+            text = (f"Recovered {len(tasks)} task(s): " + ", ".join(t.id for t in tasks)) if tasks \
+                else "No interrupted tasks."
+        else:  # pragma: no cover - argparse sınırlar
+            raise TaskError(f"unknown task command {cmd!r}")
+        _write_board(args.project_dir, board)
+    _emit(args, result, text)
+    return EXIT_OK
+
+
+def _stale(args: argparse.Namespace, settings: dict) -> timedelta:
+    minutes = args.stale_minutes if args.stale_minutes is not None else settings["recovery"]["stale_after_minutes"]
+    if minutes < 1:
+        raise TaskError("--stale-minutes must be at least 1")
+    return timedelta(minutes=minutes)
+
+
+def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
+    if cmd == "list":
+        tasks = [t for t in board.tasks.values() if not args.state or t.state in args.state]
+        _emit(args, {"tasks": [_summary(t) for t in tasks]},
+              "\n".join(_line(t) for t in tasks) or "No tasks.")
+    elif cmd == "show":
+        t = board.get(args.task_id)
+        if args.json:
+            print(json.dumps(t.to_dict(), indent=2, ensure_ascii=False))
+        else:
+            print(_line(t).strip())
+            if t.description:
+                print(f"  description: {t.description}")
+            print(f"  files: {', '.join(t.files) or '(whole project)' if t.writes else '(read-only role)'}")
+            print(f"  session: {t.session or '-'}  heartbeat: {t.heartbeat_at or '-'}")
+            print(f"  attempts: {len(t.attempts)}")
+            for e in t.evidence:
+                if e["kind"] == "test":
+                    print(f"  {e['id']} test exit={e['exit_code']} {e['duration_s']}s `{shlex.join(e['command'])}`"
+                          + (f" failing: {', '.join(e['failing'][:5])}" if e.get("failing") else ""))
+                else:
+                    print(f"  {e['id']} review {e['verdict']} by {e['reviewer']}")
+            for f in t.findings:
+                print(f"  {f['id']} [{f['severity']}] {f['status']}: {f['summary']}")
+            for h in t.history[-8:]:
+                print(f"  {h['at']} {h['from']} -> {h['to']} {h['note']}")
+    elif cmd == "next":
+        tasks = board.parallel_batch(args.limit) if args.parallel else board.ready()[: args.limit]
+        label = "Conflict-free parallel batch" if args.parallel else "Ready"
+        _emit(args, {"parallel": args.parallel, "tasks": [_summary(t) for t in tasks]},
+              (f"{label}:\n" + "\n".join(_line(t) for t in tasks)) if tasks else "No ready tasks.")
+    elif cmd == "graph":
+        order = board.topological_order()
+        # Dalgalar: bağımlılık derinliğine göre gruplanmış görevler.
+        depth: dict[str, int] = {}
+        for t in order:
+            depth[t.id] = 1 + max((depth[d] for d in t.depends_on), default=-1)
+        waves: dict[int, list[str]] = {}
+        for t in order:
+            waves.setdefault(depth[t.id], []).append(t.id)
+        data = {"order": [t.id for t in order], "waves": [waves[k] for k in sorted(waves)]}
+        text = "\n".join(f"  wave {k + 1}: {', '.join(v)}" for k, v in sorted(waves.items())) or "No tasks."
+        _emit(args, data, text)
+    elif cmd == "gates":
+        t = board.get(args.task_id)
+        results = gates.evaluate(t, load_settings(args.project_dir))
+        _emit(args, {"passed": gates.passed(results), "gates": [r.to_dict() for r in results]},
+              "\n".join(f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results))
+        return EXIT_OK if gates.passed(results) else EXIT_GATE
+    elif cmd == "recover":
+        stale = _stale(args, load_settings(args.project_dir))
+        found = board.interrupted(session, now, stale)
+        current = [t for t in board.active() if t not in found] if args.all_active else []
+        data = {
+            "session": session,
+            "interrupted": [_summary(t) | {"session": t.session, "heartbeat_at": t.heartbeat_at} for t in found],
+            "active_current_session": [_summary(t) for t in current],
+        }
+        lines = ["Interrupted tasks (report only; use --apply to return them to pending):"]
+        lines += [_line(t) + f"  session={t.session} heartbeat={t.heartbeat_at}" for t in found] or ["  none"]
+        if args.all_active:
+            lines.append("Active in this session:")
+            lines += [_line(t) for t in current] or ["  none"]
+        _emit(args, data, "\n".join(lines))
+    return EXIT_OK
+
+
+def _verify(args: argparse.Namespace, store: TaskStore, session) -> int:
+    command = list(args.cmd)
+    if command and command[0] == "--":
+        command = command[1:]
+    settings = load_settings(args.project_dir)
+    # Önce görevin uygun durumda olduğunu doğrula; komutu kilit dışında koştur.
+    board = store.load()
+    task = board.get(args.task_id)
+    if task.state not in ACTIVE:
+        raise TaskError(f"{task.id} is {task.state}; start it before verifying")
+    evidence = run_verification(command, args.project_dir, args.timeout)
+    with store.transaction() as board:
+        task = board.record_test(args.task_id, evidence, max_attempts=settings["self_healing"]["max_attempts"],
+                                 now=now_utc())
+        entry = task.evidence[-1]
+        _write_board(args.project_dir, board)
+    metrics.record(args.project_dir, "verification", task=task.id, agent=task.agent, session=session,
+                   exit_code=entry["exit_code"], duration_s=entry["duration_s"])
+    passed = entry["exit_code"] == 0
+    data = {"passed": passed, "task": _summary(task), "evidence": entry}
+    text = (f"{task.id}: {'PASSED' if passed else 'FAILED'} (exit {entry['exit_code']}, "
+            f"{entry['duration_s']}s, {entry['id']})")
+    if entry["failing"]:
+        text += "\n  failing: " + ", ".join(entry["failing"][:10])
+    if task.state == FAILED:
+        text += "\n  correction limit reached: task marked failed. Stop and report the unresolved failure."
+    _emit(args, data, text)
+    if task.state == FAILED:
+        return EXIT_LIMIT
+    return EXIT_OK if passed else EXIT_TESTS_FAILED

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Sequence
 
 from agentnexus import __version__
-from agentnexus.doctor import FAIL, run_checks
+from agentnexus import metrics
+from agentnexus.cli_tasks import add_task_parser, cmd_task
+from agentnexus.doctor import FAIL, inspect_target, memory_health, run_checks
 from agentnexus.installer import (
     CONFLICT,
     CREATE,
@@ -26,7 +29,7 @@ from agentnexus.installer import (
     plan_uninstall,
 )
 from agentnexus.manifest import ManifestError, load_manifest
-from agentnexus.memory import ConfigError, init_project, load_config, memory_summary
+from agentnexus.memory import ConfigError, init_project, load_config
 from agentnexus.profiles import DEFAULT_PROFILE, PROFILES, ProfileError, parse_override, resolve_models
 from agentnexus.providers import (
     DEFAULT_PROVIDER,
@@ -50,7 +53,7 @@ _SYMBOLS = {
 }
 
 
-def _add_target_args(p: argparse.ArgumentParser) -> None:
+def _add_target_args(p: argparse.ArgumentParser, scope_default: str | None = "user") -> None:
     p.add_argument(
         "--provider",
         default=DEFAULT_PROVIDER,
@@ -60,8 +63,9 @@ def _add_target_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--scope",
         choices=("user", "project"),
-        default="user",
-        help="install into the user config dir (~/.claude) or <project>/.claude",
+        default=scope_default,
+        help="user config dir (~/.claude) or <project>/.claude"
+        + ("" if scope_default else "; default: inspect both"),
     )
     p.add_argument("--project-dir", type=Path, default=Path.cwd(), help="project directory (default: cwd)")
     p.add_argument(
@@ -106,13 +110,37 @@ def build_parser() -> argparse.ArgumentParser:
     _add_target_args(p_uninstall)
     p_uninstall.add_argument("--dry-run", action="store_true", help="show the plan; delete nothing")
 
-    p_doctor = sub.add_parser("doctor", help="check environment and installation health")
-    _add_target_args(p_doctor)
+    p_doctor = sub.add_parser("doctor", help="check environment, installations and project memory health")
+    _add_target_args(p_doctor, scope_default=None)
     p_doctor.add_argument("--no-detect", action="store_true", help="skip running 'claude --version'")
+    p_doctor.add_argument("--json", action="store_true", help="machine-readable output")
 
-    p_status = sub.add_parser("status", help="show installation and project memory status")
-    _add_target_args(p_status)
+    p_status = sub.add_parser("status", help="show user/project installations and project memory status")
+    _add_target_args(p_status, scope_default=None)
     p_status.add_argument("--json", action="store_true", help="machine-readable output")
+
+    add_task_parser(sub)
+
+    p_metrics = sub.add_parser("metrics", help="local execution metrics (never estimated)")
+    msub = p_metrics.add_subparsers(dest="metrics_command", required=True)
+    p = msub.add_parser("summary", help="agent invocations, models, tokens and task durations")
+    p.add_argument("--project-dir", type=Path, default=Path.cwd())
+    p.add_argument("--json", action="store_true")
+    p = msub.add_parser("invocation", help="record an agent invocation (reported; no model/token data)")
+    p.add_argument("--project-dir", type=Path, default=Path.cwd())
+    p.add_argument("--agent", required=True)
+    p.add_argument("--task", default=None)
+    p.add_argument("--duration-s", type=float, default=None)
+    p.add_argument("--session", default=None)
+    p = msub.add_parser("import-session", help="import nexus-* subagent model/token usage from a Claude Code session")
+    p.add_argument("--project-dir", type=Path, default=Path.cwd())
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--session-dir", type=Path, help="<claude-dir>/projects/<project>/<session-id>")
+    g.add_argument("--session-id", help="locate the session under <claude-dir>/projects")
+    p.add_argument("--claude-dir", type=Path, default=None, help="default: $CLAUDE_CONFIG_DIR or ~/.claude")
+    p.add_argument("--all-agents", action="store_true", help="also import non-AgentNexus subagents")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true")
     return parser
 
 
@@ -133,8 +161,22 @@ def _print_plan(plan: Plan, dry_run: bool) -> None:
 
 def _target(args: argparse.Namespace):
     adapter = get_provider(args.provider)
-    target = adapter.resolve_target_dir(args.scope, args.project_dir, args.claude_dir)
+    target = adapter.resolve_target_dir(args.scope or "user", args.project_dir, args.claude_dir)
     return adapter, target
+
+
+def _targets(args: argparse.Namespace):
+    """status/doctor için incelenecek hedefler: açık dizin, tek kapsam ya da ikisi birden."""
+    adapter = get_provider(args.provider)
+    if args.claude_dir is not None:
+        return adapter, [("explicit", adapter.resolve_target_dir("user", args.project_dir, args.claude_dir))]
+    if args.scope:
+        return adapter, [(args.scope, adapter.resolve_target_dir(args.scope, args.project_dir, None))]
+    user = adapter.resolve_target_dir("user", args.project_dir, None)
+    project = adapter.resolve_target_dir("project", args.project_dir, None)
+    if user.resolve() == project.resolve():
+        return adapter, [("user", user)]
+    return adapter, [("user", user), ("project", project)]
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -188,47 +230,150 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    adapter, target = _target(args)
-    checks = run_checks(adapter, target, args.project_dir, detect=not args.no_detect)
-    for c in checks:
-        print(f"[{c.status.upper():4}] {c.name}: {c.detail}")
-    return EXIT_ERROR if any(c.status == FAIL for c in checks) else EXIT_OK
+    adapter, targets = _targets(args)
+    checks = run_checks(adapter, targets, args.project_dir, detect=not args.no_detect)
+    failed = any(c.status == FAIL for c in checks)
+    if args.json:
+        print(json.dumps({"ok": not failed, "checks": [c.to_dict() for c in checks]}, indent=2))
+    else:
+        for c in checks:
+            print(f"[{c.status.upper():4}] {c.name}: {c.detail}")
+    return EXIT_ERROR if failed else EXIT_OK
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    adapter, target = _target(args)
-    manifest = load_manifest(target)
-    mem = memory_summary(args.project_dir)
+    adapter, targets = _targets(args)
+    infos = [inspect_target(adapter, target, scope) for scope, target in targets]
+    # Etkin kurulum: Claude Code'da proje kapsamı kullanıcı kapsamına baskındır.
+    installed = [i for i in infos if i["installed"]]
+    by_scope = {i["scope"]: i for i in installed}
+    effective = by_scope.get("project") or by_scope.get("explicit") or by_scope.get("user") or infos[0]
+    mem = memory_health(args.project_dir)
     data = {
         "version": __version__,
         "provider": adapter.name,
-        "target_dir": str(target),
-        "installed": manifest is not None,
-        "installed_version": manifest.version if manifest else None,
-        "profile": manifest.profile if manifest else None,
-        "models": manifest.models if manifest else {},
-        "file_count": len(manifest.files) if manifest else 0,
+        # Geriye uyumlu üst düzey alanlar etkin kurulumu yansıtır.
+        "target_dir": effective["target_dir"],
+        "installed": effective["installed"],
+        "installed_version": effective["version"],
+        "profile": effective["profile"],
+        "models": effective["models"],
+        "file_count": effective["file_count"],
+        "effective_scope": effective["scope"] if effective["installed"] else None,
+        "installations": infos,
         "project_memory": mem,
     }
     if args.json:
         print(json.dumps(data, indent=2))
         return EXIT_OK
     print(f"AgentNexus {__version__} - provider: {adapter.display_name}")
-    print(f"Target: {target}")
-    if manifest:
-        print(f"Installed: v{manifest.version}, profile={manifest.profile}, {len(manifest.files)} files")
-        for role, model in sorted(manifest.models.items()):
+    for info in infos:
+        label = f"[{info['scope']}] {info['target_dir']}"
+        if info["error"]:
+            print(f"{label}: ERROR {info['error']}")
+            continue
+        if not info["installed"]:
+            print(f"{label}: not installed")
+            continue
+        mark = "  (effective)" if info is effective and len(installed) > 1 else ""
+        print(f"{label}: v{info['version']}, profile={info['profile']}, "
+              f"{len(info['agents'])} agents, {len(info['skills'])} skills{mark}")
+        for role, model in sorted(info["models"].items()):
             print(f"  nexus-{role:<14} {model}")
-    else:
-        print("Installed: no")
+        print(f"  skills: {', '.join(info['skills']) or '-'}")
+        if info["missing"]:
+            print(f"  missing: {', '.join(info['missing'])}")
+        if info["modified"]:
+            print(f"  user-modified (preserved): {', '.join(info['modified'])}")
     if mem["initialized"]:
         print(f"Project memory: {mem['path']}")
-        print(f"  tasks: {mem['open_tasks']} open, {mem['done_tasks']} done")
         missing = [n for n, ok in mem["files"].items() if not ok]
         if missing:
             print(f"  missing files: {', '.join(missing)}")
+        if mem["tasks_error"]:
+            print(f"  task store ERROR: {mem['tasks_error']}")
+        elif mem["tasks_file"]:
+            counts = ", ".join(f"{k}={v}" for k, v in mem["task_counts"].items() if v) or "none"
+            print(f"  tasks: {counts}")
+        else:
+            print(f"  tasks.md: {mem['open_tasks']} open, {mem['done_tasks']} done (no tasks.json yet)")
+        if mem["interrupted"]:
+            print(f"  interrupted: {', '.join(mem['interrupted'])} (run 'agentnexus task recover')")
     else:
         print("Project memory: not initialized (run 'agentnexus init')")
+    return EXIT_OK
+
+
+def _claude_home(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit.expanduser()
+    env = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(env).expanduser() if env else Path.home() / ".claude"
+
+
+def cmd_metrics(args: argparse.Namespace) -> int:
+    from agentnexus.tasks import TaskStore
+
+    cmd = args.metrics_command
+    if cmd == "invocation":
+        ok = metrics.record(args.project_dir, "agent_invocation_reported", source="reported",
+                            agent=args.agent, task=args.task, duration_s=args.duration_s,
+                            session=args.session or os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
+        if not ok:
+            print("agentnexus: project memory not initialized; nothing recorded", file=sys.stderr)
+            return EXIT_ERROR
+        print(f"Recorded invocation of {args.agent} (reported; model and tokens unavailable)")
+        return EXIT_OK
+    if cmd == "import-session":
+        home = _claude_home(args.claude_dir)
+        session_dir = args.session_dir or metrics.find_session_dir(args.session_id, home / "projects")
+        configured = metrics.configured_models(args.project_dir, home)
+        entries = metrics.import_session(args.project_dir, session_dir, include_all=args.all_agents,
+                                         configured=configured, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps({"imported": entries, "dry_run": args.dry_run}, indent=2))
+            return EXIT_OK
+        verb = "Would import" if args.dry_run else "Imported"
+        print(f"{verb} {len(entries)} subagent invocation(s) from {session_dir}")
+        for e in entries:
+            tokens = e["tokens"]
+            tok = (f"in={tokens['input_tokens']} out={tokens['output_tokens']} "
+                   f"cache_read={tokens['cache_read_input_tokens']}") if tokens else "tokens unavailable"
+            print(f"  {e['agent'] or 'unknown'}: models={','.join(e['runtime_models']) or 'unavailable'} "
+                  f"configured={e['configured_model'] or '-'} {tok} duration={e['duration_s']}s")
+        return EXIT_OK
+    # summary
+    events, bad = metrics.load_events(args.project_dir)
+    configured = metrics.configured_models(args.project_dir, _claude_home(None))
+    summary = metrics.summarize(events, configured)
+    try:
+        board = TaskStore(args.project_dir).load()
+        summary["tasks"] = metrics.task_durations(board)
+    except (ValueError, OSError) as exc:
+        summary["tasks"] = []
+        summary["tasks_error"] = str(exc)
+    summary["unreadable_lines"] = bad
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return EXIT_OK
+    print("Agents:")
+    if not summary["agents"]:
+        print("  no invocations recorded")
+    for name, a in sorted(summary["agents"].items()):
+        tokens = a["tokens"]
+        tok = (f"tokens in={tokens['input_tokens']} out={tokens['output_tokens']}" if tokens
+               else "tokens unavailable")
+        print(f"  {name}: {a['invocations']} invocation(s) ({a['from_transcript']} from transcript, "
+              f"{a['reported_only']} reported), configured={a['configured_model'] or '-'}, "
+              f"runtime={','.join(a['runtime_models']) or 'unverified'}, {tok}")
+    v = summary["verifications"]
+    print(f"Verifications: {v['runs']} run(s), {v['passed']} passed, {v['failed']} failed")
+    print("Tasks:")
+    for t in summary["tasks"]:
+        dur = f"{t['duration_s']:.0f}s" if t["duration_s"] is not None else "-"
+        print(f"  {t['task']} {t['state']:<9} duration={dur} attempts={t['attempts']}")
+    if not summary["tasks"]:
+        print("  none")
     return EXIT_OK
 
 
@@ -238,6 +383,8 @@ _COMMANDS = {
     "uninstall": cmd_uninstall,
     "doctor": cmd_doctor,
     "status": cmd_status,
+    "task": cmd_task,
+    "metrics": cmd_metrics,
 }
 
 

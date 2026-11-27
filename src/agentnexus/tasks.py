@@ -1,0 +1,740 @@
+"""Kalıcı görev deposu: kimlik, bağımlılık, öncelik, durum makinesi.
+
+`.agentnexus/tasks.json` dosyasında tutulur. Bu modül AgentNexus'un
+**deterministik** katmanıdır: durum geçişleri, bağımlılık grafiği, dosya kapsamı
+çakışması, kalite kapısı ve düzeltme sınırı burada kodla zorlanır. Hangi ajanın
+seçileceği ve işin nasıl bölüneceği ise skill'lerdeki (prompt) katmanda kalır;
+bu modül yalnız sonucu doğrular.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Iterator
+
+from agentnexus import gates
+from agentnexus.fsutil import atomic_write_text, safe_join
+from agentnexus.memory import MEMORY_DIRNAME
+from agentnexus.profiles import READ_ONLY_ROLES, ROLES
+from agentnexus.settings import PRIORITIES, SEVERITIES
+
+TASKS_RELPATH = f"{MEMORY_DIRNAME}/tasks.json"
+LOCK_RELPATH = f"{MEMORY_DIRNAME}/tasks.lock"
+TASKS_SCHEMA = 1
+
+PENDING, RUNNING, BLOCKED, REVIEWING, TESTING, COMPLETED, FAILED = (
+    "pending", "running", "blocked", "reviewing", "testing", "completed", "failed",
+)
+STATES: tuple[str, ...] = (PENDING, RUNNING, BLOCKED, REVIEWING, TESTING, COMPLETED, FAILED)
+ACTIVE: frozenset[str] = frozenset({RUNNING, REVIEWING, TESTING})
+
+# İzinli geçişler. `completed`a yalnız `complete()` (kalite kapısı) ile, oradan
+# dışarıya yalnız gerekçeli `reopen()` ile çıkılır.
+TRANSITIONS: dict[str, frozenset[str]] = {
+    PENDING: frozenset({RUNNING, BLOCKED, FAILED}),
+    RUNNING: frozenset({REVIEWING, TESTING, BLOCKED, FAILED, PENDING}),
+    REVIEWING: frozenset({RUNNING, TESTING, FAILED, PENDING}),
+    TESTING: frozenset({RUNNING, REVIEWING, FAILED, PENDING}),
+    BLOCKED: frozenset({PENDING, FAILED}),
+    FAILED: frozenset({PENDING}),
+    COMPLETED: frozenset(),
+}
+
+_PRIORITY_RANK = {p: i for i, p in enumerate(PRIORITIES)}
+_ID_RE = re.compile(r"^T-\d{4,}$")
+_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_GLOB_CHARS = set("*?[")
+
+
+class TaskError(ValueError):
+    """Geçersiz görev işlemi (bilinmeyen kimlik, izinsiz geçiş, döngü...)."""
+
+
+class ConflictError(TaskError):
+    """Görev, çalışan başka bir görevle aynı dosyalara yazacaktı."""
+
+
+class GateError(TaskError):
+    def __init__(self, task_id: str, results: list[gates.GateResult]):
+        self.results = results
+        failed = "; ".join(f"{r.gate}: {r.detail}" for r in results if r.status == gates.FAIL)
+        super().__init__(f"{task_id} cannot be completed: {failed}")
+
+
+class AttemptLimitError(TaskError):
+    """Düzeltme denemesi sınırı aşıldı; görev `failed` yapıldı.
+
+    `commit = True`: işlem bloğu bu istisnada da değişikliği (failed durumunu) yazar.
+    """
+
+    commit = True
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def parse_iso(text: str) -> datetime:
+    return datetime.fromisoformat(text)
+
+
+def normalize_role(agent: str | None) -> str | None:
+    if agent is None or agent == "":
+        return None
+    role = agent.removeprefix("nexus-")
+    if role not in ROLES:
+        raise TaskError(f"unknown agent {agent!r}; expected one of: {', '.join(ROLES)}")
+    return role
+
+
+def normalize_scope(path: str) -> str:
+    """Dosya kapsamını karşılaştırılabilir bir dizin/dosya önekine indirger.
+
+    Boş dize "tüm depo" demektir. Glob içeren yollar, ilk glob bileşeninden önceki
+    dizine indirgenir (muhafazakâr: gerçekte olduğundan geniş sayılır).
+    """
+    p = path.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    if p.startswith("/") or re.match(r"^[A-Za-z]:", p):
+        raise TaskError(f"file scope must be relative to the project: {path!r}")
+    parts = [s for s in p.split("/") if s not in ("", ".")]
+    if any(s == ".." for s in parts):
+        raise TaskError(f"file scope must not contain '..': {path!r}")
+    kept: list[str] = []
+    for s in parts:
+        if _GLOB_CHARS & set(s):
+            break
+        kept.append(s)
+    return "/".join(kept)
+
+
+def scopes_overlap(a: str, b: str) -> bool:
+    if a == "" or b == "" or a == b:
+        return True
+    return a.startswith(b + "/") or b.startswith(a + "/")
+
+
+@dataclass
+class Task:
+    id: str
+    title: str
+    state: str = PENDING
+    agent: str | None = None
+    priority: str = "normal"
+    description: str = ""
+    depends_on: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+    key: str | None = None
+    significant: bool | None = None
+    requires_tests: bool | None = None
+    session: str | None = None
+    heartbeat_at: str | None = None
+    blocked_reason: str = ""
+    auto_blocked: bool = False
+    created_at: str = ""
+    updated_at: str = ""
+    attempts: list[dict] = field(default_factory=list)
+    evidence: list[dict] = field(default_factory=list)
+    findings: list[dict] = field(default_factory=list)
+    history: list[dict] = field(default_factory=list)
+
+    @property
+    def writes(self) -> bool:
+        return self.agent is None or self.agent not in READ_ONLY_ROLES
+
+    def write_scopes(self) -> list[str]:
+        if not self.writes:
+            return []
+        return [normalize_scope(f) for f in self.files] or [""]
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Task":
+        if not isinstance(data, dict):
+            raise TaskError("task entry must be an object")
+        known = {f for f in cls.__dataclass_fields__}
+        unknown = set(data) - known
+        if unknown:
+            raise TaskError(f"task has unknown field(s): {sorted(unknown)}")
+        try:
+            task = cls(**data)
+        except TypeError as exc:
+            raise TaskError(f"invalid task entry: {exc}") from exc
+        if not isinstance(task.id, str) or not _ID_RE.match(task.id):
+            raise TaskError(f"invalid task id {task.id!r}")
+        if task.state not in STATES:
+            raise TaskError(f"{task.id}: invalid state {task.state!r}")
+        if task.priority not in PRIORITIES:
+            raise TaskError(f"{task.id}: invalid priority {task.priority!r}")
+        normalize_role(task.agent)
+        return task
+
+
+def _conflicting(task: Task, others: list[Task]) -> list[Task]:
+    mine = task.write_scopes()
+    if not mine:
+        return []
+    out = []
+    for other in others:
+        if other.id == task.id:
+            continue
+        theirs = other.write_scopes()
+        if any(scopes_overlap(a, b) for a in mine for b in theirs):
+            out.append(other)
+    return out
+
+
+class Board:
+    """Bellekteki görev kümesi. Tüm kurallar burada; kalıcılık `TaskStore`da."""
+
+    def __init__(self, tasks: list[Task] | None = None, next_id: int = 1):
+        self.tasks: dict[str, Task] = {t.id: t for t in (tasks or [])}
+        self.next_id = next_id
+
+    # --- serileştirme -------------------------------------------------------
+    def to_json(self) -> str:
+        data = {
+            "schema": TASKS_SCHEMA,
+            "next_id": self.next_id,
+            "tasks": [t.to_dict() for t in self.tasks.values()],
+        }
+        return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+    @classmethod
+    def from_json(cls, text: str) -> "Board":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise TaskError(f"tasks.json is not valid JSON: {exc}") from exc
+        if not isinstance(data, dict) or data.get("schema") != TASKS_SCHEMA:
+            raise TaskError("tasks.json: unsupported schema")
+        raw = data.get("tasks")
+        if not isinstance(raw, list):
+            raise TaskError("tasks.json: 'tasks' must be a list")
+        tasks = [Task.from_dict(t) for t in raw]
+        ids = [t.id for t in tasks]
+        if len(ids) != len(set(ids)):
+            raise TaskError("tasks.json: duplicate task ids")
+        for t in tasks:
+            for dep in t.depends_on:
+                if dep not in ids:
+                    raise TaskError(f"tasks.json: {t.id} depends on unknown task {dep}")
+        next_id = data.get("next_id", 1)
+        if not isinstance(next_id, int) or next_id < 1:
+            raise TaskError("tasks.json: invalid next_id")
+        board = cls(tasks, max(next_id, len(tasks) + 1))
+        board._check_acyclic()
+        return board
+
+    # --- sorgular -----------------------------------------------------------
+    def get(self, task_id: str) -> Task:
+        try:
+            return self.tasks[task_id]
+        except KeyError:
+            raise TaskError(f"unknown task {task_id!r}") from None
+
+    def by_key(self, key: str) -> Task | None:
+        for t in self.tasks.values():
+            if t.key == key:
+                return t
+        return None
+
+    def active(self) -> list[Task]:
+        return [t for t in self.tasks.values() if t.state in ACTIVE]
+
+    def deps_completed(self, task: Task) -> bool:
+        return all(self.tasks[d].state == COMPLETED for d in task.depends_on)
+
+    def ready(self) -> list[Task]:
+        """Başlatılabilir görevler: pending + tüm bağımlılıkları completed."""
+        out = [t for t in self.tasks.values() if t.state == PENDING and self.deps_completed(t)]
+        return sorted(out, key=lambda t: (-_PRIORITY_RANK[t.priority], t.id))
+
+    def parallel_batch(self, limit: int | None = None) -> list[Task]:
+        """Aynı anda güvenle başlatılabilecek hazır görevler.
+
+        Çalışan görevlerle ve birbirleriyle dosya kapsamı çakışmayanlar seçilir;
+        öncelik sırası korunur (açgözlü seçim).
+        """
+        chosen: list[Task] = []
+        busy = self.active()
+        for t in self.ready():
+            if _conflicting(t, busy + chosen):
+                continue
+            chosen.append(t)
+            if limit is not None and len(chosen) >= limit:
+                break
+        return chosen
+
+    def topological_order(self) -> list[Task]:
+        order: list[Task] = []
+        seen: set[str] = set()
+
+        def visit(tid: str) -> None:
+            if tid in seen:
+                return
+            seen.add(tid)
+            for dep in self.tasks[tid].depends_on:
+                visit(dep)
+            order.append(self.tasks[tid])
+
+        for tid in self.tasks:
+            visit(tid)
+        return order
+
+    def interrupted(self, session: str | None, now: datetime, stale_after: timedelta) -> list[Task]:
+        """Kesintiye uğramış görünen aktif görevler.
+
+        Başka bir oturuma aitse ya da nabzı `stale_after`dan eskiyse kesintiye
+        uğramış sayılır. Oturum bilinmiyorsa yalnız nabız eskimesine bakılır.
+        """
+        out = []
+        for t in self.active():
+            other_session = session is not None and t.session is not None and t.session != session
+            beat = t.heartbeat_at or t.updated_at
+            stale = not beat or now - parse_iso(beat) > stale_after
+            if other_session or stale:
+                out.append(t)
+        return out
+
+    # --- değişiklikler ------------------------------------------------------
+    def _log(self, task: Task, to: str, note: str, session: str | None, now: datetime) -> None:
+        task.history.append({"at": iso(now), "from": task.state, "to": to, "note": note, "session": session})
+        task.state = to
+        task.updated_at = iso(now)
+
+    def _check_acyclic(self) -> None:
+        state: dict[str, int] = {}
+
+        def visit(tid: str, path: list[str]) -> None:
+            mark = state.get(tid)
+            if mark == 1:
+                raise TaskError("dependency cycle: " + " -> ".join(path + [tid]))
+            if mark == 2:
+                return
+            state[tid] = 1
+            for dep in self.tasks[tid].depends_on:
+                visit(dep, path + [tid])
+            state[tid] = 2
+
+        for tid in self.tasks:
+            visit(tid, [])
+
+    def add(
+        self,
+        title: str,
+        *,
+        now: datetime,
+        agent: str | None = None,
+        priority: str = "normal",
+        description: str = "",
+        depends_on: list[str] | None = None,
+        files: list[str] | None = None,
+        key: str | None = None,
+        significant: bool | None = None,
+        requires_tests: bool | None = None,
+    ) -> tuple[Task, bool]:
+        """Görev ekler. Aynı `key` ile görev varsa onu döndürür (created=False)."""
+        title = title.strip()
+        if not title or "\n" in title or len(title) > 200:
+            raise TaskError("title must be a single non-empty line of at most 200 characters")
+        if key is not None:
+            if not _KEY_RE.match(key):
+                raise TaskError(f"invalid key {key!r}")
+            existing = self.by_key(key)
+            if existing is not None:
+                return existing, False
+        if priority not in PRIORITIES:
+            raise TaskError(f"invalid priority {priority!r}; expected one of: {', '.join(PRIORITIES)}")
+        deps = list(dict.fromkeys(depends_on or []))
+        for dep in deps:
+            self.get(dep)
+        scopes = [f.strip() for f in (files or []) if f.strip()]
+        for f in scopes:
+            normalize_scope(f)
+        task = Task(
+            id=f"T-{self.next_id:04d}",
+            title=title,
+            agent=normalize_role(agent),
+            priority=priority,
+            description=description,
+            depends_on=deps,
+            files=scopes,
+            key=key,
+            significant=significant,
+            requires_tests=requires_tests,
+            created_at=iso(now),
+            updated_at=iso(now),
+        )
+        task.history.append({"at": iso(now), "from": None, "to": PENDING, "note": "created", "session": None})
+        self.tasks[task.id] = task
+        self.next_id += 1
+        self.refresh(now)
+        return task, True
+
+    def set_depends(self, task_id: str, depends_on: list[str], now: datetime) -> Task:
+        task = self.get(task_id)
+        for dep in depends_on:
+            self.get(dep)
+            if dep == task_id:
+                raise TaskError("a task cannot depend on itself")
+        old = task.depends_on
+        task.depends_on = list(dict.fromkeys(depends_on))
+        try:
+            self._check_acyclic()
+        except TaskError:
+            task.depends_on = old
+            raise
+        task.updated_at = iso(now)
+        self.refresh(now)
+        return task
+
+    def refresh(self, now: datetime) -> list[Task]:
+        """Bağımlılığı başarısız olan pending görevleri bloklar; düzelenleri açar."""
+        changed = []
+        for t in self.tasks.values():
+            failed = [d for d in t.depends_on if self.tasks[d].state == FAILED]
+            if t.state == PENDING and failed:
+                t.blocked_reason = f"dependency failed: {', '.join(failed)}"
+                t.auto_blocked = True
+                self._log(t, BLOCKED, t.blocked_reason, None, now)
+                changed.append(t)
+            elif t.state == BLOCKED and t.auto_blocked and not failed:
+                t.blocked_reason = ""
+                t.auto_blocked = False
+                self._log(t, PENDING, "dependency no longer failed", None, now)
+                changed.append(t)
+        return changed
+
+    def start(self, task_id: str, *, session: str | None, now: datetime) -> tuple[Task, bool]:
+        """Görevi `running` yapar. Aynı oturum zaten çalıştırıyorsa no-op (False).
+
+        Tamamlanmış, başarısız ya da başka oturumda aktif bir görev yeniden
+        başlatılmaz: bu, aynı işin iki kez yapılmasını engeller.
+        """
+        task = self.get(task_id)
+        if task.state == COMPLETED:
+            raise TaskError(f"{task_id} is already completed; refusing to run it again")
+        if task.state in ACTIVE:
+            if session is not None and task.session == session:
+                task.heartbeat_at = iso(now)
+                return task, False
+            raise TaskError(
+                f"{task_id} is already {task.state} (session {task.session or 'unknown'}); "
+                "use 'agentnexus task recover' if that session was interrupted"
+            )
+        if task.state != PENDING:
+            raise TaskError(f"{task_id} is {task.state}; only pending tasks can be started")
+        if not self.deps_completed(task):
+            open_deps = [d for d in task.depends_on if self.tasks[d].state != COMPLETED]
+            raise TaskError(f"{task_id} is waiting for: {', '.join(open_deps)}")
+        clash = _conflicting(task, self.active())
+        if clash:
+            ids = ", ".join(f"{c.id} ({', '.join(c.files) or 'whole project'})" for c in clash)
+            raise ConflictError(f"{task_id} would modify files that running task(s) are changing: {ids}")
+        task.session = session
+        task.heartbeat_at = iso(now)
+        self._log(task, RUNNING, "started", session, now)
+        return task, True
+
+    def transition(self, task_id: str, to: str, *, note: str = "", session: str | None, now: datetime) -> Task:
+        task = self.get(task_id)
+        if to not in STATES:
+            raise TaskError(f"unknown state {to!r}")
+        if to == COMPLETED:
+            raise TaskError("use 'complete' to finish a task; it enforces the quality gates")
+        if to == RUNNING and task.state == PENDING:
+            return self.start(task_id, session=session, now=now)[0]
+        if to not in TRANSITIONS[task.state]:
+            raise TaskError(f"{task_id}: transition {task.state} -> {to} is not allowed")
+        if to == RUNNING:
+            clash = _conflicting(task, self.active())
+            if clash:
+                raise ConflictError(f"{task_id} conflicts with running task(s): {', '.join(c.id for c in clash)}")
+        if to == BLOCKED:
+            task.blocked_reason = note or "blocked"
+            task.auto_blocked = False
+        if to == PENDING:
+            task.blocked_reason = ""
+            task.auto_blocked = False
+            task.session = None
+        if to in ACTIVE:
+            task.session = session or task.session
+            task.heartbeat_at = iso(now)
+        self._log(task, to, note, session, now)
+        self.refresh(now)
+        return task
+
+    def heartbeat(self, task_id: str, *, session: str | None, now: datetime) -> Task:
+        task = self.get(task_id)
+        if task.state not in ACTIVE:
+            raise TaskError(f"{task_id} is not active ({task.state})")
+        task.heartbeat_at = iso(now)
+        if session is not None:
+            task.session = session
+        return task
+
+    def _require_open(self, task: Task) -> None:
+        if task.state == COMPLETED:
+            raise TaskError(f"{task.id} is completed; reopen it first")
+
+    def _next_sub_id(self, items: list[dict], prefix: str) -> str:
+        return f"{prefix}-{len(items) + 1}"
+
+    def record_test(self, task_id: str, evidence: dict, *, max_attempts: int, now: datetime) -> Task:
+        """Koşturulmuş test sonucunu kaydeder.
+
+        Görev `running` ise `testing`e geçer. Son başarılı çalıştırmadan bu yana
+        art arda başarısız çalıştırma sayısı `max_attempts`ı aşarsa görev
+        `failed` olur: düzeltme döngüsü kodla sınırlıdır.
+        """
+        task = self.get(task_id)
+        self._require_open(task)
+        if task.state not in ACTIVE:
+            raise TaskError(f"{task_id} must be running, testing or reviewing to record a test run")
+        entry = dict(evidence)
+        entry.update({"id": self._next_sub_id(task.evidence, "E"), "kind": "test", "at": iso(now)})
+        task.evidence.append(entry)
+        task.updated_at = iso(now)
+        if task.state == RUNNING:
+            self._log(task, TESTING, f"test run {entry['id']}", task.session, now)
+        if entry.get("exit_code") != 0:
+            streak = 0
+            for e in reversed(task.evidence):
+                if e.get("kind") != "test":
+                    continue
+                if e.get("exit_code") == 0:
+                    break
+                streak += 1
+            # İlk başarısızlık + max_attempts düzeltme denemesinden sonra da hâlâ başarısızsa dur.
+            if streak > max_attempts:
+                self._log(task, FAILED, f"tests still failing after {max_attempts} correction attempt(s)",
+                          task.session, now)
+                self.refresh(now)
+        return task
+
+    def record_review(self, task_id: str, *, reviewer: str, verdict: str, summary: str, now: datetime) -> Task:
+        task = self.get(task_id)
+        self._require_open(task)
+        if verdict not in ("approve", "changes-requested"):
+            raise TaskError("verdict must be 'approve' or 'changes-requested'")
+        reviewer = reviewer.removeprefix("nexus-")
+        if not _NAME_RE.match(reviewer):
+            raise TaskError(f"invalid reviewer name {reviewer!r}")
+        task.evidence.append({
+            "id": self._next_sub_id(task.evidence, "E"),
+            "kind": "review",
+            "at": iso(now),
+            "source": "reported",
+            "reviewer": reviewer,
+            "verdict": verdict,
+            "summary": summary.strip()[:2000],
+        })
+        task.updated_at = iso(now)
+        if task.state == RUNNING:
+            self._log(task, REVIEWING, f"review by {reviewer}", task.session, now)
+        return task
+
+    def add_finding(self, task_id: str, *, severity: str, summary: str, agent: str | None, now: datetime) -> dict:
+        task = self.get(task_id)
+        self._require_open(task)
+        if severity not in SEVERITIES:
+            raise TaskError(f"invalid severity {severity!r}; expected one of: {', '.join(SEVERITIES)}")
+        if not summary.strip():
+            raise TaskError("finding summary must not be empty")
+        finding = {
+            "id": self._next_sub_id(task.findings, "F"),
+            "severity": severity,
+            "summary": summary.strip()[:2000],
+            "agent": agent.removeprefix("nexus-") if agent else None,
+            "status": "open",
+            "at": iso(now),
+            "resolution": "",
+        }
+        task.findings.append(finding)
+        task.updated_at = iso(now)
+        return finding
+
+    def resolve_finding(self, task_id: str, finding_id: str, *, note: str, now: datetime) -> dict:
+        task = self.get(task_id)
+        self._require_open(task)
+        for f in task.findings:
+            if f["id"] == finding_id:
+                if not note.strip():
+                    raise TaskError("a resolution note is required")
+                f["status"] = "resolved"
+                f["resolution"] = note.strip()[:2000]
+                f["resolved_at"] = iso(now)
+                task.updated_at = iso(now)
+                return f
+        raise TaskError(f"{task_id} has no finding {finding_id!r}")
+
+    def attempt(self, task_id: str, *, agent: str | None, note: str, max_attempts: int,
+                session: str | None, now: datetime) -> Task:
+        """Bir düzeltme denemesini kaydeder; sınır doluysa görevi `failed` yapar."""
+        task = self.get(task_id)
+        self._require_open(task)
+        if task.state == FAILED:
+            raise AttemptLimitError(f"{task_id} has already failed")
+        if task.state not in ACTIVE:
+            raise TaskError(f"{task_id} must be active to record a correction attempt")
+        if len(task.attempts) >= max_attempts:
+            self._log(task, FAILED, f"correction limit reached ({max_attempts})", session, now)
+            self.refresh(now)
+            raise AttemptLimitError(
+                f"{task_id}: correction limit of {max_attempts} reached; task marked failed. "
+                "Report the unresolved failure instead of retrying."
+            )
+        task.attempts.append({
+            "n": len(task.attempts) + 1,
+            "at": iso(now),
+            "agent": normalize_role(agent),
+            "note": note.strip()[:2000],
+        })
+        task.heartbeat_at = iso(now)
+        task.updated_at = iso(now)
+        if task.state != RUNNING:
+            self._log(task, RUNNING, f"correction attempt {len(task.attempts)}", session, now)
+        return task
+
+    def complete(self, task_id: str, settings: dict, *, session: str | None, now: datetime) -> list[gates.GateResult]:
+        task = self.get(task_id)
+        if task.state == COMPLETED:
+            raise TaskError(f"{task_id} is already completed")
+        if task.state not in ACTIVE:
+            raise TaskError(f"{task_id} is {task.state}; only running, reviewing or testing tasks can complete")
+        if not self.deps_completed(task):
+            raise TaskError(f"{task_id} has unfinished dependencies")
+        results = gates.evaluate(task, settings)
+        if not gates.passed(results):
+            raise GateError(task_id, results)
+        task.session = None
+        self._log(task, COMPLETED, "quality gates passed", session, now)
+        return results
+
+    def fail(self, task_id: str, *, reason: str, session: str | None, now: datetime) -> Task:
+        task = self.get(task_id)
+        if task.state == COMPLETED:
+            raise TaskError(f"{task_id} is completed; reopen it first")
+        if not reason.strip():
+            raise TaskError("a reason is required")
+        self._log(task, FAILED, reason.strip(), session, now)
+        self.refresh(now)
+        return task
+
+    def reopen(self, task_id: str, *, reason: str, session: str | None, now: datetime) -> Task:
+        task = self.get(task_id)
+        if task.state not in (COMPLETED, FAILED):
+            raise TaskError(f"{task_id} is {task.state}; only completed or failed tasks can be reopened")
+        if not reason.strip():
+            raise TaskError("a reason is required to reopen a task")
+        task.session = None
+        self._log(task, PENDING, f"reopened: {reason.strip()}", session, now)
+        self.refresh(now)
+        return task
+
+    def recover(self, task_ids: list[str], *, session: str | None, now: datetime) -> list[Task]:
+        """Kesintiye uğramış aktif görevleri `pending`e döndürür.
+
+        Kanıtlar, bulgular ve deneme sayısı korunur; böylece bir sonraki oturum
+        önceki işi doğrulayıp tekrar etmeden devam edebilir.
+        """
+        out = []
+        for tid in task_ids:
+            task = self.get(tid)
+            if task.state not in ACTIVE:
+                raise TaskError(f"{tid} is {task.state}; only active tasks can be recovered")
+            previous = task.session
+            task.session = None
+            task.heartbeat_at = None
+            self._log(task, PENDING, f"recovered after interruption (was {task.state}, session {previous})",
+                      session, now)
+            out.append(task)
+        self.refresh(now)
+        return out
+
+
+class TaskStore:
+    """`tasks.json` için kilitli, atomik okuma-yazma."""
+
+    def __init__(self, project_dir: Path, lock_timeout: float = 10.0, stale_lock_after: float = 60.0):
+        self.project_dir = Path(project_dir)
+        self.lock_timeout = lock_timeout
+        self.stale_lock_after = stale_lock_after
+
+    @property
+    def path(self) -> Path:
+        return safe_join(self.project_dir, TASKS_RELPATH)
+
+    def exists(self) -> bool:
+        return self.path.is_file()
+
+    def load(self) -> Board:
+        path = self.path
+        if not path.is_file():
+            return Board()
+        return Board.from_json(path.read_text(encoding="utf-8"))
+
+    @contextmanager
+    def _lock(self) -> Iterator[None]:
+        lock = safe_join(self.project_dir, LOCK_RELPATH)
+        if not lock.parent.is_dir():
+            raise TaskError(f"{lock.parent} not found (run 'agentnexus init')")
+        deadline = time.monotonic() + self.lock_timeout
+        while True:
+            try:
+                fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                try:
+                    age = time.time() - lock.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                if age > self.stale_lock_after:
+                    # Kilidi tutan süreç çökmüş: kilit işlemleri milisaniyelik sürer.
+                    try:
+                        lock.unlink()
+                    except FileNotFoundError:
+                        pass
+                    continue
+                if time.monotonic() > deadline:
+                    raise TaskError(f"timed out waiting for {lock}; another agentnexus process holds it")
+                time.sleep(0.05)
+                continue
+            break
+        try:
+            os.write(fd, f"{os.getpid()}\n".encode())
+            os.close(fd)
+            yield
+        finally:
+            try:
+                lock.unlink()
+            except FileNotFoundError:
+                pass
+
+    @contextmanager
+    def transaction(self) -> Iterator[Board]:
+        """Kilit al, oku, değiştir, atomik yaz. İstisna olursa hiçbir şey yazılmaz."""
+        with self._lock():
+            board = self.load()
+            try:
+                yield board
+            except Exception as exc:
+                if getattr(exc, "commit", False):
+                    atomic_write_text(self.path, board.to_json())
+                raise
+            atomic_write_text(self.path, board.to_json())
