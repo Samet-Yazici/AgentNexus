@@ -25,6 +25,9 @@ class Manifest:
     models: dict[str, str] = field(default_factory=dict)
     files: dict[str, str] = field(default_factory=dict)  # göreli yol → sha256
     installed_at: str = ""
+    # Yazılmak üzere olan dosyalar (yazmadan ÖNCE kaydedilir). Süreç tam o anda
+    # ölürse, bir sonraki kurulum bu dosyanın bize ait olduğunu buradan bilir.
+    pending: list[str] = field(default_factory=list)
 
     def to_json(self) -> str:
         data = {
@@ -37,6 +40,8 @@ class Manifest:
             or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "files": dict(sorted(self.files.items())),
         }
+        if self.pending:
+            data["pending"] = sorted(self.pending)
         return json.dumps(data, indent=2) + "\n"
 
     @classmethod
@@ -59,6 +64,8 @@ class Manifest:
             models={str(k): str(v) for k, v in (data.get("models") or {}).items()},
             files=dict(files),
             installed_at=str(data.get("installed_at", "")),
+            pending=[p for p in (data.get("pending") or []) if isinstance(p, str)]
+            if isinstance(data.get("pending"), list) else [],
         )
 
 

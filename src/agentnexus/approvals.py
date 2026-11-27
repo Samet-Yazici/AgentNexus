@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -32,11 +33,10 @@ SOURCE = "claude-code-transcript"
 MAIN_SESSION = "main-session"
 ORCHESTRATOR_AGENT = "nexus-orchestrator"
 _SESSION_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
-_REVIEW_CMD = re.compile(r"\bagentnexus(?:\.exe)?\b[^\n]*?\btask\s+review\b")
-_SPLIT = re.compile(r"&&|\|\||;|\n")
 _SHELL_TOOLS = ("Bash", "PowerShell")
-WINDOW = timedelta(minutes=15)
-SKEW = timedelta(seconds=30)
+_VALUE_OPTIONS = frozenset({"--reviewer", "--verdict", "--summary", "--project-dir", "--session"})
+WINDOW = timedelta(minutes=15)   # izin istemi beklerken komut ile kayıt arasında geçebilecek süre
+SKEW = timedelta(seconds=5)      # komut her zaman kayıttan ÖNCE verilir; yalnız saat yuvarlaması payı
 
 
 def _parse_time(value: str) -> datetime | None:
@@ -55,17 +55,61 @@ def _inside(path: str, root: Path) -> bool:
         return False
 
 
-def _matches(command: str, task_id: str, verdict: str) -> bool:
-    for piece in _SPLIT.split(command):
-        if not _REVIEW_CMD.search(piece):
-            continue
-        if not re.search(rf"(?<![\w-]){re.escape(task_id)}(?![\w-])", piece):
-            continue
-        if not re.search(r"--reviewer[=\s]+['\"]?(?:nexus-)?orchestrator\b", piece):
-            continue
-        if not re.search(rf"--verdict[=\s]+['\"]?{re.escape(verdict)}(?![\w-])", piece):
-            continue
-        return True
+def _segments(command: str) -> list[list[str]]:
+    """Komutu tırnaklara saygılı biçimde, denetim operatörlerinden bölerek sözcüklere ayırır."""
+    lexer = shlex.shlex(command.replace("\r", "").replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return []
+    segments: list[list[str]] = [[]]
+    for tok in tokens:
+        if tok and all(c in "();<>|&" for c in tok):
+            segments.append([])
+        else:
+            segments[-1].append(tok)
+    return [seg for seg in segments if seg]
+
+
+def parse_review_command(words: list[str]) -> dict | None:
+    """`agentnexus task review <ID> --reviewer R --verdict V …` çağrısını ayrıştırır.
+
+    Komut `agentnexus` ile BAŞLAMALIDIR (`echo agentnexus task review …` onay değildir);
+    görev kimliği konumsal argümandır (özet metninde geçen bir kimlik sayılmaz).
+    """
+    if len(words) < 4 or Path(words[0]).name not in ("agentnexus", "agentnexus.exe"):
+        return None
+    if words[1:3] != ["task", "review"]:
+        return None
+    options: dict[str, str] = {}
+    positional: list[str] = []
+    rest = words[3:]
+    i = 0
+    while i < len(rest):
+        word = rest[i]
+        name, eq, value = word.partition("=")
+        if name in _VALUE_OPTIONS:
+            if eq:
+                options[name] = value
+            elif i + 1 < len(rest):
+                options[name] = rest[i + 1]
+                i += 1
+        elif not word.startswith("-"):
+            positional.append(word)
+        i += 1
+    if len(positional) != 1 or "--reviewer" not in options or "--verdict" not in options:
+        return None
+    return {"task_id": positional[0], "reviewer": options["--reviewer"].removeprefix("nexus-"),
+            "verdict": options["--verdict"]}
+
+
+def _matches(command: str, task_id: str, verdict: str, reviewer: str = "orchestrator") -> bool:
+    for words in _segments(command):
+        parsed = parse_review_command(words)
+        if parsed == {"task_id": task_id, "reviewer": reviewer, "verdict": verdict}:
+            return True
     return False
 
 
@@ -92,8 +136,17 @@ def _transcripts(session: str, projects_dir: Path) -> list[tuple[Path, str]]:
 
 
 def find_issuer(session: str, projects_dir: Path, project_root: Path, task_id: str, verdict: str,
-                recorded_at: str) -> dict | None:
-    """Onay komutunu veren asistan mesajını bulur; yoksa None."""
+                recorded_at: str, reviewer: str = "orchestrator",
+                consumed: frozenset[str] | set[str] = frozenset()) -> dict | None:
+    """Kaydı üreten araç çağrısını bulur; yoksa None.
+
+    Aday: bu projede (`cwd`), kayıttan en fazla `WINDOW` önce verilmiş, kayıttan
+    SONRA verilmemiş, başka bir kayıt tarafından TÜKETİLMEMİŞ ve birebir bu
+    görev/kimlik/karar için olan `agentnexus task review` çağrısı. Birden çok
+    aday varsa kayda en yakın (en geç) olan seçilir. Her araç çağrısı yalnız bir
+    kaydı doğrulayabilir: bir kez verilmiş gerçek onay, sonradan kaydedilen
+    başka bir kayda "tekrar oynatılamaz".
+    """
     recorded = _parse_time(recorded_at)
     if recorded is None:
         return None
@@ -104,7 +157,7 @@ def find_issuer(session: str, projects_dir: Path, project_root: Path, task_id: s
         except OSError:
             continue
         with handle:
-            for line in handle:
+            for number, line in enumerate(handle):
                 if "review" not in line or "agentnexus" not in line:
                     continue
                 try:
@@ -125,15 +178,20 @@ def find_issuer(session: str, projects_dir: Path, project_root: Path, task_id: s
                 model = msg.get("model")
                 if not isinstance(model, str) or not model or model.startswith("<"):
                     continue
-                for block in msg["content"]:
+                for index, block in enumerate(msg["content"]):
                     if not (isinstance(block, dict) and block.get("type") == "tool_use"
                             and block.get("name") in _SHELL_TOOLS):
                         continue
                     command = (block.get("input") or {}).get("command")
-                    if isinstance(command, str) and _matches(command, task_id, verdict):
-                        if best is None or stamp > best["_stamp"]:
-                            best = {"_stamp": stamp, "model": model, "agent_type": agent_type,
-                                    "transcript": path.name}
+                    if not (isinstance(command, str) and _matches(command, task_id, verdict, reviewer)):
+                        continue
+                    raw_id = block.get("id") if isinstance(block.get("id"), str) else f"{number}:{index}"
+                    call_id = f"{path.name}:{raw_id}"  # transcript'e özgü: kimlik çakışması tüketimi bozmasın
+                    if call_id in consumed:
+                        continue
+                    if best is None or stamp > best["_stamp"]:
+                        best = {"_stamp": stamp, "model": model, "agent_type": agent_type,
+                                "transcript": path.name, "tool_use_id": call_id}
     if best is None:
         return None
     best.pop("_stamp")
@@ -141,22 +199,31 @@ def find_issuer(session: str, projects_dir: Path, project_root: Path, task_id: s
 
 
 def verify_task_approvals(task, project_root: Path, projects_dir: Path, now: datetime) -> int:
-    """Görevin doğrulanmamış orkestratör onaylarını transcript'ten doğrular.
+    """Görevin inceleme/onay kayıtlarını üreten araç çağrılarını transcript'ten bulur.
 
-    Kanıt sözlüklerini yerinde günceller; doğrulanan onay sayısını döndürür.
+    * Orkestratör onayı: `verified_runtime_model` + `issuer_agent_type` doldurulur.
+    * Diğer incelemeler (reviewer/security): yalnız `issuer_agent_type` — kaydı
+      uygulayıcı ajanın kendisinin yazıp yazmadığını kapı böylece görebilir.
+
+    Kayıtlar zaman sırasıyla işlenir; her araç çağrısı tek kayda bağlanır.
+    Kanıt sözlüklerini yerinde günceller; yeni doğrulanan kayıt sayısını döndürür.
     """
+    reviews = [e for e in task.evidence if e.get("kind") == "review"]
+    consumed = {e["issuer_tool_use_id"] for e in reviews if e.get("issuer_tool_use_id")}
     verified = 0
-    for ev in task.evidence:
-        if ev.get("kind") != "review" or ev.get("reviewer") != "orchestrator":
+    for ev in reviews:
+        if ev.get("issuer_tool_use_id") or not ev.get("session") or ev.get("reviewer") == "user":
             continue
-        if ev.get("verified_runtime_model") or not ev.get("session"):
-            continue
-        found = find_issuer(ev["session"], projects_dir, project_root, task.id, ev.get("verdict", ""), ev["at"])
+        found = find_issuer(ev["session"], projects_dir, project_root, task.id, ev.get("verdict", ""), ev["at"],
+                            reviewer=ev.get("reviewer", ""), consumed=consumed)
         if found is None:
             continue
-        ev["verified_runtime_model"] = found["model"]
+        consumed.add(found["tool_use_id"])
+        ev["issuer_tool_use_id"] = found["tool_use_id"]
         ev["issuer_agent_type"] = found["agent_type"]
-        ev["verification_source"] = SOURCE
-        ev["verified_at"] = now.astimezone(timezone.utc).isoformat(timespec="microseconds")
+        if ev.get("reviewer") == "orchestrator":
+            ev["verified_runtime_model"] = found["model"]
+            ev["verification_source"] = SOURCE
+            ev["verified_at"] = now.astimezone(timezone.utc).isoformat(timespec="microseconds")
         verified += 1
     return verified

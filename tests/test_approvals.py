@@ -41,7 +41,7 @@ def write_transcript(home, project, *, model="claude-fable-5-2", agent_type="nex
         "timestamp": when.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "message": {"id": "msg_1", "model": model, "role": "assistant", "content": [
             {"type": "text", "text": "Approving."},
-            {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {
+            {"type": "tool_use", "id": f"toolu_{agent_id}_{int(when.timestamp() * 1000)}", "name": "Bash", "input": {
                 "command": command or "agentnexus task review T-0001 --reviewer orchestrator --verdict approve "
                                       "--summary 'evidence reviewed'"}}]},
     }
@@ -250,7 +250,8 @@ def test_correction_after_verified_approval_invalidates_it(tmp_path):
     b.attempt("T-0001", agent="debugger", note="rewrite", max_attempts=3, session=SESSION,
               now=T0 + timedelta(seconds=9))
     result = {r.gate: r for r in gates.evaluate(b.get("T-0001"), DEFAULT)}
-    assert result["approval"].status == gates.FAIL and "corrected after" in result["approval"].detail
+    # Düzeltme yeni bir tur başlatır: önceki turun onayı artık sayılmaz.
+    assert result["approval"].status == gates.FAIL and "no longer count" in result["approval"].detail
 
 
 # --- kullanıcı onayı: yalnız etkileşimli terminal -------------------------------
@@ -296,7 +297,8 @@ def test_hand_edited_user_approval_without_confirmation_fails_the_gate():
     b.start("T-0001", session="s", now=T0)
     b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=T0 + timedelta(seconds=1))
     b.get("T-0001").evidence.append({"id": "E-2", "kind": "review", "reviewer": "user", "verdict": "approve",
-                                     "at": (T0 + timedelta(seconds=2)).isoformat(), "source": "reported"})
+                                     "at": (T0 + timedelta(seconds=2)).isoformat(), "source": "reported",
+                                     "epoch": b.get("T-0001").epoch})
     result = next(r for r in gates.evaluate(b.get("T-0001"), DEFAULT) if r.gate == "approval")
     assert result.status == gates.FAIL and "interactively" in result.detail
 

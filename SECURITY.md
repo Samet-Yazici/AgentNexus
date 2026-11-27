@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.2.x   | Yes       |
+| 0.2.1   | Yes       |
+| 0.2.0   | No (upgrade: unverified approvals and Bash-capable review agents) |
 | 0.1.x   | No        |
 
 ## Reporting a vulnerability
@@ -13,6 +14,32 @@ Please **do not open a public issue** for security problems. Use GitHub's
 private vulnerability reporting ("Security" tab → "Report a vulnerability") on
 the project repository once it is published. Include affected version, steps
 to reproduce and impact. We aim to acknowledge reports within 7 days.
+
+## Security boundaries at a glance (v0.2.1)
+
+Ordered from strongest to weakest. "Verified" means observed with Claude Code
+2.1.332; see `docs/CLAUDE-CODE.md` for the experiments.
+
+| Boundary | Enforced by | Strength | Known gap |
+|---|---|---|---|
+| Review agents cannot change anything | `nexus-reviewer`, `nexus-security`, `nexus-researcher` have no Bash/Write/Edit tools | Claude Code withholds the tool. Verified live. | None known inside Claude Code. |
+| Installer never touches foreign files | Namespace check, manifest hashes, symlink refusal | Deterministic, tested | — |
+| Task rules (states, dependencies, gates, limits) | `agentnexus` CLI | Deterministic for everything done **through the CLI** | A process with your file permissions can edit `.agentnexus/tasks.json` directly. |
+| Critical approval is genuine | Transcript verification of the approving model and agent; interactive-only user approval | Prevents silent/accidental false approvals | Transcript files and `tasks.json` can be forged by a local process with an unrestricted shell. Not cryptographic. |
+| Orchestrator does not do the work | No Write/Edit tools + Bash allowlist hook | Allowlist, fail closed. Verified live with `--agents`. | Hook must be running (see below). `agentnexus task verify -- <cmd>` runs a command unless `test_command` is pinned. |
+| Writers stay in their task's files | `guard-write` hook on Write/Edit | Enforced for the Write/Edit tools. Verified live with `--agents`. | **Bash is not confined to the scope.** No enforcement when no task is running. |
+| Writers do not run destructive commands | `guard-bash writer` denylist | Catches known patterns only | A denylist: `python -c`, scripts and uncommon commands pass. **Not a sandbox.** |
+
+**When do the guard hooks run?** Claude Code runs agent-frontmatter hooks for
+agents passed with `--agents` (verified) and for project agents after the
+workspace trust dialog (documented). It does **not** run them for project-level
+agent files in `claude -p` (verified). User-level agent files: not yet verified.
+`agentnexus doctor` prints which case applies. If `agentnexus` is not on `PATH`
+the hook command fails and Claude Code continues (fail open).
+
+**For a real file-system boundary** enable Claude Code's own Bash sandbox in
+your settings. AgentNexus never edits settings, cannot enable it for you, and
+it is not available on native Windows.
 
 ## Security design
 
@@ -37,19 +64,25 @@ built to be conservative:
   `claude --version` with a timeout and without a shell.
   `status` and `doctor` never write anything.
 - **Command execution.** `agentnexus task verify ID -- <command>` runs exactly
-  the given command, as a list, without a shell, in the project directory, with
-  a timeout. It stores the exit code, duration, parsed failing test ids and the
-  last 20 lines of output in `tasks.json`; if your tests print secrets, those
-  lines may be stored. Skills do not declare `allowed-tools`, so every
+  the given command, as a list, without a shell, in the project directory, in
+  its own process group with a timeout (the whole tree is killed on timeout).
+  When `quality_gates.test_command` is set, it runs only that command and
+  refuses any other — pin it. It stores the exit code, duration, parsed failing
+  test ids and the last 20 lines of output in `tasks.json`. Common secret
+  shapes (API keys, tokens, `password=`, bearer headers, private keys, URL
+  credentials, JWTs) are masked in that stored tail; this is best effort, so
+  avoid printing secrets in tests. The command line itself is stored unmasked. Skills do not declare `allowed-tools`, so every
   `agentnexus` invocation from Claude Code still goes through its permission
   prompt.
 - **Transcript reading.** `agentnexus metrics import-session` reads Claude Code
   subagent transcripts for the session you name and stores only model names,
   token counts and timestamps — never message content. It is never run
   automatically.
-- **Hooks.** The `/nexus` skill declares two skill-scoped hooks —
-  `PostToolUse` on the `Agent` tool and `Stop` — both running
-  `agentnexus hook post-agent`. Claude Code registers it
+- **Observation hooks.** The `/nexus` skill declares skill-scoped hooks —
+  `PostToolUse` on the `Agent` tool and `Stop` running
+  `agentnexus hook post-agent`, and `StopFailure` running
+  `agentnexus hook stop-failure <category>` (records that an API failure
+  category occurred; never a quota figure). Claude Code registers it
   only for the session in which `/nexus` is used; it is never written to a
   settings file. It reads the session's transcript path from the hook input,
   imports only *finished* `nexus-*` subagents in an initialised project whose

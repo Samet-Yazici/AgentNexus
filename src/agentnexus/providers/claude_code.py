@@ -112,10 +112,10 @@ SKILLS: dict[str, str] = {
     "Use when starting AgentNexus in a project for the first time.",
     "nexus-scan": "Scan the current repository and record its architecture, stack and conventions "
     "in .agentnexus/memory/architecture.md.",
-    "nexus-plan": "Turn a goal into an ordered, testable task list in .agentnexus/memory/tasks.md "
+    "nexus-plan": "Turn a goal into a dependency-checked task graph (agentnexus task add) "
     "using the nexus-architect agent.",
-    "nexus-dev": "Implement the next (or a named) task from .agentnexus/memory/tasks.md with the "
-    "nexus-developer agent, then test and record progress.",
+    "nexus-dev": "Implement the next (or a named) task from the AgentNexus task graph with the "
+    "nexus-developer agent, verify it through the quality gates and record progress.",
     "nexus-fix": "Diagnose and fix a bug or failing test with the nexus-debugger agent, "
     "root cause first.",
     "nexus-test": "Run the project's test suite and record results in "
@@ -190,7 +190,7 @@ _ORCHESTRATOR_MODES = {
         "critical tasks or make critical architectural decisions: the CLI rejects an orchestrator "
         "approval from a restricted model. Leave such tasks in `reviewing`, record why in "
         "`decisions.md`, and tell the user they await approval by Fable/Opus or by the user "
-        "(`--reviewer user`).\n\n"
+        "in their own terminal (`agentnexus task approve <ID>`); never record an approval for the user.\n\n"
     ),
 }
 

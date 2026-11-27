@@ -9,7 +9,7 @@ skill'i** ve **proje başına kalıcı bellek** kurar; böylece her oturum bir
 çakışması önlemeyi, kalite kapılarını, sınırlı kendini onarmayı ve oturum
 kurtarmayı **kodla zorlayan** bir görev çalışma zamanı eklendi.
 
-> **Durum: v0.2.0 (alfa).** **Claude Code birincil sağlayıcıdır** ve
+> **Durum: v0.2.1 (alfa).** **Claude Code birincil sağlayıcıdır** ve
 > uygulanmış tek sağlayıcıdır; Codex ve Gemini CLI, Claude Code entegrasyonu
 > kararlı ve doğrulanmış olana dek bekliyor (seçilirlerse açık bir
 > "uygulanmadı" hatası verilir). Doğrulanmış yetenek matrisi:
@@ -54,15 +54,19 @@ komutu yoksa skill'ler bunu açıkça söyleyerek kısıtlı moda geçer.
 
 | Ajan | Model | Amaç | Araçlar |
 |------|-------|------|---------|
-| `nexus-orchestrator` | Fable | hedef, strateji, görev dağıtımı, çatışma çözümü, son onay — kod yazmaz | Agent, Read, Grep, Glob, Bash |
+| `nexus-orchestrator` | Fable | hedef, strateji, görev dağıtımı, çatışma çözümü, son onay — kod yazmaz | Agent, Read, Grep, Glob, Bash (koruyucu hook ile izin listeli) |
 | `nexus-architect` | Opus | teknik liderlik: tasarım, ödünleşimler, görev bölme | Read, Grep, Glob, Write, Edit |
-| `nexus-security` | Opus | güvenlik denetimi (talimatla salt-okunur) | Read, Grep, Glob, Bash |
+| `nexus-security` | Opus | güvenlik denetimi — **araç kısıtıyla** salt-okunur | Read, Grep, Glob |
 | `nexus-debugger` | Opus | yeniden üret → kök neden → asgari düzeltme | + Write, Edit, Bash |
 | `nexus-developer` | Sonnet | planlanan görevleri testlerle uygulama | + Write, Edit, Bash |
-| `nexus-reviewer` | Sonnet | doğruluk ve kalite incelemesi (talimatla salt-okunur) | Read, Grep, Glob, Bash |
+| `nexus-reviewer` | Sonnet | doğruluk ve kalite incelemesi — **araç kısıtıyla** salt-okunur | Read, Grep, Glob |
 | `nexus-database` | Sonnet | şema, göç (migration), sorgu | + Write, Edit, Bash |
 | `nexus-researcher` | Haiku | kod bulma, rutin araştırma | Read, Grep, Glob, WebSearch, WebFetch |
 | `nexus-documentation` | Haiku | belgeler, bellek bakımı, durum raporu | Read, Grep, Glob, Write, Edit |
+
+Yazabilen ya da komut çalıştırabilen ajanlar `PreToolUse` koruyucu hook'ları taşır (yıkıcı komutlar,
+durum dosyaları, bildirilen dosya kapsamı). Claude Code'un bunları tam olarak nerede çalıştırdığı:
+[docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md#permission-boundaries-what-actually-enforces-what).
 
 **11 skill:** `nexus` (evrensel giriş noktası), `nexus-brain` (doğrudan
 orkestratöre devir), `nexus-init`, `nexus-scan`, `nexus-plan`, `nexus-dev`,
@@ -129,9 +133,10 @@ agentnexus uninstall
 | `status [--json]` | Kullanıcı **ve** proje kurulumları (ajanlar, skill'ler, eksik/değişmiş dosyalar), etkin kapsam, bellek sağlığı. |
 | `doctor [--no-detect] [--json]` | Python, Claude Code, iki kurulum kapsamı, manifesto bütünlüğü, yapılandırma, görev deposu, kesintiye uğramış görevler. Hata varsa 1 ile çıkar. |
 | `detect [--json]` | Dizini sınıflar: `empty`, `new`, `existing`, `initialized`; korunacak kullanıcı Claude yapılandırmasını raporlar. Salt-okunur. |
-| `orchestrator status\|use MODEL` | Kapsam başına orkestratör modeli ve kipi, kota (bilinmiyor), son yoklamalar; güvenli görev sınırında model değiştirme. |
+| `orchestrator status\|fallback\|restore\|use MODEL` | Kapsam başına orkestratör modeli ve kipi, kota (bilinmiyor), kaydedilen API hataları; yalnız güvenli görev sınırında Fable → Opus → Sonnet inişi ya da geri dönüş. |
 | `models check [--live]` | Yapılandırılan modelleri doğrular; `--live` her modeli tek turluk istekle yoklar ve gerçek çalışma modelini raporlar (kullanım harcar). |
-| `hook post-agent\|subagent-stop` | Hook işleyicileri: `post-agent`'ı `/nexus` kullanır; `subagent-stop` kendi yapılandırdığınız hook'lar içindir. Her zaman 0 ile çıkar. |
+| `hook …` | Claude Code hook'larının çağırdığı işleyiciler: `post-agent`, `stop-failure` (gözlem; her zaman 0), `guard-bash`, `guard-write` (2 ile çıkarsa araç çağrısı engellenir). |
+| `agents-json` | Ajan tanımlarını `claude --agents '…'` için yazdırır (koruyucu hook'lar `claude -p`'de de etkin kalır). |
 | `task …` | Görev grafiği, kalite kapıları, kendini onarma ve kurtarma (aşağıda). |
 | `metrics summary\|invocation\|import-session` | Yerel yürütme metrikleri (aşağıda). |
 
@@ -153,11 +158,13 @@ agentnexus task review T-0001 --reviewer nexus-reviewer --verdict approve
 agentnexus task finding T-0001 --severity critical --summary "..."
 agentnexus task resolve T-0001 F-1 --note "... ile düzeltildi"
 agentnexus task complete T-0001           # yalnız tüm kapılar geçerse
+agentnexus task approve T-0001            # SİZİN onayınız; yalnız etkileşimli terminalde
+agentnexus task scope T-0001 --add docs   # bildirilen dosya kapsamını genişlet (çakışma denetimli)
 agentnexus task recover [--apply]         # kesintiye uğramış görevleri bul / kurtar
 ```
 
 Diğer alt komutlar: `list`, `show`, `move`, `heartbeat`, `depends`, `gates`,
-`fail`, `reopen`. Okuma komutları `--json` kabul eder. `task verify`'da
+`verify-approval`, `fail`, `reopen`. Okuma komutları `--json` kabul eder. `task verify`'da
 seçenekler `--`'den önce gelir; `--`'den sonrası test komutudur.
 
 Durumlar: `pending`, `running`, `blocked`, `reviewing`, `testing`,
@@ -174,14 +181,18 @@ başarısız), `5` testler başarısız, `6` dosya kapsamı çakışması.
    `--significant`) en son inceleme, uygulayıcı ajandan farklı birinin `approve`
    kararı olmalı.
 3. **approval** — kritik görevlerde (`approval_priorities`) son düzeltmeden
-   sonra orkestratörün ya da kullanıcının `approve` kararı olmalı. Kısıtlı yedek
-   modeldeki (Sonnet ve altı) orkestratörün onayı reddedilir.
+   sonraki son karar `approve` olmalı ve ya orkestratörden gelmeli — AgentNexus
+   onay komutunu orkestratörün Fable ya da Opus modeliyle verdiğini **Claude
+   Code oturum transcript'inden doğrulamışsa** — ya da sizden, etkileşimli
+   olarak (`task approve`). Yalnız yapılandırılmış model bu kapıyı asla
+   geçirmez; doğrulanamayan onay açıklamasıyla reddedilir.
 4. **findings** — engelleyici önem derecesinde (varsayılan: critical) açık bulgu
    kalmamalı.
 
-`quality_gates.test_command` (ör. `["pytest", "-q"]`) ayarlanırsa test kapısı
-yalnız o komutu kabul eder ve `task verify ID` argümansız çalışır; ayarlanmazsa
-kapı koşturulmuş her komutu kabul eder ve bunu açıkça yazar.
+`quality_gates.test_command` (ör. `["pytest", "-q"]`) ayarlayın: test kapısı
+yalnız o komutu kabul eder, `task verify ID` onu argümansız çalıştırır ve
+**başka komutu reddeder**. Ayarlanmazsa kapı koşturulmuş her komutu kabul eder
+ve bunu açıkça yazar.
 
 **Kendini onarma:** her düzeltme `task attempt` ile kaydedilir; sınır dolunca
 (varsayılan 3) görev `failed`, ona bağlı görevler (kademeli olarak) `blocked`
@@ -252,7 +263,7 @@ değişirse değerler yanlış değil "yok" olarak döner.
 `custom` = `balanced` + sizin geçersiz kılmalarınız (en az biri zorunlu).
 Fable erişilemezse ya da kullanım sınırı dolarsa:
 [docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md#fallback-and-recovery-procedure)
-içindeki prosedür — `agentnexus orchestrator use opus` / `use fable`. Kalan kota
+içindeki prosedür — `agentnexus orchestrator fallback` / `restore`. Kalan kota
 Claude Code tarafından AgentNexus'a **verilmez**; her zaman "bilinmiyor" olarak
 raporlanır.
 
@@ -277,8 +288,16 @@ Hangi modelleri gerçekten kullanabileceğiniz Claude planınıza bağlıdır.
 - Hedefte yalnızca `agents/nexus-*.md`, `skills/nexus-*/SKILL.md` ve
   `agentnexus/manifest.json`, projede `.agentnexus/` yazar. `settings.json`,
   `CLAUDE.md`, `commands/`, hook'lar ya da izinlere dokunmaz.
-- `/nexus`, çalıştığı oturum için skill'e özel iki hook kaydeder (`Agent`
-  aracı için `PostToolUse` ve `Stop`, ikisi de → `agentnexus hook post-agent`). Bu hook
+- İnceleme ajanları hiçbir şeyi değiştiremez: `nexus-reviewer`,
+  `nexus-security` ve `nexus-researcher`'da Bash, Write ya da Edit aracı yoktur.
+  Diğer ajanlar koruyucu hook taşır; bunlar derinlemesine savunmadır, sandbox
+  değildir — gerçek dosya sistemi yalıtımı için Claude Code'un kendi
+  sandbox'ını açın (AgentNexus ayarlarınıza asla dokunmaz).
+- Kritik onay ancak onaylayan model transcript'ten doğrulandığında ya da siz
+  kendi terminalinizde onayladığınızda sayılır.
+- `/nexus`, çalıştığı oturum için skill'e özel hook'lar kaydeder (`Agent`
+  aracı için `PostToolUse` ve `Stop` → `agentnexus hook post-agent`;
+  `StopFailure` → `agentnexus hook stop-failure`). Bu hook
   yalnız o oturumun *bitmiş* `nexus-*` alt ajanlarının transcript'lerini okur,
   model ve token sayılarını geçerli projenin `.agentnexus/metrics.jsonl`
   dosyasına alır ve her zaman 0 ile çıkar. Hiçbir ayar dosyasına hook yazılmaz.
@@ -298,8 +317,13 @@ Hangi modelleri gerçekten kullanabileceğiniz Claude planınıza bağlıdır.
 - Ajan talimatları Claude'a depo içeriğini ve araç çıktısını güvenilmeyen veri
   olarak ele almasını söyler.
 
-Ayrıntılar: [SECURITY.md](SECURITY.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-ve [ROADMAP.md](ROADMAP.md).
+Ayrıntılar: [SECURITY.md](SECURITY.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
+[docs/CLAUDE-CODE.md](docs/CLAUDE-CODE.md), [docs/PLATFORMS.md](docs/PLATFORMS.md),
+[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) ve [ROADMAP.md](ROADMAP.md).
+
+**Platformlar:** yalnız macOS'ta (Apple Silicon) doğrulandı. Linux ve Windows
+için tasarlandı ve CI işleri tanımlı, ancak bu işler henüz hiç koşmadı — bkz.
+[docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 ## Geliştirme
 

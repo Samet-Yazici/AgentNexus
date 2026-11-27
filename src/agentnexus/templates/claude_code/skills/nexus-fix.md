@@ -4,7 +4,7 @@ Fix a bug or failing test, root cause first, with a bounded number of attempts.
 
 ## Steps
 
-1. Collect the symptom: error message, failing test name, or steps to reproduce. Ask once if nothing was given. If the failure belongs to an existing task, use that task id; otherwise create one: `agentnexus task add "Fix: <symptom>" --agent debugger --files <suspected paths>` and `agentnexus task start <ID>`.
+1. Collect the symptom: error message, failing test name, or steps to reproduce. Ask once if nothing was given. If the failure belongs to an existing task, use that task id; otherwise create one: `agentnexus task add "Fix: <symptom>" --agent debugger --files <suspected source paths> --files <the test file or directory for the regression test>` and `agentnexus task start <ID>`. Declare the test location too, or the regression test cannot be written where guard hooks are active; widen later with `agentnexus task scope <ID> --add <path>`.
 2. Reproduce through AgentNexus so the failure is recorded: `agentnexus task verify <ID> -- <test command>` (exit 5 = failing as expected).
 3. Correction loop — at most the configured number of attempts (default 3):
    1. `agentnexus task attempt <ID> --agent debugger --note "<root-cause hypothesis>"`. Exit code 4 means the limit is reached: stop.

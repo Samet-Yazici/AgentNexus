@@ -84,6 +84,7 @@ def plan_install(
             f"not {adapter.name!r}"
         )
     recorded = manifest.files if manifest else {}
+    pending = set(manifest.pending) if manifest else set()
     plan = Plan("install", target_dir, profile=profile, models=dict(models))
     rendered = adapter.render_assets(models)
     rendered_paths = set()
@@ -102,10 +103,13 @@ def plan_install(
         elif asset.relpath not in recorded:
             if on_disk is None:
                 plan.actions.append(Action(CREATE, asset.relpath, "", asset.content, new_digest))
-            elif on_disk == new_digest:
-                # İçerik yazacağımızla birebir aynı: yarıda kesilmiş bir kurulumdan
-                # kalmış dosya. Sahiplenilir (üzerine yazılacak bir fark yok).
-                plan.actions.append(Action(UNCHANGED, asset.relpath, "identical file adopted", digest=new_digest))
+            elif on_disk == new_digest and asset.relpath in pending:
+                # Manifestoda "yazılmak üzere" diye kayıtlı ve içerik yazacağımızla
+                # birebir aynı: yarıda kesilmiş kurulumumuzdan kalan KENDİ dosyamız.
+                # (Günlükte olmayan, önceden var olan özdeş bir dosya sahiplenilmez:
+                # o kullanıcınındır ve kaldırmada silinmemelidir.)
+                plan.actions.append(Action(UNCHANGED, asset.relpath, "interrupted write adopted",
+                                           digest=new_digest))
             else:
                 plan.actions.append(
                     Action(CONFLICT, asset.relpath, "file exists and is not managed by AgentNexus")
@@ -211,7 +215,7 @@ def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
         # yanlış teşhisi olmadan).
         files: dict[str, str] = dict(previous.files) if previous else {}
 
-        def checkpoint() -> None:
+        def checkpoint(pending: list[str] | None = None) -> None:
             save_manifest(
                 target,
                 Manifest(
@@ -220,6 +224,7 @@ def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
                     profile=plan.profile,
                     models=plan.models,
                     files=files,
+                    pending=pending or [],
                 ),
             )
 
@@ -228,9 +233,11 @@ def apply_plan(plan: Plan, adapter: ProviderAdapter) -> None:
                 _demote(action, CONFLICT if action.kind == CREATE else PRESERVE)
             if action.kind in _WRITES:
                 assert action.content is not None and action.digest is not None
+                # Önce niyet günlüğe yazılır, sonra dosya: süreç arada ölürse dosyanın
+                # bizim yazdığımız bir dosya olduğu manifestodan bilinir.
+                checkpoint(pending=[action.relpath])
                 atomic_write_text(safe_join(target, action.relpath), action.content)
                 files[action.relpath] = action.digest
-                checkpoint()
             elif action.kind == UNCHANGED:
                 assert action.digest is not None
                 files[action.relpath] = action.digest

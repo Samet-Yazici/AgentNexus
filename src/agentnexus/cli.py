@@ -12,8 +12,11 @@ from typing import Sequence
 from agentnexus import __version__
 from agentnexus import metrics
 from agentnexus.cli_runtime import (
+    add_project_parsers,
     add_runtime_parsers,
     cmd_agents_json,
+    cmd_config,
+    cmd_memory,
     cmd_detect,
     cmd_hook,
     cmd_models,
@@ -129,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_task_parser(sub)
     add_runtime_parsers(sub)
+    add_project_parsers(sub)
 
     p_metrics = sub.add_parser("metrics", help="local execution metrics (never estimated)")
     msub = p_metrics.add_subparsers(dest="metrics_command", required=True)
@@ -402,6 +406,8 @@ _COMMANDS = {
     "orchestrator": cmd_orchestrator,
     "hook": cmd_hook,
     "agents-json": cmd_agents_json,
+    "config": cmd_config,
+    "memory": cmd_memory,
 }
 
 
@@ -422,9 +428,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv, trailing = argv[:cut], argv[cut + 1:]
     args = parser.parse_args(argv)
     if trailing is not None:
-        if getattr(args, "task_command", None) != "verify":
-            parser.error("'--' is only valid for 'agentnexus task verify'")
+        if getattr(args, "task_command", None) != "verify" and getattr(args, "config_command", None) != "test-command":
+            parser.error("'--' is only valid for 'agentnexus task verify' and 'agentnexus config test-command'")
         args.cmd = trailing
+    # Proje kökü: --project-dir verilmediyse en yakın AgentNexus projesi (alt dizinden de çalışsın).
+    if args.command in ("metrics", "orchestrator", "models") and not any(
+            a == "--project-dir" or a.startswith("--project-dir=") for a in argv):
+        from agentnexus.cli_tasks import resolve_project_dir
+        args.project_dir = resolve_project_dir(None)
     try:
         return _COMMANDS[args.command](args)
     except (

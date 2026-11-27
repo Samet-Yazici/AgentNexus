@@ -20,7 +20,7 @@ SKILLS = {a.relpath.split("/")[1]: a.content for a in _ASSETS if a.kind == "skil
 AGENT_TEXT = {a.relpath.split("/")[1].removesuffix(".md"): a.content for a in _ASSETS if a.kind == "agent"}
 # CLI'ye atıf yapan her metin: skill'ler + orkestratör ajanı.
 CLI_TEXTS = dict(SKILLS) | {"agent:nexus-orchestrator": AGENT_TEXT["nexus-orchestrator"]}
-_CMD = re.compile(r"agentnexus (task|metrics|orchestrator|models|hook) ([a-z-]+)((?:[^`\n])*)")
+_CMD = re.compile(r"agentnexus (task|metrics|orchestrator|models|hook|config|memory) ([a-z-]+)((?:[^`\n])*)")
 
 
 def _subparsers(parser):

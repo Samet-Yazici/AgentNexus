@@ -9,14 +9,24 @@ permissions:
   contents: read
 
 jobs:
+  # NOTE: this matrix is DEFINED but has never executed for v0.2.1 — the repository has not been
+  # pushed. Platform support is only claimed for platforms where this workflow has actually passed
+  # (see docs/PLATFORMS.md).
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Full Python range on one runner per OS family; one Python elsewhere.
+        os: [ubuntu-24.04, macos-latest, windows-2025]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          - { os: ubuntu-22.04,      python-version: "3.12" }   # Linux x86-64, older glibc
+          - { os: ubuntu-24.04-arm,  python-version: "3.12" }   # Linux ARM64
+          - { os: macos-15-intel,    python-version: "3.12" }   # macOS Intel
+          - { os: windows-2022,      python-version: "3.12" }   # Windows Server 2022 (Windows 10 kernel line)
+          - { os: windows-11-arm,    python-version: "3.12" }   # Windows 11 ARM64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,6 +36,15 @@ jobs:
         run: python -m pip install -e ".[dev]"
       - name: Test
         run: python -m pytest -q
+      - name: Test from a path with spaces and non-ASCII characters
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/Ağ Nexus çalışma ✓"
+          mkdir -p "$dir"
+          python -m pytest -q --basetemp="$dir/pytest tmp" -k "unicode or spaces or non_ascii or lifecycle"
+      - name: Test with a non-UTF-8 console encoding
+        shell: bash
+        run: PYTHONIOENCODING=cp1252 python -m pytest -q -k "non_utf8 or console or redact"
       - name: CLI smoke test (temporary config dir)
         shell: bash
         run: |
@@ -53,6 +72,30 @@ jobs:
           agentnexus uninstall --scope project --project-dir "$tmp/proj"
           agentnexus uninstall --claude-dir "$tmp/claude" --project-dir "$tmp/proj"
           test ! -e "$tmp/claude/agentnexus/manifest.json"
+
+  distro:
+    # Debian and Fedora via containers (GitHub has no hosted runners for them).
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "debian:13", "fedora:latest"]
+    steps:
+      - name: Install Python and git
+        run: |
+          if command -v apt-get >/dev/null; then
+            apt-get update && apt-get install -y --no-install-recommends python3 python3-pip python3-venv git ca-certificates
+          else
+            dnf install -y python3 python3-pip git
+          fi
+      - uses: actions/checkout@v4
+      - name: Install and test in a virtual environment
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/python -m pip install -e ".[dev]"
+          /tmp/venv/bin/python -m pytest -q
 
   build:
     runs-on: ubuntu-latest

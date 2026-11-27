@@ -173,25 +173,48 @@ def test_interrupted_install_is_completed_by_the_next_run(user_config, monkeypat
 
 
 def test_file_written_but_not_recorded_is_adopted_not_a_conflict(user_config, monkeypatch):
-    """En kötü an: dosya yazıldı, manifesto yazılamadan süreç öldü."""
+    """En kötü an: dosya yazıldı, onu kaydedecek manifesto yazımından önce süreç öldü.
+    Yazmadan ÖNCE tutulan "pending" günlüğü sayesinde dosyanın bize ait olduğu bilinir."""
     claude, _ = user_config
     real = installer.save_manifest
+    calls = {"n": 0}
 
-    def no_manifest(*a, **k):
-        raise KeyboardInterrupt("killed before the manifest write")
+    def crash_on_second_save(*a, **k):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise KeyboardInterrupt("killed after the first file was written")
+        real(*a, **k)
 
-    monkeypatch.setattr(installer, "save_manifest", no_manifest)
+    monkeypatch.setattr(installer, "save_manifest", crash_on_second_save)
     with pytest.raises(KeyboardInterrupt):
         apply_plan(plan(claude), ADAPTER)
     monkeypatch.setattr(installer, "save_manifest", real)
-    assert load_manifest(claude) is None
+    partial = load_manifest(claude)
+    assert partial.files == {} and len(partial.pending) == 1
     orphan = [p for p in (claude / "agents").iterdir() if p.name.startswith("nexus-")]
     assert len(orphan) == 1
     resumed = plan(claude)
     assert not resumed.by_kind(CONFLICT)
-    assert [a.reason for a in resumed.by_kind(UNCHANGED)] == ["identical file adopted"]
+    assert [a.reason for a in resumed.by_kind(UNCHANGED)] == ["interrupted write adopted"]
     apply_plan(resumed, ADAPTER)
-    assert len(load_manifest(claude).files) == TOTAL
+    final = load_manifest(claude)
+    assert len(final.files) == TOTAL and final.pending == []
+
+
+def test_preexisting_identical_file_is_not_adopted_and_survives_uninstall(user_config):
+    """İnceleme bulgusu: içerik özdeş diye sahiplenilen kullanıcı dosyası kaldırmada
+    siliniyordu ("oluşturmadığı dosyayı silmez" güvencesiyle çelişki)."""
+    claude, _ = user_config
+    rendered = {a.relpath: a.content for a in ADAPTER.render_assets(resolve_models("balanced"))}
+    mine = claude / "skills" / "nexus" / "SKILL.md"
+    mine.parent.mkdir(parents=True)
+    mine.write_text(rendered["skills/nexus/SKILL.md"], encoding="utf-8")   # bayt-bayt aynı, ama kullanıcının
+    p = plan(claude)
+    assert [a.relpath for a in p.by_kind(CONFLICT)] == ["skills/nexus/SKILL.md"]
+    apply_plan(p, ADAPTER)
+    assert "skills/nexus/SKILL.md" not in load_manifest(claude).files
+    apply_plan(plan_uninstall(ADAPTER, claude), ADAPTER)
+    assert mine.is_file()
 
 
 def test_interrupted_upgrade_does_not_freeze_files_as_user_modified(user_config, monkeypatch):

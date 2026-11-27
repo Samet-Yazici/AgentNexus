@@ -21,6 +21,10 @@ real CLI on an authenticated account.
 | Subagent metrics | Skill-scoped `PostToolUse` (matcher `Agent`) and `Stop` hooks in the `/nexus` frontmatter → `agentnexus hook post-agent` imports the session's finished `nexus-*` subagents, nested ones included | live |
 | Session id | `$CLAUDE_CODE_SESSION_ID` in Bash; `${CLAUDE_SESSION_ID}` in skills | docs |
 | Session recovery | Persistent `.agentnexus/tasks.json` + `agentnexus task recover`; Claude Code's own `--continue` / `--resume` for the conversation | docs + live |
+| Read-only review agents | `nexus-reviewer`, `nexus-security`, `nexus-researcher` are given **no** Bash/Write/Edit tools | docs + live |
+| Restricting an agent that needs Bash | `PreToolUse` guard hooks in agent frontmatter → `agentnexus hook guard-bash|guard-write` (exit 2 blocks) | docs + live (via `--agents`) |
+| Verifying who approved | The assistant message that issued `agentnexus task review … --reviewer orchestrator` in the session transcript carries the runtime `model`; the transcript's `meta.json` carries `agentType` | live |
+| Detecting an API failure | `StopFailure` hook matchers (`rate_limit`, `model_not_found`, …); Agent tool result text "Agent terminated early due to an API error" | docs only — a real limit could not be provoked |
 | Permission management | Nothing pre-approved: no `allowed-tools`, no settings changes | — |
 | Context management | Each agent has its own context; durable state lives in `.agentnexus/` | docs |
 
@@ -35,6 +39,76 @@ real CLI on an authenticated account.
 | Verified runtime model inside a normal interactive session | Only transcripts and `-p` JSON show it. | `/nexus`'s hook imports it from subagent transcripts; `agentnexus models check --live` probes it on demand. |
 | Skill-scoped `SubagentStop` hook | Documented, and registered (debug log: *Added session hook for event SubagentStop*), but **never fired** in live tests on 2.1.332, with or without a matcher. A skill-scoped `PostToolUse` hook does fire. | `/nexus` uses `PostToolUse` on the `Agent` tool and imports finished subagents of the session (nested ones included). |
 | Hooks for project-scope subagents in `-p` runs | Project subagent frontmatter hooks need workspace trust; `-p` sessions do not count. | AgentNexus puts its hook on the skill, not on agents; metrics are optional either way. |
+
+## Permission boundaries: what actually enforces what
+
+Tested on 2.1.332 with throw-away agents before relying on any of it:
+
+| Mechanism | Result | Consequence for AgentNexus |
+|---|---|---|
+| Omitting a tool from `tools` | The agent does not have it. | **The only boundary that holds everywhere.** Reviewer, security and researcher get `Read, Grep, Glob` (+ web tools for the researcher). |
+| `tools: Read, Bash(git status *)` | **Not a restriction**: the agent ran `touch` successfully. | Bash patterns are never used as a boundary. |
+| `permissionMode: plan` in a subagent | **Ignored** when the parent session is in `acceptEdits`/`auto`/`bypassPermissions` (documented and observed: the agent wrote files). | Not relied on. |
+| `PreToolUse` hook in agent frontmatter, agent supplied by `--agents` | **Blocks** the call (exit 2); held even with a permissive parent. Input carries `agent_type`, `cwd`, `tool_input`. | Used for the orchestrator's Bash allowlist, destructive-command denial and write-scope enforcement. |
+| Same hook in a **project-level** agent file under `claude -p` | **Does not run** (documented: project subagent hooks need the workspace trust dialog; `-p` does not count). | Guards are inactive in headless project-scope runs unless agents are passed with `--agents "$(agentnexus agents-json)"`. |
+| Same hook in a **user-level** agent file | Trust requirement not documented; **not verified** (needs a real `~/.claude` install). | Pending the approved global-install test. |
+| Bash sandbox | Session-level only; cannot be set per subagent; not supported on native Windows. | AgentNexus never writes sandbox settings; recommended to the user as the real file-system boundary. |
+| Agent identity inside Bash | No agent id/type/model variable exists; only `CLAUDE_CODE_SESSION_ID`. | Identity is taken from hook input and transcripts, never from the environment. |
+
+What the guards do (`src/agentnexus/guards.py`):
+
+- **Orchestrator Bash — allowlist.** `agentnexus …`, read-only git
+  (`status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`, `blame`,
+  `describe`, `branch --show-current`), `ls`, `cat`, `head`, `tail`, `wc`,
+  `grep`, `which`, `echo`, `cd`, `pwd`, `date`, `stat`. No redirection to
+  files, no command substitution, no subshells, no environment assignments.
+  Unparseable input is blocked (fail closed).
+- **Writing agents' Bash — denylist.** Publishing, history rewriting,
+  discarding work, deleting outside the task, `sudo`, download-to-shell, and any
+  write to `.agentnexus` state files or `.claude/` configuration. This is
+  defence in depth, **not a sandbox**: `python -c …` can still do anything.
+- **Write/Edit targets.** Must be inside the project; never
+  `.agentnexus/tasks.json|config.json|metrics.jsonl|tasks.lock` or
+  `.claude/**`; `CLAUDE.md` only when a task lists it explicitly; and — while
+  tasks are running — inside the union of their declared file scopes.
+
+`agentnexus task verify` is the one `agentnexus` command that runs another
+program. When `quality_gates.test_command` is set it runs **only** that
+command; setting it is recommended for every project.
+
+## Critical approvals: configured vs. verified model
+
+A critical task (`approval_priorities`, default `critical`) needs a final
+approval. Each approval record in `tasks.json` contains:
+
+| Field | Meaning |
+|---|---|
+| `task_id`, `id`, `at` | which task, which evidence entry, when |
+| `reviewer` | approval identity: `orchestrator` or `user` |
+| `configured_model` | the orchestrator model in the installed agent file at that moment — **a setting, not proof** |
+| `session` | Claude Code session id the command ran in |
+| `verified_runtime_model` | the `model` of the assistant message that issued the approval command, read from the session transcript; `null` until verified |
+| `issuer_agent_type` | `nexus-orchestrator`, `main-session`, or whichever agent actually issued it |
+| `verification_source`, `verified_at` | `claude-code-transcript` / `interactive-tty`, and when |
+
+The gate passes only if the runtime model was verified, belongs to the Fable or
+Opus family, and the issuer was the orchestrator (or the main session). An
+approval that cannot be verified — no session id, transcripts not persisted,
+another machine — **fails** with an explicit message; it is never shown as
+verified. `quality_gates.require_verified_approval: false` is an explicit
+opt-out and the gate result then says "runtime model NOT verified".
+
+**Your own approval** is the safe alternative: run `agentnexus task approve
+<ID>` in a normal terminal. It shows the task, its evidence and gate status,
+and records the approval only after you type the task id. It refuses to run
+without a TTY or inside a Claude Code session, so an agent cannot approve on
+your behalf through the CLI. (`agentnexus task review --reviewer user` is
+rejected.)
+
+Limits of this verification: it reads Claude Code's transcript files, whose
+format is not a documented contract, and a process with your file permissions
+and an unrestricted shell could forge them or edit `tasks.json` directly. It
+prevents silent or accidental false approvals; it is not cryptographic proof.
 
 ## Model hierarchy
 
@@ -85,24 +159,30 @@ retried at the start of each turn.
 
 **Fable usage limit reached** (no automatic switch exists):
 
-1. Let the current agent finish or stop at a task boundary. `agentnexus task
-   list` shows active tasks.
-2. `agentnexus orchestrator use opus --reason "fable limit"` — refuses while
-   tasks are active (use `--force` only if you are sure), rewrites only
-   `agents/nexus-orchestrator.md` (model and a *fallback* mode banner), never a
-   file you edited. Add `--live-check` to probe Opus first.
-3. Continue with `/nexus` or `/nexus-continue`. State is in `.agentnexus/`.
-4. If Opus is also limited: `agentnexus orchestrator use sonnet`. The
-   orchestrator enters **restricted** mode: it keeps coordinating routine work,
-   but the CLI rejects its final approval of critical tasks; those wait in
-   `reviewing` for Fable/Opus or for you (`agentnexus task review ID
-   --reviewer user --verdict approve`).
-5. When Fable is available again (check with `agentnexus models check --live
-   --model fable`): `agentnexus orchestrator use fable` at the next safe task
-   boundary. `agentnexus orchestrator status` shows the current state.
-
-The approval stamp records the **configured** orchestrator model at the time
-of approval; it is not a runtime verification.
+1. Recognise it. `/nexus` reports that the orchestrator could not run;
+   `agentnexus orchestrator status` lists failures recorded by the hooks
+   (`rate_limit`, API error) and says what to do. It never shows a remaining
+   quota figure.
+2. Reach a safe task boundary: let the running agent finish, or return
+   interrupted tasks to `pending` with `agentnexus task recover --apply`.
+   `agentnexus task list` shows active tasks.
+3. `agentnexus orchestrator fallback --reason "fable limit"` — moves one step
+   down the chain Fable → Opus → Sonnet. It refuses while tasks are active
+   (`--force` only if you are sure), rewrites only
+   `agents/nexus-orchestrator.md` (model and mode banner), never a file you
+   edited. `--live-check` probes the target model first. (`orchestrator use
+   <model>` selects a specific model.)
+4. Continue with `/nexus` or `/nexus-continue`. Nothing is lost: tasks,
+   evidence and memory live in `.agentnexus/`, completed tasks cannot be
+   started again, and the new orchestrator resumes from `agentnexus task next`.
+5. On Sonnet the orchestrator is **restricted**: it coordinates routine work,
+   but its approvals of critical tasks are rejected (the verified runtime model
+   is not Fable/Opus). Those tasks wait in `reviewing` until you approve them
+   (`agentnexus task approve <ID>`) or Fable/Opus returns.
+6. When Fable is available again (`agentnexus models check --live --model
+   fable` uses a little quota to find out): `agentnexus orchestrator restore`
+   at the next safe task boundary. `orchestrator status` lists critical
+   approvals that were given by a fallback model so they can be re-examined.
 
 ## Universal entry point
 
@@ -138,7 +218,15 @@ root, so one project's data never lands in another's memory. Existing
 
 ```bash
 AGENTNEXUS_LIVE=1 pytest tests/live -v
+# with a total spend cap and an evidence report:
+AGENTNEXUS_LIVE=1 AGENTNEXUS_LIVE_BUDGET=40 AGENTNEXUS_LIVE_REPORT=live-report.json pytest tests/live -v
 ```
+
+`test_live_claude.py` covers models, fallback, `/nexus`, natural-language
+activation and recovery. `test_live_scenarios.py` (v0.2.1) covers permission
+boundaries with real agents, self-healing (success and exhausted budget),
+parallel and conflicting tasks, and six project scenarios; it passes the agent
+definitions with `--agents` so guard hooks are active.
 
 Each test installs AgentNexus in project scope inside a temporary directory,
 caps spend with `--max-budget-usd`, and fails if the fingerprint of your global

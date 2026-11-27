@@ -1,4 +1,4 @@
-# AgentNexus Architecture (v0.2.0)
+# AgentNexus Architecture (v0.2.1)
 
 AgentNexus installs a curated, namespaced set of specialist agents and workflow
 skills into an AI coding tool, and gives every project a small, plain-text,
@@ -64,6 +64,8 @@ agentnexus/
 ├── cli_runtime.py      `detect`, `models`, `orchestrator`, `hook` commands
 ├── detect.py           project classification and root discovery (read-only)
 ├── models.py           static model validation, live `claude -p` probes, quota = unknown
+├── guards.py           PreToolUse guard rules: orchestrator Bash allowlist, writer denylist, write targets
+├── approvals.py        verifies which model/agent issued an orchestrator approval (from transcripts)
 ├── tasks.py            task model, Board (rules), TaskStore (lock + atomic I/O)
 ├── gates.py            quality gates (pure functions)
 ├── verify.py           runs the verification command, parses failing tests
@@ -135,6 +137,14 @@ For each rendered asset:
 Manifest entries that are no longer rendered are removed if unmodified
 (`remove-stale`) and preserved otherwise. Writes are atomic
 (`tempfile` + `os.replace`). Re-running install is idempotent.
+
+**Interrupted installs.** The manifest is rewritten after every file write or
+removal, so disk and manifest differ by at most one file if the process dies.
+Two rules let the next `install` finish the job instead of misreading that
+file: a file that is not in the manifest but is byte-identical to what would be
+written is adopted (`unchanged`, "identical file adopted"); a file whose hash
+differs from the manifest but equals the new content is treated as already
+updated rather than "modified by user".
 
 ### Uninstallation algorithm
 
@@ -246,7 +256,7 @@ project". Two scopes overlap when one is a path prefix of the other.
 |---|---|
 | tests | not required, **or** the latest test evidence has `source: executed`, `exit_code: 0`, *started* after the last correction attempt, and — if `test_command` is configured — used exactly that command |
 | review | not significant, **or** the latest review by `reviewer`/`security`/`user` is `approve`, is newer than the last correction, and the reviewer differs from the task's agent |
-| approval | not critical (`approval_priorities`), **or** the latest verdict by `orchestrator`/`user` is `approve`, newer than the last correction, and — for the orchestrator — stamped with a non-restricted model (Fable/Opus family) |
+| approval | not critical (`approval_priorities`), **or** the latest verdict by `orchestrator`/`user` is `approve`, newer than the last correction, and either (a) orchestrator: `verified_runtime_model` is set, is Fable/Opus family, and `issuer_agent_type` is `nexus-orchestrator` or `main-session`; or (b) user: recorded by `task approve` in an interactive terminal. With `require_verified_approval: false` the configured model is accepted and the result says "NOT verified". |
 | findings | no open finding whose severity is in `blocking_severities` |
 
 Tests are required for developer, debugger, database and unassigned tasks
@@ -257,6 +267,21 @@ critical) unless `--significant/--not-significant` overrides it.
 Only `task verify` creates executed evidence: it resolves the executable,
 runs the argument list without a shell, with a timeout, outside the task lock,
 and then records the result inside a transaction (re-checking the task state).
+
+### Approval verification
+
+`record_review` stores, for an orchestrator verdict, the task id, the configured
+orchestrator model and the session id, with `verified_runtime_model: null`.
+`approvals.verify_task_approvals` (run by `task complete`, `task
+verify-approval`, and in memory by `task gates`) scans the session's main
+transcript and `subagents/agent-*.jsonl` for the assistant message whose
+Bash/PowerShell tool call contains `agentnexus task review <ID> --reviewer
+orchestrator --verdict <v>`, inside this project (`cwd`), within 15 minutes
+before the record. That message's `model` becomes `verified_runtime_model`;
+the transcript's `agentType` becomes `issuer_agent_type`. Nothing is inferred
+when no such message exists. User approvals are only created by `_approve`,
+which requires a TTY, refuses when `CLAUDECODE`/`CLAUDE_CODE_SESSION_ID` is
+set, and makes the user type the task id.
 
 ### Self-healing
 
@@ -324,6 +349,29 @@ Claude Code's own `--fallback-model` chain covers unavailable/overloaded
 models (including in subagents) but not usage limits; remaining quota is not
 exposed to AgentNexus and is reported as unknown.
 
+### Agent permissions and guard hooks
+
+| Agent | Tools | Guards (PreToolUse hooks in frontmatter) |
+|---|---|---|
+| orchestrator | Agent, Read, Grep, Glob, Bash | `guard-bash orchestrator` (allowlist) |
+| architect, documentation | Read, Grep, Glob, Write, Edit | `guard-write` |
+| developer, debugger, database | Read, Grep, Glob, Write, Edit, Bash | `guard-bash writer` (denylist), `guard-write` |
+| reviewer, security | Read, Grep, Glob | none needed: no mutating tool exists |
+| researcher | Read, Grep, Glob, WebSearch, WebFetch | none needed |
+
+`guards.py` holds pure functions; `cli_runtime._hook_guard_*` adapt them to the
+hook contract (JSON on stdin, exit 2 + stderr blocks). The orchestrator guard
+fails closed on unparseable input; the writer guards fail open on internal
+errors but still apply the state-file and outside-project rules when the task
+store is unreadable. `guard-write` derives the allowed set from the union of
+the write scopes of all active tasks (the hook input does not say which task
+an agent serves), so it stops writes outside *every* running task's scope, not
+cross-writes between two running tasks. `agentnexus agents-json` emits the
+same definitions for `claude --agents`.
+
+The table of which Claude Code mechanisms were found to enforce anything is in
+[CLAUDE-CODE.md](CLAUDE-CODE.md#permission-boundaries-what-actually-enforces-what).
+
 ### Metrics hook and isolation
 
 `/nexus` declares a skill-scoped `PostToolUse` hook on the `Agent` tool
@@ -378,13 +426,17 @@ detail, so the importer is tolerant and the limitation is documented.
 - Only Claude Code is implemented (by design until it is stable).
 - Orchestration quality depends on the models following the prompts; the CLI
   can only enforce rules on what is recorded through it.
-- "Read-only" reviewer/security agents have Bash; their exemption from file
-  conflicts is by instruction, not by tool restriction.
+- Guard hooks depend on Claude Code running them: not in `claude -p` with
+  project-level agent files; user-level agent files not yet verified.
+- The writer Bash guard is a denylist and `guard-write` covers only the
+  Write/Edit tools: a writing agent's Bash is not confined to its task's files.
+- Approval verification relies on transcript files that a local process could
+  forge; it is not cryptographic.
 - Fable's usage limit cannot be detected in advance or switched automatically;
   the fallback is a manual (but safe and deterministic) command.
 - Natural-language activation of `/nexus` is Claude's choice, not guaranteed.
-- The orchestrator approval stamp is the configured model, not a verified
-  runtime model.
+- Platform support beyond macOS arm64 is designed and has CI jobs defined, but
+  has not executed (see PLATFORMS.md).
 - File-scope conflict prevention relies on declared scopes; the CLI does not
   yet compare the actual diff with the scope (the skill does).
 - Reviews and findings are *reported* evidence; only test runs are executed by

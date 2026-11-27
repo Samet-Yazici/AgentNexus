@@ -310,13 +310,14 @@ def test_restricted_orchestrator_cannot_give_final_approval(installed, capsys, i
     code, data = out_json(capsys, "task", "gates", "T-0001", "--project-dir", installed, "--json")
     approval = next(g for g in data["gates"] if g["gate"] == "approval")
     assert approval["status"] == "fail" and "restricted" in approval["detail"]
-    assert run("task", "complete", "T-0001", "--project-dir", installed) == 3
+    assert run("task", "complete", "T-0001", "--project-dir", installed) == 1   # başka oturum tamamlayamaz
+    assert run("task", "complete", "T-0001", "--project-dir", installed, "--session", SESSION) == 3
     # Fable geri geldiğinde, güvenli sınırda yeniden onay verilir ve doğrulanır.
     run("orchestrator", "use", "fable", "--project-dir", installed, "--force")
     run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve",
         "--project-dir", installed, "--session", SESSION)
     write_transcript(isolated_home, installed, model="claude-fable-5-2", agent_id="orch2")
-    assert run("task", "complete", "T-0001", "--project-dir", installed) == 0
+    assert run("task", "complete", "T-0001", "--project-dir", installed, "--session", SESSION) == 0
 
 
 def test_user_can_approve_critical_task_directly():

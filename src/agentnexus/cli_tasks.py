@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
+import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -18,6 +20,7 @@ from agentnexus.tasks import (
     ACTIVE,
     FAILED,
     STATES,
+    AttemptBudgetError,
     AttemptLimitError,
     Board,
     ConflictError,
@@ -51,7 +54,8 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     tsub = p_task.add_subparsers(dest="task_command", required=True)
 
     def common(p: argparse.ArgumentParser, json_flag: bool = True) -> argparse.ArgumentParser:
-        p.add_argument("--project-dir", type=Path, default=Path.cwd())
+        p.add_argument("--project-dir", type=Path, default=None,
+                       help="project root (default: nearest AgentNexus project above the current directory)")
         p.add_argument("--session", default=None,
                        help="session id (default: $AGENTNEXUS_SESSION, then $CLAUDE_CODE_SESSION_ID)")
         if json_flag:
@@ -93,6 +97,7 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("task_id")
     p.add_argument("state", choices=[s for s in STATES if s != "completed"])
     p.add_argument("--note", default="")
+    p.add_argument("--force", action="store_true", help="also move a task that another live session owns")
 
     p = common(tsub.add_parser("heartbeat", help="mark an active task as still being worked on"))
     p.add_argument("task_id")
@@ -103,7 +108,8 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
 
     p = common(tsub.add_parser("verify", help="run the test command and record executed evidence"))
     p.add_argument("task_id")
-    p.add_argument("--timeout", type=float, default=1800.0)
+    # Varsayılan, "kesinti" eşiğinin (30 dk) altında tutulur.
+    p.add_argument("--timeout", type=float, default=1200.0)
     # Doğrulama komutu `--` ayracından sonra gelir; cli.main bunu ayrıştırmadan
     # önce ayırır (argparse REMAINDER, kimlikten sonraki seçenekleri de yutuyordu).
     p.set_defaults(cmd=[])
@@ -128,6 +134,10 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     p = common(tsub.add_parser("scope", help="widen a task's declared file scope (conflict-checked)"))
     p.add_argument("task_id")
     p.add_argument("--add", action="append", default=[], metavar="PATH", required=True)
+
+    p = common(tsub.add_parser("packet", help="write a review packet (changed files, diff, test evidence) "
+                                              "for read-only reviewers"))
+    p.add_argument("task_id")
 
     p = common(tsub.add_parser("finding", help="record a review/audit finding"))
     p.add_argument("task_id")
@@ -267,7 +277,28 @@ def cmd_task(args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
 
+def resolve_project_dir(explicit: Path | None) -> Path:
+    """`--project-dir` verilmemişse: geçerli dizinin üstündeki en yakın AgentNexus projesi.
+
+    Alt dizinden çalıştırılan komut yanlışlıkla "görev yok" demesin; hook'lar da
+    kökü aynı şekilde bulur.
+    """
+    if explicit is not None:
+        return Path(explicit)
+    from agentnexus.detect import find_project_root
+    return find_project_root(Path.cwd()) or Path.cwd()
+
+
+def _fingerprint(project_dir: Path, task: Task) -> str | None:
+    from agentnexus.fingerprint import scope_fingerprint
+    try:
+        return scope_fingerprint(Path(project_dir), task.write_scopes())
+    except (TaskError, OSError):
+        return None
+
+
 def _dispatch(args: argparse.Namespace) -> int:
+    args.project_dir = resolve_project_dir(args.project_dir)
     store = TaskStore(args.project_dir)
     cmd = args.task_command
     session = _session(args)
@@ -279,6 +310,13 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if cmd == "verify":
         return _verify(args, store, session)
+    if cmd == "packet":
+        from agentnexus.cli_runtime import write_review_packet
+        task = store.load().get(args.task_id)
+        path = write_review_packet(args.project_dir, task)
+        _emit(args, {"task": task.id, "packet": str(path)},
+              f"{task.id}: review packet written to {path} (give this path to the reviewer)")
+        return EXIT_OK
     if cmd == "approve":
         return _approve(args, store)
     if cmd in ("complete", "verify-approval"):
@@ -328,7 +366,8 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
                 key=args.key, significant=args.significant, requires_tests=args.requires_tests,
             )
             result = {"created": created, "task": _summary(task)}
-            text = f"{'Added' if created else 'Exists (same key)'}: {task.id} {task.title}"
+            text = (f"Added: {task.id} {task.title}" if created
+                    else f"Exists (same key; its fields were NOT updated): {task.id} {task.title}")
         elif cmd == "start":
             task, changed = board.start(args.task_id, session=session, now=now)
             result = {"started": changed, "task": _summary(task)}
@@ -336,7 +375,8 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
             if changed:
                 events.append(("task_started", {"task": task.id, "agent": task.agent, "session": session}))
         elif cmd == "move":
-            task = board.transition(args.task_id, args.state, note=args.note, session=session, now=now)
+            task = board.transition(args.task_id, args.state, note=args.note, session=session, now=now,
+                                    force=args.force)
             result = {"task": _summary(task)}
             text = f"{task.id} -> {task.state}"
         elif cmd == "heartbeat":
@@ -354,7 +394,8 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
                 orch_model = metrics.configured_models(args.project_dir, claude_home()).get("orchestrator")
             task = board.record_review(args.task_id, reviewer=args.reviewer, verdict=args.verdict,
                                        summary=args.summary, now=now, orchestrator_model=orch_model,
-                                       session=session)
+                                       session=session,
+                                       fingerprint=_fingerprint(args.project_dir, board.get(args.task_id)))
             result = {"task": _summary(task), "evidence": task.evidence[-1]}
             text = f"{task.id}: review {args.verdict} by {task.evidence[-1]['reviewer']} ({task.evidence[-1]['id']})"
         elif cmd == "scope":
@@ -376,7 +417,8 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
             result = {"task": _summary(task), "attempt": task.attempts[-1], "max_attempts": max_attempts}
             text = f"{task.id}: correction attempt {len(task.attempts)}/{max_attempts} recorded"
         elif cmd == "complete":
-            results = board.complete(args.task_id, settings, session=session, now=now)
+            results = board.complete(args.task_id, settings, session=session, now=now,
+                                     fingerprint=_fingerprint(args.project_dir, board.get(args.task_id)))
             task = board.get(args.task_id)
             result = {"completed": True, "task": _summary(task), "gates": [r.to_dict() for r in results]}
             text = "\n".join([f"Completed {task.id}:"] +
@@ -388,7 +430,19 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
             text = f"{task.id} -> failed"
             events.append(("task_failed", {"task": task.id, "agent": task.agent, "session": session}))
         elif cmd == "reopen":
-            task = board.reopen(args.task_id, reason=args.reason, session=session, now=now)
+            try:
+                task = board.reopen(args.task_id, reason=args.reason, session=session, now=now,
+                                    max_attempts=max_attempts)
+            except AttemptBudgetError:
+                # Bütçesi tükenmiş görev: yalnız kullanıcı, kendi terminalinde.
+                if not _is_interactive():
+                    raise
+                answer = input(f"{args.task_id} used its whole correction budget. Type the task id to reopen it "
+                               "with a fresh budget, anything else cancels: ")
+                if answer.strip() != args.task_id:
+                    raise TaskError("cancelled; nothing changed") from None
+                task = board.reopen(args.task_id, reason=args.reason, session=session, now=now,
+                                    max_attempts=max_attempts, user_confirmed=True)
             result = {"task": _summary(task)}
             text = f"{task.id} reopened -> pending"
         elif cmd == "recover":
@@ -396,7 +450,13 @@ def _mutate(cmd, args, board: Board, settings, max_attempts, session, now, out: 
             ids = args.ids if args.ids is not None else [
                 t.id for t in board.interrupted(session, now, stale)
             ]
-            live = {t.id for t in board.active_elsewhere(session, now, stale)} & set(ids)
+            if session is None:
+                # Oturumu bilinmeyen çağrı hiçbir görevin "kendi" görevi olduğunu
+                # gösteremez: nabzı taze her aktif görev canlı sayılır.
+                fresh = {t.id for t in board.active()} - {t.id for t in board.interrupted(None, now, stale)}
+            else:
+                fresh = {t.id for t in board.active_elsewhere(session, now, stale)}
+            live = fresh & set(ids)
             if live and not args.force:
                 raise TaskError(
                     f"{', '.join(sorted(live))} active in another session with a fresh heartbeat; "
@@ -464,7 +524,7 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
     elif cmd == "gates":
         t = board.get(args.task_id)
         _verify_in_memory(args, t)  # salt-okunur komut: doğrulama yalnız bellekte
-        results = gates.evaluate(t, load_settings(args.project_dir))
+        results = gates.evaluate(t, load_settings(args.project_dir), _fingerprint(args.project_dir, t))
         _emit(args, {"passed": gates.passed(results), "gates": [r.to_dict() for r in results]},
               "\n".join(f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results))
         return EXIT_OK if gates.passed(results) else EXIT_GATE
@@ -502,14 +562,18 @@ def _verify(args: argparse.Namespace, store: TaskStore, session) -> int:
         raise TaskError("this project pins its test command (quality_gates.test_command: "
                         f"{shlex.join(configured)}); 'task verify' runs only that command")
     # Önce görevin uygun durumda olduğunu doğrula; komutu kilit dışında koştur.
-    board = store.load()
-    task = board.get(args.task_id)
-    if task.state not in ACTIVE:
-        raise TaskError(f"{task.id} is {task.state}; start it before verifying")
+    with store.transaction() as board:
+        task = board.get(args.task_id)
+        if task.state not in ACTIVE:
+            raise TaskError(f"{task.id} is {task.state}; start it before verifying")
+        board._check_owner(task, session)
+        board._touch(task, now_utc())  # uzun test koşusu boyunca görev "kesintiye uğramış" görünmesin
     evidence = run_verification(command, args.project_dir, args.timeout)
     with store.transaction() as board:
+        # Koşu bittikten sonraki dosya içeriği: tamamlanırken aynı olmalı.
+        evidence["fingerprint"] = _fingerprint(args.project_dir, board.get(args.task_id))
         task = board.record_test(args.task_id, evidence, max_attempts=settings["self_healing"]["max_attempts"],
-                                 now=now_utc())
+                                 now=now_utc(), session=session)
         entry = task.evidence[-1]
         _write_board(args.project_dir, board)
     metrics.record(args.project_dir, "verification", task=task.id, agent=task.agent, session=session,
@@ -546,8 +610,8 @@ def _verify_in_memory(args: argparse.Namespace, task: Task) -> int:
 def _verify_approvals(args: argparse.Namespace, store: TaskStore, save: bool) -> int:
     """Görevin bekleyen orkestratör onaylarını transcript'ten doğrular ve kaydeder."""
     try:
-        pending = any(e.get("kind") == "review" and e.get("reviewer") == "orchestrator"
-                      and not e.get("verified_runtime_model") for e in store.load().get(args.task_id).evidence)
+        pending = any(e.get("kind") == "review" and e.get("reviewer") != "user" and e.get("session")
+                      and not e.get("issuer_tool_use_id") for e in store.load().get(args.task_id).evidence)
     except TaskError:
         return 0
     if not pending:
@@ -557,17 +621,53 @@ def _verify_approvals(args: argparse.Namespace, store: TaskStore, save: bool) ->
     return count
 
 
+def _launched_from_claude_code() -> bool:
+    """Üst süreç zincirinde Claude Code var mı? (POSIX; başarısız olursa False)
+
+    Ortam değişkenleri silinip sözde-terminal açılarak `isatty` denetimi
+    aşılabilir; süreç soy ağacı bunu zorlaştırır. Mutlak değildir: zincirden
+    kopan (yeniden ebeveynlenen) bir süreç bunu da aşar — bkz. SECURITY.md.
+    """
+    if os.name != "posix":
+        return False
+    pid = os.getpid()
+    try:
+        for _ in range(32):
+            out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=5, check=False).stdout.strip()
+            if not out:
+                return False
+            ppid_text, _, comm = out.partition(" ")
+            name = Path(comm.strip()).name.lower()
+            if pid != os.getpid() and (name == "claude" or name.startswith("claude-") or "claude code" in name):
+                return True
+            pid = int(ppid_text)
+            if pid <= 1:
+                return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return False
+
+
 def _is_interactive() -> bool:
     """Gerçek bir kullanıcı terminali mi? Claude Code'un araç alt süreçleri değildir."""
     if os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_SESSION_ID"):
         return False
     try:
-        return sys.stdin.isatty() and sys.stdout.isatty()
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return False
     except (AttributeError, ValueError):
         return False
+    return not _launched_from_claude_code()
 
 
-def _approve(args: argparse.Namespace, store: TaskStore) -> int:
+def _state_digest(task: Task) -> str:
+    """Onay ekranında gösterilen durumun özeti: kullanıcı okurken değişirse onay kaydedilmez."""
+    payload = json.dumps([task.state, task.epoch, task.attempts, task.evidence, task.findings], sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _approve(args: argparse.Namespace, store: TaskStore) -> int:  # noqa: C901
     """Kullanıcının kendi onayı. Bir ajanın kullanıcı adına onay vermesini önlemek
     için yalnız etkileşimli terminalde ve görev kimliği elle yazılarak kabul edilir."""
     if not _is_interactive():
@@ -585,15 +685,22 @@ def _approve(args: argparse.Namespace, store: TaskStore) -> int:
             print(f"  {e['id']} review {e['verdict']} by {e['reviewer']}{runtime}")
     for f in task.findings:
         print(f"  {f['id']} [{f['severity']}] {f['status']}: {f['summary']}")
-    for r in gates.evaluate(task, settings):
+    for r in gates.evaluate(task, settings, _fingerprint(args.project_dir, task)):
         print(f"  [{r.status.upper():4}] {r.gate}: {r.detail}")
+    shown = _state_digest(task)
     answer = input(f"Type the task id ({task.id}) to record '{args.verdict}', anything else cancels: ")
     if answer.strip() != task.id:
         print("Cancelled; nothing recorded.")
         return EXIT_ERROR
     with store.transaction() as board:
+        current = board.get(args.task_id)
+        if _state_digest(current) != shown:
+            # Siz ekranı okurken bir ajan görevi değiştirdi: gördüğünüz durumu onaylamış olmazsınız.
+            raise TaskError(f"{task.id} changed while you were reviewing it; nothing recorded. Run "
+                            "'agentnexus task approve' again to see the current state")
         board.record_review(args.task_id, reviewer="user", verdict=args.verdict, summary=args.summary,
-                            now=now_utc(), user_confirmed=True)
+                            now=now_utc(), user_confirmed=True,
+                            fingerprint=_fingerprint(args.project_dir, current))
         _write_board(args.project_dir, board)
     print(f"{task.id}: your verdict '{args.verdict}' was recorded.")
     return EXIT_OK

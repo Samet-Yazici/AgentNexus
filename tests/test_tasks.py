@@ -219,10 +219,19 @@ def test_scope_overlap(a, b, overlap):
 
 @pytest.mark.parametrize("raw,norm", [
     ("./src/api/", "src/api"), ("src\\api\\x.py", "src/api/x.py"), ("src/**", "src"),
-    ("src/*.py", "src"), ("**/*.py", ""), (".", ""),
+    ("src/*.py", "src"), (".", ""), ("**", ""), ("*", ""),
 ])
 def test_scope_normalization(raw, norm):
     assert normalize_scope(raw) == norm
+
+
+@pytest.mark.parametrize("glob", ["*.md", "**/*.py", "?x", "[ab].py"])
+def test_glob_that_would_silently_mean_whole_project_is_rejected(glob):
+    """İnceleme bulgusu: `*.md` kapsamı sessizce "tüm proje" oluyordu."""
+    with pytest.raises(TaskError, match="cannot be reduced"):
+        normalize_scope(glob)
+    with pytest.raises(TaskError):
+        Board().add("a", now=at(), files=[glob])
 
 
 @pytest.mark.parametrize("bad", ["/etc/passwd", "../outside", "src/../../x", "C:/x"])
@@ -394,14 +403,27 @@ def test_consecutive_failed_runs_are_bounded_even_without_attempt_records():
     assert b.get("T-0001").state == FAILED
 
 
-def test_passing_run_resets_failure_streak():
+def test_passing_run_does_not_reset_the_failure_bound():
+    """v0.2.1 sıkılaştırma: araya giren geçen bir koşu (ör. `true`) başarısızlık
+    sayacını sıfırlamaz; yalnız kaydedilmiş bir düzeltme denemesi sıfırlar."""
     b = board_with("a")
     b.start("T-0001", session="s", now=at())
     for n in range(3):
         b.record_test("T-0001", failing(), max_attempts=3, now=at(n))
     b.record_test("T-0001", passing(), max_attempts=3, now=at(4))
+    assert b.get("T-0001").state == TESTING
+    b.record_test("T-0001", failing(), max_attempts=3, now=at(5))
+    assert b.get("T-0001").state == FAILED
+
+
+def test_recorded_attempt_resets_the_failure_bound():
+    b = board_with("a")
+    b.start("T-0001", session="s", now=at())
     for n in range(3):
-        b.record_test("T-0001", failing(), max_attempts=3, now=at(5 + n))
+        b.record_test("T-0001", failing(), max_attempts=3, now=at(n))
+    b.attempt("T-0001", agent="debugger", note="fix", max_attempts=3, session="s", now=at(4))
+    for n in range(3):
+        b.record_test("T-0001", failing() | {"started_at": at(5 + n).isoformat()}, max_attempts=3, now=at(5 + n))
     assert b.get("T-0001").state == TESTING
 
 
@@ -553,7 +575,7 @@ def test_review_invalidated_by_later_correction():
     b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=at(1))
     b.attempt("T-0001", agent="debugger", note="rewrite", max_attempts=3, session="s", now=at(2))
     b.record_test("T-0001", passing() | {"started_at": at(3).isoformat()}, max_attempts=3, now=at(3))
-    with pytest.raises(GateError, match="corrected after the last review"):
+    with pytest.raises(GateError, match="no longer count"):   # düzeltme yeni tur başlatır
         b.complete("T-0001", SETTINGS, session="s", now=at(4))
 
 

@@ -22,13 +22,27 @@ from __future__ import annotations
 import re
 import shlex
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from agentnexus.memory import MEMORY_DIRNAME
 
 # Orkestratörün çalıştırabileceği salt-okunur yardımcılar.
-_READ_COMMANDS = frozenset({"ls", "pwd", "cat", "head", "tail", "wc", "grep", "which", "echo", "cd", "true",
+# `cd` bilinçli olarak YOK: `cd başka && agentnexus …` başka bir projede komut çalıştırırdı.
+_READ_COMMANDS = frozenset({"ls", "pwd", "cat", "head", "tail", "wc", "grep", "which", "echo", "true",
                             "date", "stat"})
+# Orkestratörün çağırabileceği `agentnexus` alt komutları. Kurulumu, modeli ya da
+# başka dizinleri değiştirenler (install, uninstall, init, orchestrator use…,
+# metrics import-session, hook) kullanıcıya / giriş skill'ine aittir.
+_ORCH_AGENTNEXUS = {
+    "task": None,  # alt komut ayrıca denetlenir
+    "memory": frozenset({"append"}),
+    "status": None, "doctor": None, "detect": None, "agents-json": None, "--version": None,
+    "metrics": frozenset({"summary", "invocation"}),
+    "orchestrator": frozenset({"status"}),
+    "models": frozenset({"check"}),
+}
+_ORCH_TASK_DENIED = frozenset({"approve"})  # kullanıcı onayı ajan tarafından verilemez
 _GIT_READ_SUBCOMMANDS = frozenset({"status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe"})
 _CONTROL = frozenset({"&&", "||", ";", "|", "&"})
 # AgentNexus'un CLI ile yönettiği durum dosyaları: ajanlar bunlara doğrudan yazmamalı.
@@ -52,10 +66,16 @@ _DESTRUCTIVE = (
     (re.compile(r"^(?:npm|pnpm|yarn)\s+publish\b|^twine\s+upload\b|^cargo\s+publish\b|^gh\s+release\b"),
      "publishing is not allowed"),
     (re.compile(r"^(?:mkfs|dd|shutdown|reboot|chown)\b"), "system-level command"),
+    (re.compile(r"^git\s+(?:-C\s+\S+\s+)?config\b.*\b(?:diff\.external|core\.pager|core\.fsmonitor|"
+                r"core\.hookspath|core\.sshcommand|alias\.|credential\.|filter\.)", re.I),
+     "git configuration that makes git run other programs"),
 )
+_USER_ONLY_CLI = re.compile(r"\bagentnexus(?:\.exe)?\b.*\b(?:task\s+approve|config\s+test-command|"
+                            r"orchestrator\s+(?:use|fallback|restore)|uninstall|install)\b")
+_GIT_INTERNALS = re.compile(r"(?:^|[\s/\\'\"=])\.git[/\\](?:hooks|config|info)\b", re.I)
 _PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python[0-9.]*)\b")
-_STATE_PATH = re.compile(r"\.agentnexus[/\\](?:tasks\.json|tasks\.lock|config\.json|metrics\.jsonl)")
-_CLAUDE_CONFIG_PATH = re.compile(r"(?:^|[\s/\\'\"=])\.claude[/\\](?:settings[^\s/\\]*\.json|agents|skills|commands|hooks)")
+_STATE_PATH = re.compile(r"\.agentnexus[/\\](?:tasks\.json|tasks\.lock|config\.json|metrics\.jsonl)", re.I)
+_CLAUDE_CONFIG_PATH = re.compile(r"(?:^|[\s/\\'\"=])\.claude[/\\](?:settings[^\s/\\]*\.json|agents|skills|commands|hooks)", re.I)
 
 
 class Denied(Exception):
@@ -70,10 +90,20 @@ def _segments(command: str) -> list[list[str]]:
     """
     if "`" in command or "$(" in command or "<(" in command or ">(" in command:
         raise Denied("command substitution is not allowed here")
+    # bash ile shlex'in farklı yorumladığı tırnak biçimleri: `$'…'` (ANSI-C) ve
+    # `$"…"`. Ayrışma, gizli komut demektir → kapalı-başarısız.
+    if "$'" in command or '$"' in command:
+        raise Denied("$'…' and $\"…\" quoting is not allowed here")
+    if "\x00" in command:
+        raise Denied("NUL byte in command")
     # Satır sonu kabukta komut ayırıcıdır; sözcük ayrıştırıcı onu boşluk sayar.
     command = command.replace("\r", "").replace("\n", " ; ")
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
+    # shlex varsayılan olarak `#` sonrasını YORUM sayıp atar; bash ise `x#; komut`
+    # içindeki `#`i sözcüğün parçası sayar ve `komut`u çalıştırır. Yorum işlemeyi
+    # kapat: `#` sıradan bir karakter olsun, satırın tamamı denetlensin.
+    lexer.commenters = ""
     try:
         tokens = list(lexer)
     except ValueError as exc:
@@ -82,9 +112,10 @@ def _segments(command: str) -> list[list[str]]:
     i = 0
     while i < len(tokens):
         tok = tokens[i]
+        pure = bool(tok) and all(c in "();<>|&" for c in tok)
         if tok in _CONTROL:
             segments.append([])
-        elif tok and tok[0] in "<>":
+        elif pure and tok[0] in "<>":
             # Yönlendirme: yalnız /dev/null'a ya da başka bir akışa (2>&1) izin var.
             target = tokens[i + 1] if i + 1 < len(tokens) else ""
             if tok in (">&", "<&") and target in ("1", "2"):
@@ -93,7 +124,7 @@ def _segments(command: str) -> list[list[str]]:
                 i += 1
             else:
                 raise Denied("writing to files with shell redirection is not allowed here")
-        elif tok and all(c in "();<>|&" for c in tok):
+        elif pure:
             # Alt kabuk, `|&`, `;;` gibi tanınmayan operatörler: kapalı-başarısız.
             raise Denied(f"shell operator {tok!r} is not allowed here")
         else:
@@ -111,13 +142,63 @@ def _git_subcommand(words: list[str]) -> tuple[str, list[str]]:
     return rest[0], rest[1:]
 
 
-def check_orchestrator_bash(command: str) -> None:
-    """Orkestratör yalnız `agentnexus` ve salt-okunur komutları çalıştırabilir."""
+def _check_orchestrator_agentnexus(words: list[str], cwd: Path | None, project_root: Path | None) -> None:
+    """`agentnexus …` çağrısı: yalnız bu projede, yalnız orkestrasyon alt komutları."""
+    args = words[1:]
+    if "--" in args:
+        # `task verify ID -- <komut>` keyfî komut çalıştırır. Orkestratör yalnız
+        # sabitlenmiş test komutunu (`task verify ID`) çalıştırabilir.
+        raise Denied("the orchestrator may not pass a command after '--'. Run 'agentnexus task verify <ID>' "
+                     "(uses the project's pinned quality_gates.test_command) or have the implementing agent "
+                     "run the tests")
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        name, eq, value = arg.partition("=")
+        if name == "--claude-dir":
+            raise Denied("--claude-dir is not available to the orchestrator")
+        if name == "--project-dir":
+            target = value if eq else (args[i + 1] if i + 1 < len(args) else "")
+            if not eq:
+                i += 1
+            base = Path(cwd) if cwd is not None else None
+            allowed_root = (project_root or base)
+            if base is None or allowed_root is None:
+                raise Denied("--project-dir cannot be checked here; omit it")
+            resolved = (Path(target) if Path(target).is_absolute() else base / target).resolve()
+            if resolved != allowed_root.resolve():
+                raise Denied(f"--project-dir must be this project ({allowed_root}); the orchestrator works in "
+                             "one project only")
+        elif not arg.startswith("-"):
+            positional.append(arg)
+        i += 1
+    if not positional:
+        if all(a in ("--version", "-h", "--help") for a in args):
+            return
+        raise Denied("unrecognised agentnexus invocation")
+    top = positional[0]
+    if top not in _ORCH_AGENTNEXUS:
+        raise Denied(f"'agentnexus {top}' is not an orchestration command; it is reserved for the user or the "
+                     "/nexus entry skill")
+    allowed_sub = _ORCH_AGENTNEXUS[top]
+    sub = positional[1] if len(positional) > 1 else ""
+    if allowed_sub is not None and sub not in allowed_sub:
+        raise Denied(f"'agentnexus {top} {sub}'.strip() is reserved for the user".replace("'.strip()", "'"))
+    if top == "task" and sub in _ORCH_TASK_DENIED:
+        raise Denied("'agentnexus task approve' records the USER's approval and can only be run by the user")
+    if top == "models" and "--live" in args:
+        raise Denied("live model probes spend the user's quota; ask the user to run them")
+
+
+def check_orchestrator_bash(command: str, cwd: Path | None = None, project_root: Path | None = None) -> None:
+    """Orkestratör yalnız (bu projede) `agentnexus` ve salt-okunur komutları çalıştırabilir."""
     for words in _segments(command):
         head = words[0]
         if "=" in head and not head.startswith("="):
             raise Denied("environment assignments are not allowed here")
         if head == "agentnexus":
+            _check_orchestrator_agentnexus(words, cwd, project_root)
             continue
         if head == "git":
             sub, args = _git_subcommand(words)
@@ -127,6 +208,8 @@ def check_orchestrator_bash(command: str) -> None:
                 raise Denied(f"'git {sub}' is not read-only; delegate changes to a specialist agent")
             if any(a.startswith("--output") or a == "-o" for a in args):
                 raise Denied("git --output writes a file")
+            if any(a in ("--ext-diff", "--textconv") or a.startswith("--exec") for a in args):
+                raise Denied("git options that run external programs are not allowed here")
             continue
         if head in _READ_COMMANDS:
             continue
@@ -139,6 +222,9 @@ def check_writer_bash(command: str) -> None:
     flat = " ".join(command.split())
     if _PIPE_TO_SHELL.search(flat) and re.search(r"\b(?:curl|wget)\b", flat):
         raise Denied("piping a download into a shell is not allowed")
+    if _USER_ONLY_CLI.search(flat):
+        raise Denied("this agentnexus command belongs to the user (approval, test-command pinning, "
+                     "orchestrator model, installation); agents must not run it — ask the user")
     pieces = re.split(r"\s*(?:&&|\|\||;|\|)\s*", flat)
     for piece in pieces:
         piece = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+", "", piece.strip())
@@ -152,14 +238,16 @@ def check_writer_bash(command: str) -> None:
         if _STATE_PATH.search(piece) and not reads_only:
             raise Denied("AgentNexus state files (.agentnexus/tasks.json, config.json, metrics.jsonl) are "
                          "managed by the 'agentnexus' command; do not modify them directly")
+        if _GIT_INTERNALS.search(piece) and not reads_only:
+            raise Denied("git hooks and git configuration files must not be modified by AgentNexus agents")
         if _CLAUDE_CONFIG_PATH.search(piece) and not reads_only:
             raise Denied("Claude Code configuration (.claude/settings, agents, skills) must not be modified "
                          "by AgentNexus agents")
 
 
-def check_bash(role: str, command: str) -> None:
+def check_bash(role: str, command: str, cwd: Path | None = None, project_root: Path | None = None) -> None:
     if role == "orchestrator":
-        check_orchestrator_bash(command)
+        check_orchestrator_bash(command, cwd, project_root)
     else:
         check_writer_bash(command)
 
@@ -172,27 +260,59 @@ def _inside(path: Path, root: Path) -> bool:
         return False
 
 
+def _key(name: str) -> str:
+    """Dosya adı karşılaştırma anahtarı.
+
+    macOS (APFS/HFS+) ve Windows dosya sistemleri büyük-küçük harfe ve Unicode
+    biçimine duyarsızdır: `.AGENTNEXUS`, `.Claude`, `.agentnexuſ` aynı dizini
+    gösterebilir. Korumalar bu yüzden NFKC + casefold anahtarıyla kıyaslar
+    (Linux'ta muhafazakâr: gereğinden fazlasını reddeder, azını değil).
+    """
+    return unicodedata.normalize("NFKC", name).casefold().rstrip(" .")
+
+
+_K_MEMORY_DIR = _key(MEMORY_DIRNAME)
+_K_STATE = frozenset(_key(n) for n in STATE_FILES)
+_K_GENERATED = frozenset(_key(n) for n in GENERATED_MEMORY)
+
+
+def _protected_reason(keys: list[str]) -> str | None:
+    """Yolun herhangi bir yerinde korunan bir dizin var mı? (proje kökünden bağımsız)"""
+    for i, part in enumerate(keys):
+        rest = keys[i + 1:]
+        if part == ".git" and rest:
+            return "the .git directory (hooks, config, objects) must not be modified by AgentNexus agents"
+        if part == ".claude" and rest:
+            return "Claude Code configuration under .claude/ must not be modified by AgentNexus agents"
+        if part == _K_MEMORY_DIR and rest:
+            is_note = (len(rest) == 2 and rest[0] == "memory" and rest[1].endswith(".md")
+                       and rest[1] not in _K_GENERATED)
+            if not is_note:
+                return (f".agentnexus/{'/'.join(rest)} is managed by the 'agentnexus' command; use it instead "
+                        "of editing the file (only .agentnexus/memory/*.md notes may be edited)")
+    return None
+
+
 def check_write(file_path: str, cwd: Path, project_root: Path | None, active_scopes: list[str] | None) -> None:
     """Write/Edit hedefi için dosya düzeyi denetim.
 
     `active_scopes`: aktif yazan görevlerin normalleştirilmiş kapsamlarının
     birleşimi (boş dize = tüm proje); aktif görev yoksa None (kapsam zorlanmaz).
+
+    Durum dosyası, `.claude/` ve `.git/` korumaları proje kökü bilinmese de
+    (ör. oturum proje kökünün üstünde bir dizinde açılmışsa) uygulanır.
     """
-    if project_root is None:
-        return  # AgentNexus projesi değil: zorlanacak bir şey yok
-    root = project_root.resolve()
     raw = Path(file_path)
     target = (raw if raw.is_absolute() else Path(cwd) / raw).resolve()
-
-    memory_dir = root / MEMORY_DIRNAME
-    if _inside(target, memory_dir):
-        rel = target.relative_to(memory_dir).as_posix()
-        if rel.startswith("memory/") and rel.endswith(".md") and rel.split("/")[-1] not in GENERATED_MEMORY:
-            return
-        raise Denied(f".agentnexus/{rel} is managed by the 'agentnexus' command; use it instead of editing "
-                     "the file (only .agentnexus/memory/*.md notes may be edited)")
-    if _inside(target, root / ".claude"):
-        raise Denied("Claude Code configuration under .claude/ must not be modified by AgentNexus agents")
+    keys = [_key(p) for p in target.parts]
+    reason = _protected_reason(keys)
+    if reason:
+        raise Denied(reason)
+    if _K_MEMORY_DIR in keys:
+        return  # .agentnexus/memory/*.md notu: görev kapsamından bağımsız olarak yazılabilir
+    if project_root is None:
+        return  # AgentNexus projesi değil: kapsam zorlanacak bir şey yok
+    root = project_root.resolve()
     if not _inside(target, root):
         for tmp_root in {tempfile.gettempdir(), "/tmp", "/var/tmp"}:
             tmp = Path(tmp_root).resolve()
@@ -204,12 +324,12 @@ def check_write(file_path: str, cwd: Path, project_root: Path | None, active_sco
     if active_scopes is None:
         return
     rel = target.relative_to(root).as_posix()
-    if rel == "CLAUDE.md" and "CLAUDE.md" not in active_scopes:
+    folded = "/".join(_key(p) for p in target.relative_to(root).parts)
+    scope_keys = ["/".join(_key(p) for p in s.split("/")) if s else "" for s in active_scopes]
+    if folded == "claude.md" and "claude.md" not in scope_keys:
         raise Denied("CLAUDE.md holds the user's instructions; it may only be edited by a task that lists "
                      "CLAUDE.md explicitly in --files")
-    folded = rel.casefold()
-    for scope in active_scopes:
-        s = scope.casefold()
+    for s in scope_keys:
         if s == "" or folded == s or folded.startswith(s + "/"):
             return
     shown = ", ".join(s or "(whole project)" for s in active_scopes)

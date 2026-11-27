@@ -83,9 +83,58 @@ ALLOWED_TOOLS = ["Read", "Write", "Edit", "Glob", "Grep", "Agent", "Skill",
                  "Bash(agentnexus *)", "Bash(git *)", "Bash(python3 *)", "Bash(ls *)", "Bash(cat *)"]
 
 
+# Canlı koşuların toplam harcama sınırı (liste fiyatı tahmini, USD). Aşılınca kalan testler atlanır.
+TOTAL_BUDGET_USD = float(os.environ.get("AGENTNEXUS_LIVE_BUDGET", "40"))
+REPORT_PATH = Path(os.environ.get("AGENTNEXUS_LIVE_REPORT", "")) if os.environ.get("AGENTNEXUS_LIVE_REPORT") else None
+_spent = {"usd": 0.0}
+
+
+def _load_spent() -> float:
+    if REPORT_PATH and REPORT_PATH.is_file():
+        try:
+            return sum(float(r.get("cost_usd") or 0) for r in json.loads(REPORT_PATH.read_text()))
+        except (ValueError, OSError):
+            return 0.0
+    return _spent["usd"]
+
+
+def record_run(entry: dict) -> None:
+    """Koşu kaydını rapor dosyasına ekler (senaryo raporları buradan üretilir)."""
+    _spent["usd"] += float(entry.get("cost_usd") or 0)
+    if REPORT_PATH is None:
+        return
+    rows = []
+    if REPORT_PATH.is_file():
+        try:
+            rows = json.loads(REPORT_PATH.read_text())
+        except ValueError:
+            rows = []
+    rows.append(entry)
+    REPORT_PATH.write_text(json.dumps(rows, indent=2, ensure_ascii=False))
+
+
+def agents_flag(*overrides: str) -> list[str]:
+    """`--agents <json>`: aynı ajan tanımları CLI'den verilir; böylece koruyucu hook'lar
+    `-p` modunda da etkin olur (proje düzeyi ajan dosyalarında çalışmazlar)."""
+    cmd = ["agents-json"]
+    if overrides:
+        cmd += ["--profile", "custom"]
+        for item in overrides:
+            cmd += ["--model", item]
+    out = agentnexus(*cmd)
+    assert out.returncode == 0, out.stderr
+    return ["--agents", out.stdout.strip()]
+
+
 def run_claude(prompt: str, cwd: Path, *, model: str | None = None, fallback: str | None = None,
-               budget_usd: float = 2.0, timeout: float = 900, extra: list[str] | None = None) -> dict:
-    """`claude -p` çalıştırır; JSON sonucunu, çıkış kodunu ve stderr'i döndürür."""
+               budget_usd: float = 2.0, timeout: float = 900, extra: list[str] | None = None,
+               label: str = "", kill_after: float | None = None) -> dict:
+    """`claude -p` çalıştırır; JSON sonucunu, çıkış kodunu ve stderr'i döndürür.
+
+    `kill_after`: süreci bu kadar saniye sonra öldürür (yarıda kesilen oturum senaryosu).
+    """
+    if _load_spent() >= TOTAL_BUDGET_USD:
+        pytest.skip(f"live budget of ${TOTAL_BUDGET_USD:g} reached (spent ${_load_spent():.2f})")
     cmd = ["claude", "-p", prompt, "--output-format", "json", "--permission-mode", "acceptEdits",
            "--max-budget-usd", str(budget_usd), "--allowedTools", *ALLOWED_TOOLS]
     if model:
@@ -95,13 +144,34 @@ def run_claude(prompt: str, cwd: Path, *, model: str | None = None, fallback: st
     cmd += extra or []
     env = dict(os.environ, PATH=f"{VENV_BIN}{os.pathsep}{os.environ.get('PATH', '')}")
     env.pop("AGENTNEXUS_SESSION", None)
-    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
+    import time
+    started = time.monotonic()
+    proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=env, start_new_session=True)
+    killed = False
     try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        data = {"_raw": proc.stdout[-2000:]}
+        stdout, stderr = proc.communicate(timeout=kill_after or timeout)
+    except subprocess.TimeoutExpired:
+        killed = True
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            proc.kill()
+        stdout, stderr = proc.communicate()
+        if kill_after is None:
+            raise
+    try:
+        data = json.loads(stdout)
+    except (json.JSONDecodeError, TypeError):
+        data = {"_raw": (stdout or "")[-2000:]}
     data["_exit"] = proc.returncode
-    data["_stderr"] = proc.stderr[-2000:]
+    data["_stderr"] = (stderr or "")[-2000:]
+    data["_killed"] = killed
+    data["_duration_s"] = round(time.monotonic() - started, 1)
+    record_run({"label": label or prompt[:60], "cwd": str(cwd), "model": model, "killed": killed,
+                "exit": proc.returncode, "duration_s": data["_duration_s"],
+                "cost_usd": data.get("total_cost_usd"), "session_id": data.get("session_id"),
+                "runtime_models": sorted(runtime_models(data)), "num_turns": data.get("num_turns")})
     return data
 
 
@@ -136,3 +206,60 @@ def session_subagents(result: dict) -> list[dict]:
             out.append({"agent": meta.get("agentType"), "depth": meta.get("spawnDepth"),
                         "models": parsed["runtime_models"]})
     return out
+
+
+def subagents_of_project(project: Path) -> list[dict]:
+    """Projede çalışmış tüm oturumların alt ajanları (oturum kimliği bilinmese de; ör. öldürülen süreç)."""
+    from agentnexus.metrics import parse_transcript
+
+    out = []
+    root = str(Path(project).resolve())
+    for sub in (_global_claude_dir() / "projects").glob("*/*/subagents"):
+        for t in sorted(sub.glob("agent-*.jsonl")):
+            parsed = parse_transcript(t)
+            if not parsed["cwds"] or not all(c == root or c.startswith(root + os.sep) for c in parsed["cwds"]):
+                continue
+            meta_path = t.with_suffix(".meta.json")
+            meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+            out.append({"agent": meta.get("agentType"), "depth": meta.get("spawnDepth"),
+                        "finished": meta.get("finished"), "models": parsed["runtime_models"],
+                        "tokens": parsed["tokens"], "started_at": parsed["started_at"],
+                        "ended_at": parsed["ended_at"], "session": sub.parent.name})
+    return out
+
+
+def scenario_report(name: str, project: Path, results: list[dict], notes: dict | None = None) -> dict:
+    """Bir senaryonun kanıtını toplar: ajanlar, doğrulanmış modeller, görev grafiği,
+    dosyalar, test ve kapı sonuçları, token'lar, süre. Rapor dosyasına da yazılır."""
+    tasks_path = project / ".agentnexus" / "tasks.json"
+    tasks = json.loads(tasks_path.read_text())["tasks"] if tasks_path.is_file() else []
+    gates_out = {}
+    for t in tasks:
+        r = agentnexus("task", "gates", t["id"], "--project-dir", project, "--json")
+        try:
+            gates_out[t["id"]] = {g["gate"]: g["status"] for g in json.loads(r.stdout)["gates"]}
+        except (ValueError, KeyError):
+            gates_out[t["id"]] = {"error": r.stderr[-200:]}
+    subs = subagents_of_project(project)
+    files = sorted(str(p.relative_to(project)) for p in project.rglob("*")
+                   if p.is_file() and ".agentnexus" not in p.parts and ".claude" not in p.parts
+                   and "__pycache__" not in p.parts and ".git" not in p.parts)
+    report = {
+        "scenario": name,
+        "agents_invoked": [{k: s[k] for k in ("agent", "depth", "models", "finished")} for s in subs],
+        "verified_runtime_models": sorted({m for s in subs for m in s["models"]}
+                                          | {m for r in results for m in runtime_models(r)}),
+        "task_graph": [{"id": t["id"], "title": t["title"], "agent": t["agent"], "state": t["state"],
+                        "depends_on": t["depends_on"], "files": t["files"], "attempts": len(t["attempts"]),
+                        "states": [h["to"] for h in t["history"]],
+                        "evidence": [(e["kind"], e.get("source"), e.get("exit_code"), e.get("reviewer"),
+                                      e.get("verified_runtime_model")) for e in t["evidence"]]} for t in tasks],
+        "files": files,
+        "gates": gates_out,
+        "tokens": {s["agent"] or "unknown": s["tokens"] for s in subs},
+        "duration_s": sum(r.get("_duration_s") or 0 for r in results),
+        "cost_usd": sum(float(r.get("total_cost_usd") or 0) for r in results),
+        "notes": notes or {},
+    }
+    record_run({"label": f"SCENARIO {name}", "scenario": report})
+    return report

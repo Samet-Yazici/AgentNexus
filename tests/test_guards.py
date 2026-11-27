@@ -79,17 +79,21 @@ def test_agents_json_matches_installed_files(capsys):
 
 @pytest.mark.parametrize("command", [
     "agentnexus task list --json",
-    "agentnexus task verify T-0001 -- python3 -m unittest -q",
+    "agentnexus task verify T-0001",                       # yalnız sabitlenmiş test komutu
+    "agentnexus task verify T-0001 --project-dir .",
+    "agentnexus task finding T-0001 --severity high --summary \"<b> is >= 3 # not a comment\"",
+    "agentnexus memory append progress --text 'done'",
+    "agentnexus orchestrator status --json",
     "git status --short",
+    "git status # trailing comment",
     "git -C /some/dir diff --stat 2>&1 | head -20",
     "git log --oneline -5 > /dev/null",
     "git branch --show-current",
     "ls -la && agentnexus task next --parallel --json",
     "cat .agentnexus/memory/decisions.md 2>/dev/null",
-    "cd /tmp && pwd",
 ])
-def test_orchestrator_allowed(command):
-    check_orchestrator_bash(command)
+def test_orchestrator_allowed(command, project):
+    check_orchestrator_bash(command, project, project)
 
 
 @pytest.mark.parametrize("command", [
@@ -99,10 +103,29 @@ def test_orchestrator_allowed(command):
     "sed -i s/a/b/ f", "$(rm x)", "ls `rm x`", "(rm x)", "ls |& rm x", "FOO=1 agentnexus task list",
     "ls 'unterminated", "npm install", "pytest -q", "mv a b", "cp a b", "rm a", "bash -c 'ls'", "sh x.sh",
     "ls < <(rm x)", "git stash",
+    # --- bağımsız güvenlik incelemesinin bulduğu atlatmalar (v0.2.1 regresyon testleri) ---
+    "echo x#; touch pwn1",                                  # shlex `#`i yorum sayıyordu, bash saymaz
+    "echo hi #\ntouch pwn2",
+    "echo $'\\''  ; touch pwn3 ; echo \\'",              # ANSI-C tırnak: shlex ve bash ayrışır
+    'echo $"x"; touch pwn4',
+    "cd /other && agentnexus task list",                    # başka projede komut
+    "agentnexus task verify T-0001 -- sh -c 'touch pwn5'",  # keyfî komut
+    "agentnexus task verify T-0001 -- python3 -m unittest -q",
+    "agentnexus init --project-dir ../side",                # yan proje açıp oradan verify
+    "agentnexus task list --project-dir /tmp/other-project",
+    "agentnexus task list --project-dir=../other",
+    "agentnexus status --claude-dir /somewhere",
+    "agentnexus install", "agentnexus uninstall", "agentnexus hook guard-write",
+    "agentnexus orchestrator use opus", "agentnexus orchestrator fallback", "agentnexus orchestrator restore",
+    "agentnexus task approve T-0001",                       # kullanıcı onayı
+    "agentnexus config test-command -- true",
+    "agentnexus metrics import-session --session-id abc",
+    "agentnexus models check --live",
+    "git diff --ext-diff", "git log --textconv",
 ])
-def test_orchestrator_denied(command):
+def test_orchestrator_denied(command, project):
     with pytest.raises(Denied):
-        check_orchestrator_bash(command)
+        check_orchestrator_bash(command, project, project)
 
 
 # --- 3. Yazan ajanlar: yıkıcı komut reddi ---------------------------------------
@@ -125,6 +148,11 @@ def test_writer_allowed(command):
     "sed -i s/running/completed/ .agentnexus/tasks.json", "rm .agentnexus/config.json",
     "python3 fix.py && cp out.json .agentnexus/tasks.json", "cp x .claude/settings.json",
     "echo x >> .claude/settings.local.json", "rm -rf .claude/agents",
+    # --- inceleme bulguları: kullanıcıya ait komutlar ve git iç yapısı ---
+    "agentnexus task approve T-0001", "script -q /dev/null agentnexus task approve T-0001",
+    "agentnexus config test-command -- true", "agentnexus orchestrator fallback", "agentnexus uninstall",
+    "echo '#!/bin/sh' > .git/hooks/pre-commit", "cp evil .GIT/config", "git config diff.external ./evil",
+    "git config core.hooksPath /tmp/h", "echo x > .AGENTNEXUS/tasks.json",
 ])
 def test_writer_denied(command):
     with pytest.raises(Denied):

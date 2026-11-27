@@ -1,6 +1,6 @@
 # nexus-dev
 
-Implement one task from the plan.
+Implement one task from the plan, driven from this session. (For anything larger, or for critical work, use `/nexus`: it hands the work to the orchestrator agent, whose approvals are verified.)
 
 ## Steps
 

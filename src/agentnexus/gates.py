@@ -45,12 +45,33 @@ def review_required(task, settings: dict) -> bool:
     return task.priority in settings["quality_gates"]["review_priorities"]
 
 
-def _latest(items: list[dict], kind: str, roles: frozenset[str] | None = None) -> dict | None:
-    matching = [e for e in items if e.get("kind") == kind and (roles is None or e.get("reviewer") in roles)]
-    return matching[-1] if matching else None
+def _current(task, kind: str, roles: frozenset[str] | None = None) -> list[dict]:
+    """Görevin GÜNCEL turuna ait kanıtlar (önceki turlarınki sayılmaz)."""
+    return [e for e in task.evidence
+            if e.get("kind") == kind and e.get("epoch", 0) == task.epoch
+            and (roles is None or e.get("reviewer") in roles)]
 
 
-_USER_ALTERNATIVE = "alternative: approve it yourself in a terminal with 'agentnexus task approve {id}'"
+def _stale_note(task, kind: str, roles: frozenset[str] | None = None) -> str:
+    older = [e for e in task.evidence if e.get("kind") == kind and e.get("epoch", 0) != task.epoch
+             and (roles is None or e.get("reviewer") in roles)]
+    if not older:
+        return ""
+    return (f" ({len(older)} earlier record(s) no longer count: they predate the last restart, correction "
+            "or change request)")
+
+
+def _fingerprint_problem(evidence: dict, fingerprint: str | None, what: str) -> str | None:
+    """Kanıt alındığındaki dosya içeriği ile şimdiki içerik aynı mı?"""
+    recorded = evidence.get("fingerprint")
+    if recorded and fingerprint and recorded != fingerprint:
+        return f"files in the task's scope changed after {what} ({evidence['id']}); run it again"
+    return None
+
+
+# Bu metni ajanlar da görür: onayın KULLANICIYA ait olduğunu ve ajanın onu çalıştırmaması gerektiğini söyler.
+_USER_ALTERNATIVE = ("otherwise only the USER can approve it, in their own terminal ('agentnexus task approve "
+                     "{id}'); agents must not run that command — report this to the user instead")
 
 
 def _user_confirmation(evidence: dict, gate: str) -> GateResult:
@@ -95,17 +116,26 @@ def approval_required(task, settings: dict) -> bool:
     return task.priority in settings["quality_gates"]["approval_priorities"]
 
 
-def evaluate(task, settings: dict) -> list[GateResult]:
-    results: list[GateResult] = []
+def evaluate(task, settings: dict, fingerprint: str | None = None) -> list[GateResult]:
+    """Kapıları değerlendirir.
 
-    # 1. Testler: en son test kanıtı AgentNexus'un koştuğu ve geçen bir çalıştırma
-    #    olmalı; son düzeltme denemesinden SONRA kaydedilmiş olmalı.
+    `fingerprint`: görevin dosya kapsamının şu anki içerik özeti (yoksa içerik
+    karşılaştırması yapılmaz ve kapı yalnız tur/zaman kurallarına dayanır).
+    """
+    results: list[GateResult] = []
+    last_attempt = task.attempts[-1]["at"] if task.attempts else ""
+
+    # 1. Testler: güncel turun, en son BAŞLAYAN test kanıtı AgentNexus'un koştuğu ve
+    #    geçen bir çalıştırma olmalı; son düzeltmeden sonra başlamış ve kapsamdaki
+    #    dosyalar o zamandan beri değişmemiş olmalı.
     if tests_required(task, settings):
-        latest = _latest(task.evidence, "test")
-        last_attempt = task.attempts[-1]["at"] if task.attempts else ""
+        runs = sorted(_current(task, "test"), key=lambda e: e.get("started_at", e["at"]))
+        latest = runs[-1] if runs else None
         required_cmd = settings["quality_gates"].get("test_command")
+        failed_cmds = [list(e.get("command", [])) for e in runs if e.get("exit_code") != 0]
         if latest is None:
-            results.append(GateResult("tests", FAIL, "no test run recorded (use 'agentnexus task verify')"))
+            results.append(GateResult("tests", FAIL, "no test run recorded for the current round (use "
+                                                     "'agentnexus task verify')" + _stale_note(task, "test")))
         elif latest.get("source") != "executed":
             results.append(GateResult("tests", FAIL, "latest test evidence was reported, not executed by AgentNexus"))
         elif latest.get("exit_code") != 0:
@@ -119,6 +149,16 @@ def evaluate(task, settings: dict) -> list[GateResult]:
                 "tests", FAIL,
                 f"latest run `{shlex.join(latest.get('command', []))}` is not the configured test command "
                 f"`{shlex.join(required_cmd)}`"))
+        elif not required_cmd and failed_cmds and list(latest.get("command", [])) != failed_cmds[-1]:
+            # Komut sabitlenmemişse: başarısız olan komutla aynı komut geçmeli; yoksa
+            # "pytest başarısız → `true` geçti" kapıyı açardı.
+            results.append(GateResult(
+                "tests", FAIL,
+                f"the passing run used `{shlex.join(latest.get('command', []))}` but the failing run used "
+                f"`{shlex.join(failed_cmds[-1])}`; run the same command (or pin quality_gates.test_command)"))
+        elif _fingerprint_problem(latest, fingerprint, "the last passing test run"):
+            results.append(GateResult("tests", FAIL, _fingerprint_problem(latest, fingerprint,
+                                                                          "the last passing test run")))
         else:
             note = "" if required_cmd else " (no quality_gates.test_command configured; command not checked)"
             results.append(GateResult("tests", PASS,
@@ -126,24 +166,39 @@ def evaluate(task, settings: dict) -> list[GateResult]:
     else:
         results.append(GateResult("tests", SKIP, "not required for this task"))
 
-    # 2. Bağımsız inceleme: önemli görevlerde uygulayıcıdan farklı bir ajanın
-    #    en son kararı "approve" olmalı.
+    # 2. Bağımsız inceleme: önemli görevlerde güncel turda uygulayıcıdan farklı bir
+    #    inceleyicinin onayı olmalı; herhangi bir inceleyicinin (hangi turda olursa
+    #    olsun) son sözü "changes-requested" ise o inceleyici onaylamadan geçilmez.
     if review_required(task, settings):
-        latest = _latest(task.evidence, "review", REVIEWER_ROLES)
-        last_attempt = task.attempts[-1]["at"] if task.attempts else ""
-        if latest is None:
+        current = _current(task, "review", REVIEWER_ROLES)
+        latest = current[-1] if current else None
+        last_word: dict[str, dict] = {}
+        for e in task.evidence:
+            if e.get("kind") == "review" and e.get("reviewer") in REVIEWER_ROLES:
+                last_word[e["reviewer"]] = e
+        objecting = sorted(r for r, e in last_word.items() if e.get("verdict") != "approve")
+        implementer = f"nexus-{task.agent}" if task.agent else None
+        if objecting:
+            results.append(GateResult("review", FAIL, "changes requested by " + ", ".join(objecting)
+                                      + "; each of them must approve the corrected work"))
+        elif latest is None:
             results.append(GateResult("review", FAIL,
                                       "significant change: independent review by "
-                                      f"{', '.join(sorted(REVIEWER_ROLES))} required"))
+                                      f"{', '.join(sorted(REVIEWER_ROLES))} required for the current round"
+                                      + _stale_note(task, "review", REVIEWER_ROLES)))
         elif latest.get("reviewer") == task.agent:
             results.append(GateResult("review", FAIL, "review was not independent (reviewer is the implementer)"))
         elif latest.get("reviewer") == "user" and latest.get("verification_source") != "interactive-tty":
             results.append(GateResult("review", FAIL, "user review was not confirmed interactively "
                                                       "(use 'agentnexus task approve')"))
+        elif implementer and latest.get("issuer_agent_type") == implementer:
+            # Transcript'e göre kaydı uygulayıcı ajanın kendisi yazmış.
+            results.append(GateResult("review", FAIL, f"the review record was written by the implementing agent "
+                                                      f"({implementer}), not by an independent reviewer"))
         elif last_attempt and latest["at"] <= last_attempt:
             results.append(GateResult("review", FAIL, "code was corrected after the last review"))
-        elif latest.get("verdict") != "approve":
-            results.append(GateResult("review", FAIL, f"latest review verdict: {latest.get('verdict')}"))
+        elif _fingerprint_problem(latest, fingerprint, "the last review"):
+            results.append(GateResult("review", FAIL, _fingerprint_problem(latest, fingerprint, "the last review")))
         else:
             results.append(GateResult("review", PASS, f"{latest['id']}: approved by {latest.get('reviewer')}"))
     else:
@@ -154,15 +209,19 @@ def evaluate(task, settings: dict) -> list[GateResult]:
     #    transcript'inden doğrulanmış ve Fable/Opus ailesindense sayılır;
     #    kullanıcı onayı yalnız etkileşimli terminalde verilmişse sayılır.
     if approval_required(task, settings):
-        latest = _latest(task.evidence, "review", APPROVER_ROLES)
-        last_attempt = task.attempts[-1]["at"] if task.attempts else ""
+        current = _current(task, "review", APPROVER_ROLES)
+        latest = current[-1] if current else None
         if latest is None:
             results.append(GateResult("approval", FAIL, "critical task: final approval by the orchestrator or the "
-                                                         "user required"))
+                                                         "user required for the current round"
+                                      + _stale_note(task, "review", APPROVER_ROLES)))
         elif latest.get("verdict") != "approve":
             results.append(GateResult("approval", FAIL, f"latest final-approval verdict: {latest.get('verdict')}"))
         elif last_attempt and latest["at"] <= last_attempt:
             results.append(GateResult("approval", FAIL, "code was corrected after the final approval"))
+        elif _fingerprint_problem(latest, fingerprint, "the final approval"):
+            results.append(GateResult("approval", FAIL, _fingerprint_problem(latest, fingerprint,
+                                                                             "the final approval")))
         elif latest.get("reviewer") == "user":
             results.append(_user_confirmation(latest, "approval"))
         else:

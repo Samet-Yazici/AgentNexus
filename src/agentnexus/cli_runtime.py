@@ -10,6 +10,7 @@ from pathlib import Path
 
 from agentnexus import metrics
 from agentnexus.detect import detect, find_project_root
+from agentnexus.fsutil import atomic_write_text, file_lock, safe_join
 from agentnexus.installer import PRESERVE, CONFLICT, apply_plan, plan_install
 from agentnexus.manifest import load_manifest
 from agentnexus.models import QUOTA_UNKNOWN, ProbeError, live_probe, static_check
@@ -405,13 +406,45 @@ def cmd_hook(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_KEEP_ALIVE_EVERY = 300  # saniye
+
+
+def _keep_alive(root: Path | None, session_id) -> None:
+    """Bir ajanın araç çağrısı canlılık kanıtıdır: o oturumun aktif görevlerinin
+    nabzını (en fazla 5 dakikada bir) tazeler. Böylece nabız atamayan (Bash'i
+    olmayan) ya da atmayı unutan ajanların görevi "kesintiye uğramış" görünmez.
+    En iyi çaba: hiçbir hata araç çağrısını etkilemez.
+    """
+    if root is None or not isinstance(session_id, str) or not session_id:
+        return
+    try:
+        from agentnexus.tasks import now_utc, parse_iso
+        store = TaskStore(root, lock_timeout=1.0)
+        now = now_utc()
+        due = [t.id for t in store.load().active()
+               if t.session == session_id
+               and (not t.heartbeat_at or (now - parse_iso(t.heartbeat_at)).total_seconds() > _KEEP_ALIVE_EVERY)]
+        if not due:
+            return
+        with store.transaction() as board:
+            for task_id in due:
+                task = board.tasks.get(task_id)
+                if task is not None and task.session == session_id:
+                    board._touch(task, now)
+    except Exception:  # noqa: BLE001
+        return
+
+
 def _hook_guard_bash(role: str) -> int:
     try:
         data = _read_hook_input()
         command = (data.get("tool_input") or {}).get("command")
         if not isinstance(command, str):
             return EXIT_OK
-        check_bash(role, command)
+        cwd = Path(data["cwd"]) if isinstance(data.get("cwd"), str) else None
+        root = find_project_root(cwd) if cwd is not None else None
+        _keep_alive(root, data.get("session_id"))
+        check_bash(role, command, cwd, root)
     except Denied as exc:
         print(f"AgentNexus guard ({role}): {exc}", file=sys.stderr)
         return EXIT_BLOCK
@@ -433,17 +466,28 @@ def _hook_guard_write() -> int:
         cwd = data.get("cwd")
         if not isinstance(file_path, str) or not isinstance(cwd, str):
             return EXIT_OK
-        root = find_project_root(Path(cwd))
+        # Proje kökü: oturumun cwd'sinden, bulunamazsa HEDEF dosyanın konumundan aranır
+        # (oturum proje kökünün üstünde bir dizinde açılmış olabilir).
+        raw_target = Path(file_path)
+        target_dir = (raw_target if raw_target.is_absolute() else Path(cwd) / raw_target).parent
+        root = find_project_root(Path(cwd)) or find_project_root(target_dir)
         scopes: list[str] | None = None
         if root is not None:
             try:
                 active = [t for t in TaskStore(root).load().active() if t.writes]
-                if active:
-                    scopes = sorted({s for t in active for s in t.write_scopes()})
+                # Hook girdisi hangi görev için çalışıldığını söylemez, ama oturumu söyler:
+                # başka bir terminalin (oturumun) görev kapsamı bu ajana yazma izni vermez.
+                # Oturuma ait görev bulunamazsa tüm aktif görevlerin birleşimine düşülür.
+                session_id = data.get("session_id")
+                mine = [t for t in active if session_id and t.session == session_id]
+                chosen = mine or active
+                if chosen:
+                    scopes = sorted({s for t in chosen for s in t.write_scopes()})
             except (TaskError, OSError, ValueError) as exc:
                 # Görev deposu okunamıyorsa kapsam zorlanamaz; durum dosyası ve
                 # proje dışı kuralları yine uygulanır.
                 print(f"agentnexus hook: task store unreadable ({exc}); scope not enforced", file=sys.stderr)
+        _keep_alive(root, data.get("session_id"))
         check_write(file_path, Path(cwd), root, scopes)
     except Denied as exc:
         print(f"AgentNexus guard (write): {exc}", file=sys.stderr)
@@ -526,3 +570,158 @@ def _stop_failure(data: dict, category: str) -> None:
         return
     metrics.record(root, "api_failure", category=category if category in _FAILURE_CATEGORIES else "unknown",
                    session=data.get("session_id"), agent=data.get("agent_type"), source="stop-failure-hook")
+
+
+# --- config / memory / review packet -------------------------------------------
+
+MEMORY_NOTES = {"progress": "progress.md", "decisions": "decisions.md", "test-results": "test-results.md"}
+MEMORY_LOCK_RELPATH = ".agentnexus/memory.lock"
+PACKET_DIR_RELPATH = ".agentnexus/reviews"
+MAX_DIFF_CHARS = 200_000
+
+
+def add_project_parsers(sub: argparse._SubParsersAction) -> None:
+    p_cfg = sub.add_parser("config", help="project settings (.agentnexus/config.json)")
+    csub = p_cfg.add_subparsers(dest="config_command", required=True)
+    p = csub.add_parser("show", help="print the effective settings")
+    p.add_argument("--project-dir", type=Path, default=None)
+    p.add_argument("--json", action="store_true")
+    p = csub.add_parser("test-command", help="pin (or clear) the only command 'task verify' may run: "
+                                             "config test-command -- pytest -q")
+    p.add_argument("--project-dir", type=Path, default=None)
+    p.add_argument("--clear", action="store_true")
+    p.set_defaults(cmd=[])
+
+    p_mem = sub.add_parser("memory", help="append a dated note to project memory (atomic, locked)")
+    msub = p_mem.add_subparsers(dest="memory_command", required=True)
+    p = msub.add_parser("append", help="append to progress, decisions or test-results")
+    p.add_argument("note", choices=sorted(MEMORY_NOTES))
+    p.add_argument("--text", required=True)
+    p.add_argument("--project-dir", type=Path, default=None)
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    from agentnexus.cli_tasks import resolve_project_dir
+    from agentnexus.memory import CONFIG_FILENAME, memory_root
+    from agentnexus.settings import load_settings, validate_settings
+
+    project = resolve_project_dir(args.project_dir)
+    path = memory_root(project) / CONFIG_FILENAME
+    if args.config_command == "show":
+        settings = load_settings(project)
+        if args.json:
+            print(json.dumps(settings, indent=2))
+        else:
+            for section, values in settings.items():
+                for key, value in values.items():
+                    print(f"{section}.{key} = {json.dumps(value)}")
+            if not settings["quality_gates"]["test_command"]:
+                print("note: no test command is pinned; the tests gate accepts any executed command. Pin one "
+                      "with: agentnexus config test-command -- <command>")
+        return EXIT_OK
+    if not path.is_file():
+        print(f"agentnexus: error: {path} not found (run 'agentnexus init')", file=sys.stderr)
+        return EXIT_ERROR
+    command = list(args.cmd)
+    if not args.clear and not command:
+        print("agentnexus: error: give the command after '--' (or use --clear)", file=sys.stderr)
+        return EXIT_ERROR
+    with file_lock(safe_join(project, MEMORY_LOCK_RELPATH)):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        gates_cfg = dict(raw.get("quality_gates") or {})
+        gates_cfg["test_command"] = None if args.clear else command
+        raw["quality_gates"] = gates_cfg
+        validate_settings(raw)  # geçersizse yazmadan hata ver
+        atomic_write_text(safe_join(project, f".agentnexus/{CONFIG_FILENAME}"), json.dumps(raw, indent=2) + "\n")
+    metrics.record(project, "config_changed", key="quality_gates.test_command",
+                   value=None if args.clear else command,
+                   session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
+    print("test command cleared" if args.clear else f"test command pinned: {' '.join(command)}")
+    return EXIT_OK
+
+
+def cmd_memory(args: argparse.Namespace) -> int:
+    """Bellek notuna tarihli bir giriş ekler: kilitli ve atomik (paralel ajanlar birbirini ezmez)."""
+    from datetime import datetime, timezone
+
+    from agentnexus.cli_tasks import resolve_project_dir
+
+    project = resolve_project_dir(args.project_dir)
+    text = args.text.strip()
+    if not text:
+        print("agentnexus: error: --text must not be empty", file=sys.stderr)
+        return EXIT_ERROR
+    relpath = f".agentnexus/memory/{MEMORY_NOTES[args.note]}"
+    target = safe_join(project, relpath)
+    if not target.parent.is_dir():
+        print(f"agentnexus: error: {target.parent} not found (run 'agentnexus init')", file=sys.stderr)
+        return EXIT_ERROR
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    with file_lock(safe_join(project, MEMORY_LOCK_RELPATH)):
+        existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        atomic_write_text(target, f"{existing}\n## {stamp}\n\n{text[:20000]}\n")
+    print(f"appended to {relpath}")
+    return EXIT_OK
+
+
+def write_review_packet(project: Path, task) -> Path:
+    """Salt-okunur inceleyiciler için inceleme paketi: değişen dosyalar, diff, test kanıtı.
+
+    İnceleyicilerin Bash'i yoktur; paket olmadan diff'in orkestratörün (Fable)
+    bağlamından geçmesi gerekirdi. Paket `.agentnexus/reviews/<ID>.md` dosyasına
+    yazılır; inceleyici onu Read ile okur.
+    """
+    import subprocess
+
+    from agentnexus.fingerprint import scope_fingerprint
+
+    scopes = task.write_scopes()
+    paths = [s or "." for s in scopes] or ["."]
+    lines = [f"# Review packet {task.id}", "",
+             f"- Title: {task.title}", f"- Agent: {task.agent or '-'}  Priority: {task.priority}  "
+             f"Round: {task.epoch}  State: {task.state}",
+             f"- Declared files: {', '.join(task.files) or '(none declared)'}",
+             f"- Scope fingerprint: {scope_fingerprint(project, scopes) or 'not available'}", ""]
+    if task.description:
+        lines += ["## Acceptance criteria", "", task.description, ""]
+    lines += ["## Test evidence (current round)", ""]
+    runs = [e for e in task.evidence if e.get("kind") == "test" and e.get("epoch", 0) == task.epoch]
+    for e in runs:
+        lines.append(f"- {e['id']}: `{' '.join(e.get('command', []))}` exit {e.get('exit_code')} "
+                     f"({e.get('duration_s')}s)" + (f"; failing: {', '.join(e['failing'][:20])}"
+                                                    if e.get("failing") else ""))
+    if not runs:
+        lines.append("- none recorded")
+    if runs and runs[-1].get("tail"):
+        lines += ["", "```", runs[-1]["tail"], "```"]
+    lines += ["", "## Open findings", ""]
+    lines += [f"- {f['id']} [{f['severity']}] {f['summary']}" for f in task.findings if f.get("status") == "open"] \
+        or ["- none"]
+
+    def git(*args: str) -> str | None:
+        # Harici diff sürücüsü, textconv ve fsmonitor devre dışı: git başka program çalıştırmasın.
+        try:
+            out = subprocess.run(["git", "--no-pager", "-c", "core.fsmonitor=false", *args, "--", *paths],
+                                 cwd=project, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                 timeout=60, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.stdout if out.returncode == 0 else None
+
+    status = git("status", "--porcelain", "--untracked-files=all")
+    if status is None:
+        lines += ["", "## Changes", "", "Not a git repository (or git unavailable): read the declared files "
+                                         "directly."]
+    else:
+        lines += ["", "## Changed files (git status)", "", "```", status.rstrip() or "(no changes)", "```"]
+        diff = git("diff", "--no-ext-diff", "--no-textconv", "HEAD") or git("diff", "--no-ext-diff",
+                                                                           "--no-textconv") or ""
+        if len(diff) > MAX_DIFF_CHARS:
+            diff = diff[:MAX_DIFF_CHARS] + "\n… diff truncated; read the files directly …\n"
+        lines += ["", "## Diff against HEAD (tracked files)", "", "```diff", diff.rstrip() or "(empty)", "```",
+                  "", "Untracked files are listed above with `??`; read them in full."]
+    target = safe_join(project, f"{PACKET_DIR_RELPATH}/{task.id}.md")
+    atomic_write_text(target, "\n".join(lines) + "\n")
+    return target

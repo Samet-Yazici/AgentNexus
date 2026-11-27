@@ -69,6 +69,10 @@ class GateError(TaskError):
         super().__init__(f"{task_id} cannot be completed: {failed}")
 
 
+class AttemptBudgetError(TaskError):
+    """Bütçesi tükenmiş görev yalnız kullanıcı onayıyla yeniden açılabilir."""
+
+
 class AttemptLimitError(TaskError):
     """Düzeltme denemesi sınırı aşıldı; görev `failed` yapıldı.
 
@@ -119,6 +123,11 @@ def normalize_scope(path: str) -> str:
         if _GLOB_CHARS & set(s):
             break
         kept.append(s)
+    if not kept and parts and "/".join(parts) not in ("*", "**", "**/*"):
+        # `*.md` ya da `**/*.py` bir dizine indirgenemez; "" (tüm proje) yapmak dar
+        # görünen bir kapsamı sessizce sınırsız yapardı.
+        raise TaskError(f"file scope {path!r} cannot be reduced to a directory; list files or directories, "
+                        "or use '.' for the whole project")
     return "/".join(kept)
 
 
@@ -145,6 +154,10 @@ class Task:
     requires_tests: bool | None = None
     session: str | None = None
     heartbeat_at: str | None = None
+    # Tur sayacı: her `start`, düzeltme denemesi ve "changes-requested" kararında
+    # artar. Kapılar yalnız GÜNCEL turun kanıtını sayar; böylece reopen/recover
+    # sonrası ya da düzeltmeden önceki testler ve onaylar yeniden kullanılamaz.
+    epoch: int = 0
     blocked_reason: str = ""
     auto_blocked: bool = False
     created_at: str = ""
@@ -161,7 +174,14 @@ class Task:
     def write_scopes(self) -> list[str]:
         if not self.writes:
             return []
-        return [normalize_scope(f) for f in self.files] or [""]
+        scopes = [normalize_scope(f) for f in self.files]
+        if scopes:
+            return scopes
+        if self.agent in MEMORY_ONLY_ROLES:
+            # Dosya bildirmeyen tasarım/belge görevi yalnız bellek notlarını yazar;
+            # tüm projeyi kilitleyip paralelliği durdurmaz.
+            return [f"{MEMORY_DIRNAME}/memory"]
+        return [""]
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -189,6 +209,14 @@ class Task:
         return task
 
 
+# Dosya bildirmediğinde yalnız `.agentnexus/memory` yazdığı varsayılan roller.
+MEMORY_ONLY_ROLES: frozenset[str] = frozenset({"architect", "documentation"})
+
+
+class OwnershipError(TaskError):
+    """Görev başka bir oturuma ait; bu oturum onun üzerinde işlem yapamaz."""
+
+
 _FIELD_TYPES = {
     "title": str, "description": str, "blocked_reason": str, "created_at": str, "updated_at": str,
     "depends_on": list, "files": list, "attempts": list, "evidence": list, "findings": list, "history": list,
@@ -206,6 +234,8 @@ def _check_types(task: Task) -> None:
         value = getattr(task, name)
         if value is not None and not isinstance(value, typ):
             raise TaskError(f"{task.id}: field {name!r} must be {typ.__name__} or null")
+    if isinstance(task.epoch, bool) or not isinstance(task.epoch, int) or task.epoch < 0:
+        raise TaskError(f"{task.id}: field 'epoch' must be a non-negative integer")
     for name in ("depends_on", "files"):
         if not all(isinstance(x, str) for x in getattr(task, name)):
             raise TaskError(f"{task.id}: {name!r} must be a list of strings")
@@ -504,13 +534,17 @@ class Board:
             raise ConflictError(f"{task_id} would modify files that running task(s) are changing: {ids}")
         task.session = session
         task.heartbeat_at = iso(now)
+        task.epoch += 1  # yeni tur: önceki turun testleri ve onayları artık sayılmaz
         self._log(task, RUNNING, "started", session, now)
         return task, True
 
-    def transition(self, task_id: str, to: str, *, note: str = "", session: str | None, now: datetime) -> Task:
+    def transition(self, task_id: str, to: str, *, note: str = "", session: str | None, now: datetime,
+                   force: bool = False) -> Task:
         task = self.get(task_id)
         if to not in STATES:
             raise TaskError(f"unknown state {to!r}")
+        if task.state in ACTIVE and not force:
+            self._check_owner(task, session)
         if to == COMPLETED:
             raise TaskError("use 'complete' to finish a task; it enforces the quality gates")
         if to == RUNNING and task.state == PENDING:
@@ -539,10 +573,29 @@ class Board:
         task = self.get(task_id)
         if task.state not in ACTIVE:
             raise TaskError(f"{task_id} is not active ({task.state})")
+        # Nabız sahipliği DEVRALMAZ: kurtarılıp başka oturumda başlatılmış bir görevi
+        # eski ("zombi") oturum nabız atarak geri alamamalı.
+        self._check_owner(task, session)
         task.heartbeat_at = iso(now)
-        if session is not None:
+        if task.session is None:
             task.session = session
         return task
+
+    def _check_owner(self, task: Task, session: str | None) -> None:
+        """Aktif görev üzerinde yalnız sahibi olan oturum işlem yapabilir.
+
+        Oturumsuz çağrı (kullanıcının kendi terminali) engellenmez. Aynı Claude Code
+        oturumundaki tüm ajanlar aynı oturum kimliğini paylaşır; CLI onları ayırt edemez.
+        """
+        if task.session and session and task.session != session:
+            raise OwnershipError(
+                f"{task.id} is owned by session {task.session}; this session ({session}) cannot change it. "
+                "If that session was interrupted, use 'agentnexus task recover'")
+
+    def _touch(self, task: Task, now: datetime) -> None:
+        """Her CLI yazımı canlılık kanıtıdır: nabzı tazele."""
+        if task.state in ACTIVE:
+            task.heartbeat_at = iso(now)
 
     def _require_open(self, task: Task) -> None:
         if task.state == COMPLETED:
@@ -551,7 +604,8 @@ class Board:
     def _next_sub_id(self, items: list[dict], prefix: str) -> str:
         return f"{prefix}-{len(items) + 1}"
 
-    def record_test(self, task_id: str, evidence: dict, *, max_attempts: int, now: datetime) -> Task:
+    def record_test(self, task_id: str, evidence: dict, *, max_attempts: int, now: datetime,
+                    session: str | None = None) -> Task:
         """Koşturulmuş test sonucunu kaydeder; düzeltme döngüsünü kodla sınırlar.
 
         Görev `running` ise `testing`e geçer. Başarısız bir koşu görevi `failed`
@@ -566,22 +620,24 @@ class Board:
         self._require_open(task)
         if task.state not in ACTIVE:
             raise TaskError(f"{task_id} must be running, testing or reviewing to record a test run")
+        # Koşu sırasında görev başka oturuma geçmiş olabilir: eski koşu yeni tura yazılmaz.
+        self._check_owner(task, session)
         entry = dict(evidence)
-        entry.update({"id": self._next_sub_id(task.evidence, "E"), "kind": "test", "at": iso(now)})
+        entry.update({"id": self._next_sub_id(task.evidence, "E"), "kind": "test", "at": iso(now),
+                      "epoch": task.epoch})
         entry.setdefault("started_at", entry["at"])
         task.evidence.append(entry)
         task.updated_at = iso(now)
+        self._touch(task, now)
         if task.state == RUNNING:
             self._log(task, TESTING, f"test run {entry['id']}", task.session, now)
         if entry.get("exit_code") != 0:
             last_attempt = task.attempts[-1]["at"] if task.attempts else ""
-            since = [e for e in task.evidence
-                     if e.get("kind") == "test" and e.get("started_at", e["at"]) > last_attempt]
-            failing_since = 0
-            for e in reversed(since):
-                if e.get("exit_code") == 0:
-                    break
-                failing_since += 1
+            # Son denemeden bu yana BAŞARISIZ koşu sayısı (araya giren geçen bir koşu
+                # — ör. başka bir komutla — sayacı sıfırlamaz).
+            failing_since = sum(1 for e in task.evidence
+                                if e.get("kind") == "test" and e.get("exit_code") != 0
+                                and e.get("started_at", e["at"]) > last_attempt)
             reason = ""
             if len(task.attempts) >= max_attempts and entry["started_at"] > last_attempt:
                 reason = f"tests still failing after {max_attempts} correction attempt(s)"
@@ -594,7 +650,7 @@ class Board:
 
     def record_review(self, task_id: str, *, reviewer: str, verdict: str, summary: str, now: datetime,
                       orchestrator_model: str | None = None, session: str | None = None,
-                      user_confirmed: bool = False) -> Task:
+                      user_confirmed: bool = False, fingerprint: str | None = None) -> Task:
         """Bir inceleme ya da onay kararı kaydeder.
 
         * `orchestrator`: yapılandırılmış model ve oturum kimliği saklanır; gerçek
@@ -605,6 +661,9 @@ class Board:
         """
         task = self.get(task_id)
         self._require_open(task)
+        if task.state not in ACTIVE:
+            # İş başlamadan (ya da durdurulmuşken) verilen karar hiçbir şeyi incelememiştir.
+            raise TaskError(f"{task_id} is {task.state}; a review can only be recorded while the task is active")
         if verdict not in ("approve", "changes-requested"):
             raise TaskError("verdict must be 'approve' or 'changes-requested'")
         reviewer = reviewer.removeprefix("nexus-")
@@ -618,6 +677,10 @@ class Board:
             "kind": "review",
             "task_id": task.id,
             "at": iso(now),
+            "epoch": task.epoch,
+            "session": session,
+            # Karar verilirken kapsamdaki dosyaların içerik özeti (CLI hesaplar).
+            "fingerprint": fingerprint,
             "source": "reported",
             "reviewer": reviewer,
             "verdict": verdict,
@@ -627,7 +690,6 @@ class Board:
             entry.update({
                 # YAPILANDIRILMIŞ model: ajan dosyasındaki değer; çalışma zamanı kanıtı değildir.
                 "configured_model": orchestrator_model,
-                "session": session,
                 # Transcript'ten doğrulanınca doldurulur; o zamana dek "doğrulanmamış".
                 "verified_runtime_model": None,
                 "issuer_agent_type": None,
@@ -639,8 +701,12 @@ class Board:
                           "verified_at": iso(now)})
         task.evidence.append(entry)
         task.updated_at = iso(now)
+        self._touch(task, now)
         if task.state == RUNNING:
             self._log(task, REVIEWING, f"review by {reviewer}", task.session, now)
+        if verdict == "changes-requested":
+            # Kod değişecek: önceki testler ve onaylar yeni tur için geçersiz.
+            task.epoch += 1
         return task
 
     def add_scope(self, task_id: str, paths: list[str], now: datetime) -> Task:
@@ -661,6 +727,7 @@ class Board:
                 raise ConflictError(f"{task_id}: the wider scope would overlap running task(s): "
                                     + ", ".join(c.id for c in clash))
         task.updated_at = iso(now)
+        self._touch(task, now)
         return task
 
     def add_finding(self, task_id: str, *, severity: str, summary: str, agent: str | None, now: datetime) -> dict:
@@ -681,6 +748,7 @@ class Board:
         }
         task.findings.append(finding)
         task.updated_at = iso(now)
+        self._touch(task, now)
         return finding
 
     def resolve_finding(self, task_id: str, finding_id: str, *, note: str, now: datetime) -> dict:
@@ -706,6 +774,7 @@ class Board:
             raise AttemptLimitError(f"{task_id} has already failed")
         if task.state not in ACTIVE:
             raise TaskError(f"{task_id} must be active to record a correction attempt")
+        self._check_owner(task, session)
         if len(task.attempts) >= max_attempts:
             self._log(task, FAILED, f"correction limit reached ({max_attempts})", session, now)
             self.refresh(now)
@@ -719,21 +788,29 @@ class Board:
             "agent": normalize_role(agent),
             "note": note.strip()[:2000],
         })
+        task.epoch += 1  # kod değişecek: önceki testler ve onaylar geçersiz
         task.heartbeat_at = iso(now)
         task.updated_at = iso(now)
         if task.state != RUNNING:
             self._log(task, RUNNING, f"correction attempt {len(task.attempts)}", session, now)
         return task
 
-    def complete(self, task_id: str, settings: dict, *, session: str | None, now: datetime) -> list[gates.GateResult]:
+    def complete(self, task_id: str, settings: dict, *, session: str | None, now: datetime,
+                 fingerprint: str | None = None) -> list[gates.GateResult]:
+        """Kalite kapıları geçerse görevi tamamlar.
+
+        `fingerprint`: görevin dosya kapsamının ŞU ANKİ içerik özeti (CLI hesaplar).
+        Kanıtlar kaydedilirken alınan özetle aynı değilse kanıt bayattır.
+        """
         task = self.get(task_id)
         if task.state == COMPLETED:
             raise TaskError(f"{task_id} is already completed")
         if task.state not in ACTIVE:
             raise TaskError(f"{task_id} is {task.state}; only running, reviewing or testing tasks can complete")
+        self._check_owner(task, session)
         if not self.deps_completed(task):
             raise TaskError(f"{task_id} has unfinished dependencies")
-        results = gates.evaluate(task, settings)
+        results = gates.evaluate(task, settings, fingerprint)
         if not gates.passed(results):
             raise GateError(task_id, results)
         task.session = None
@@ -750,14 +827,32 @@ class Board:
         self.refresh(now)
         return task
 
-    def reopen(self, task_id: str, *, reason: str, session: str | None, now: datetime) -> Task:
+    def reopen(self, task_id: str, *, reason: str, session: str | None, now: datetime,
+               max_attempts: int | None = None, user_confirmed: bool = False) -> Task:
+        """Tamamlanmış ya da başarısız görevi `pending`e alır (yeni tur `start`ta başlar).
+
+        Düzeltme bütçesini tüketmiş bir görev yalnız kullanıcının etkileşimli
+        onayıyla yeniden açılır ve bütçe o zaman sıfırlanır; aksi hâlde her
+        `reopen` sınırsız ek deneme anlamına gelirdi.
+        """
         task = self.get(task_id)
         if task.state not in (COMPLETED, FAILED):
             raise TaskError(f"{task_id} is {task.state}; only completed or failed tasks can be reopened")
         if not reason.strip():
             raise TaskError("a reason is required to reopen a task")
+        note = f"reopened: {reason.strip()}"
+        if task.state == FAILED and max_attempts is not None and len(task.attempts) >= max_attempts:
+            if not user_confirmed:
+                raise AttemptBudgetError(
+                    f"{task_id} used its whole correction budget ({len(task.attempts)}/{max_attempts}). "
+                    f"Reopening it grants a new budget and must be decided by the user: run 'agentnexus task "
+                    f"reopen {task_id} --reason …' in your own terminal")
+            note += f" (by the user; correction budget reset after {len(task.attempts)} attempt(s))"
+            task.history.append({"at": iso(now), "from": task.state, "to": task.state, "session": session,
+                                 "note": f"previous attempts archived: {json.dumps(task.attempts)[:1500]}"})
+            task.attempts = []
         task.session = None
-        self._log(task, PENDING, f"reopened: {reason.strip()}", session, now)
+        self._log(task, PENDING, note, session, now)
         self.refresh(now)
         return task
 
