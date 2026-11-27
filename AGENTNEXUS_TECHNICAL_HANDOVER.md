@@ -5,18 +5,18 @@ checked against the source tree at the time of writing (2026-11-27), not copied
 from earlier summaries. Where something was *not* executed or *not* verified,
 it says so.
 
-- Version: **0.2.1** (unreleased, local only — nothing has been pushed or published). Local commits since v0.2.0 (`b0e1937`); newest first:
-  - `f336ed7` Depo hazırlığı: kişisel yol kaldırıldı, sahte anahtar örnekleri parçalardan birleştiriliyor, .DS_Store yok sayılıyor
-  - `f6f40c3` v0.2.1 son doğrulama: belgeler ve devir raporu gerçek sonuçlarla güncellendi
-  - `3ace38b` Canlı doğrulamada bulunan kusur: koruyucu izi ardışık görevde bayat kalıyordu (30 sn → 1 sn) + regresyon testi
-  - `934fd8f` Doğrulama: tamamlanmış görevde zorlama kapısı oturumu, CI duman adımları (yeni komutlar ve koruyucu çıkış kodl
-  - `1165d05` nexus skill açıklaması: boş dizinde yeni proje isteğini açıkça kapsa (canlı ölçüm: tetiklenmedi)
-  - `ca1a4ca` v0.2.1 doğrulama: kapalı-başarısız zorlama kapısı, onay parolası, sandbox önerisi
-  - `67cc5b3` v0.2.1: belgeler, teknik devir raporu, doctor test-komutu uyarısı
-  - `00de6f1` v0.2.1: bağımsız güvenlik ve mimari incelemelerinin doğrulanan bulgularını düzelt
-  - `9837a95` v0.2.1: doctor denetimleri (CLI PATH, Claude Code sürümü, yükseltme, hook kapsamı) ve test yalıtımı düzeltmesi
-  - `bf5391b` v0.2.1: ajan şablonları, kurulum kurtarma, gözlemlenebilirlik ve platform sertleştirmesi
-  - `8e51ce7` v0.2.1: onay doğrulama ve ajan izin sertleştirmesi (çekirdek)
+- Version: **0.2.1** (unreleased, local only — nothing has been pushed or published). Local commits since v0.2.0 (`4f56fa1`); newest first:
+  - `92ff747` Depo hazırlığı: kişisel yol kaldırıldı, sahte anahtar örnekleri parçalardan birleştiriliyor, .DS_Store yok sayılıyor
+  - `9f82f2e` v0.2.1 son doğrulama: belgeler ve devir raporu gerçek sonuçlarla güncellendi
+  - `b374d1e` Canlı doğrulamada bulunan kusur: koruyucu izi ardışık görevde bayat kalıyordu (30 sn → 1 sn) + regresyon testi
+  - `fb6d745` Doğrulama: tamamlanmış görevde zorlama kapısı oturumu, CI duman adımları (yeni komutlar ve koruyucu çıkış kodl
+  - `ed92fd5` nexus skill açıklaması: boş dizinde yeni proje isteğini açıkça kapsa (canlı ölçüm: tetiklenmedi)
+  - `f31c6cc` v0.2.1 doğrulama: kapalı-başarısız zorlama kapısı, onay parolası, sandbox önerisi
+  - `6cea6c7` v0.2.1: belgeler, teknik devir raporu, doctor test-komutu uyarısı
+  - `efa08e0` v0.2.1: bağımsız güvenlik ve mimari incelemelerinin doğrulanan bulgularını düzelt
+  - `ba6a726` v0.2.1: doctor denetimleri (CLI PATH, Claude Code sürümü, yükseltme, hook kapsamı) ve test yalıtımı düzeltmesi
+  - `c07ca79` v0.2.1: ajan şablonları, kurulum kurtarma, gözlemlenebilirlik ve platform sertleştirmesi
+  - `6d050d7` v0.2.1: onay doğrulama ve ajan izin sertleştirmesi (çekirdek)
 - Language/runtime: Python ≥ 3.10, standard library only, about 6,500 lines in `src/agentnexus/`
 - Deployed on the development machine: CLI via `uv tool install` (`~/.local/bin/agentnexus`), agents and skills in the user scope (`~/.claude`)
 - Only provider: **Claude Code** (verified against 2.1.332). Codex / Gemini CLI are placeholders that raise "not implemented".
@@ -530,8 +530,8 @@ been created or pushed; this needs the owner's explicit approval.
 | Finding | State |
 |---|---|
 | Real secrets in tracked files or history | none found |
-| Fake secret fixtures (test data shaped like keys) | neutralised at HEAD (assembled at run time); the literal strings remain in the history at `bf5391b` and may trigger secret scanners |
-| Personal file-system path | removed at HEAD; one historical commit (`f6f40c3`) still contains the session scratch path with the user name |
+| Fake secret fixtures (test data shaped like keys) | neutralised at HEAD (assembled at run time); the literal strings remain in the history at `c07ca79` and may trigger secret scanners |
+| Personal file-system path | removed at HEAD; one historical commit (`9f82f2e`) still contains the session scratch path with the user name |
 | Commit author e-mail | every commit carries the owner's personal address — visible to anyone with repository access; rewriting history is the owner's decision |
 | Ignored and absent from the repository | `validation-evidence/`, `dist/`, `.venv/`, caches, `.DS_Store` |
 | Untracked | `uv.lock` (left as is) |
