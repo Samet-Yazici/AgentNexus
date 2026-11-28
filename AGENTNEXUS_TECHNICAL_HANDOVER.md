@@ -518,7 +518,7 @@ all protections are advisory there.
 | Check | Result |
 |---|---|
 | Remote references | only `refs/heads/main`; the local recovery reference was not pushed |
-| Visibility | created private (11:43 UTC) and private at the 14:05 UTC audit on 2026-11-27; **observed public at 15:38 UTC**. No command of this work changed it (session and test records were searched); the last push (run 11) therefore went to a public repository. Whether it stays public is the owner's decision — nothing further is pushed until then |
+| Visibility | created private (11:43 UTC) and private at the 14:05 UTC audit on 2026-11-27; **observed public at 15:38 UTC**. No command of this work changed it (session and test records were searched); the push of run 11 therefore went to a public repository. The owner set it back to **private on 2026-11-28 (06:44 UTC)**; no stars, forks, releases or tags existed while it was public |
 | Commit identities on `main` | one: the owner's GitHub noreply address (author and committer of every commit) |
 | Full history scanned for personal paths, private addresses, hosts and key-shaped strings | no match (the only hit is the redaction pattern in `verify.py`) |
 | Tracked files | 97; none above 200 KB; no evidence, lock or build files |
