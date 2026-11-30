@@ -377,8 +377,9 @@ def cmd_models(args: argparse.Namespace) -> int:
 MEMORY_NOTES = {"progress": "progress.md", "decisions": "decisions.md", "test-results": "test-results.md"}
 # `config set` ile değiştirilebilen ayarlar (kullanıcının kararı; ajanlar bu komutu çalıştıramaz).
 SETTABLE = ("integration.apply", "workspace.mode", "workspace.cleanup", "learning.enabled",
-            "learning.auto_activate", "learning.packet_budget_tokens", "learning.max_rules_per_packet")
-_BOOL_SETTINGS = ("learning.enabled", "learning.auto_activate")
+            "learning.auto_activate", "learning.auto_activate_agent_text", "learning.packet_budget_tokens",
+            "learning.max_rules_per_packet")
+_BOOL_SETTINGS = ("learning.enabled", "learning.auto_activate", "learning.auto_activate_agent_text")
 _INT_SETTINGS = ("learning.packet_budget_tokens", "learning.max_rules_per_packet")
 PACKET_DIR_RELPATH = ".agentnexus/reviews"
 MAX_DIFF_CHARS = 200_000

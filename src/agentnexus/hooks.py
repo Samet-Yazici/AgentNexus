@@ -322,6 +322,12 @@ def _hook_guard_bash(role: str) -> int:
         mark_guard(root, data.get("session_id"), f"bash-{role}", data.get("agent_type"), data.get("effort"))
         if role == "session":
             _L.check_bash(role, command, cwd, root)
+            if not data.get("agent_id") and "learn" in command and "note" in command:
+                # Kullanıcı düzeltmesini yalnız ANA oturum kaydedebilir. Alt ajanların hook girdisinde
+                # `agent_id` bulunur; bulunmuyorsa çağrı ana oturumdandır ve CLI'ye bu imle bildirilir.
+                from agentnexus.guards import _agentnexus_calls
+                if any("learn" in args and "note" in args[args.index("learn"):] for args in _agentnexus_calls(command)):
+                    _hook_json({**tool_input, "command": f"export AGENTNEXUS_MAIN_SESSION=1; {command}"})
             return EXIT_OK
         if role == "orchestrator":
             _L.check_bash(role, command, cwd, root)

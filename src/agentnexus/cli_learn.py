@@ -73,9 +73,9 @@ def _line(rule: dict) -> str:
 
 
 def _show(rule: dict, detail: bool, history: list[dict]) -> str:
+    from agentnexus.learning import needs_approval
     out = [f"{rule['id']} — {rule['status']}" + (" (needs your approval: 'agentnexus learn approve "
-                                               f"{rule['id']}')" if rule["status"] == "verified"
-                                               and rule.get("risk") == "high" and not rule.get("stale") else ""),
+                                               f"{rule['id']}')" if needs_approval(rule) else ""),
            f"  text:        {rule['text']}",
            f"  kind/source: {rule['kind']} / {rule['source']}",
            f"  scope:       {', '.join(rule['scope']['files']) or 'whole project'}"
@@ -123,7 +123,9 @@ def cmd_learn(args: argparse.Namespace) -> int:  # noqa: C901
     try:
         settings = load_settings(project)
         store = learning.LearningStore(project, settings)
-        if cmd in USER_COMMANDS and not _is_interactive():
+        user_only = cmd in USER_COMMANDS or (cmd == "export" and args.out is not None) \
+            or (cmd == "doctor" and args.repair)
+        if user_only and not _is_interactive():
             print(f"agentnexus: 'learn {cmd}' records YOUR decision about what this project has learned and must "
                   "be run by you in a terminal application outside Claude (not from inside a Claude Code session, "
                   "a script or a pipe). In Claude Desktop the built-in terminal panel runs inside Claude and is "
@@ -196,6 +198,9 @@ def cmd_learn(args: argparse.Namespace) -> int:  # noqa: C901
             if args.out is None:
                 sys.stdout.write(text)
             else:
+                if Path(args.out).exists():
+                    raise learning.LearningError(f"{args.out} already exists; choose a new file name (nothing is "
+                                                 "overwritten)")
                 atomic_write_text(args.out, text)
                 print(f"exported to {args.out} (nothing was sent anywhere)")
             return EXIT_OK
@@ -225,17 +230,33 @@ def cmd_learn(args: argparse.Namespace) -> int:  # noqa: C901
             if not learning.enabled(settings):
                 print("learning is disabled in this project (config learning.enabled); nothing recorded")
                 return EXIT_OK
+            import os
             who = state.actor()
-            if args.source == "user" and who.get("agent_id"):
-                print("agentnexus: only the main session, which talks to the user, may record a user correction; "
-                      "a subagent records its own lesson without '--source user'", file=sys.stderr)
-                return EXIT_ERROR
             task_id = commit = None
-            if args.task:
-                from agentnexus.tasks import TaskStore
+            if args.source == "user":
+                # Olumlu kanıt gerekir: ana oturumun koruyucu hook'u bu çağrıyı imler (alt ajanlarınkini değil).
+                if who.get("agent_id") or os.environ.get("AGENTNEXUS_MAIN_SESSION") != "1":
+                    print("agentnexus: a user correction can only be recorded by the main Claude session through "
+                          "an AgentNexus skill (its guard hook marks that call); a subagent records its own "
+                          "lesson with 'learn note --task <ID>'. In your own terminal use 'agentnexus learn add "
+                          "--text …' instead.", file=sys.stderr)
+                    return EXIT_ERROR
+                files = args.files
+            else:
+                # Ajan notu: çalışmakta olan bir göreve aittir ve yalnız o görevin dosyalarını kapsar.
+                from agentnexus.tasks import ACTIVE, TaskStore
+                if not args.task:
+                    raise learning.LearningError("an agent note needs --task <ID> (the task it was learned in)")
                 task = TaskStore(project).load().get(args.task)
-                task_id = task.id
-            files = args.files or (list(task.files) if args.task else [])
+                if task.state not in ACTIVE:
+                    raise learning.LearningError(f"{task.id} is {task.state}; a note is recorded while its task "
+                                                 "is being worked on")
+                task_id, files = task.id, list(task.files)
+                noted = sum(1 for r in store.load().rules.values() if any(
+                    e.get("kind") == "agent-note" and e.get("task") == task.id for e in r["evidence"]))
+                if noted >= learning.MAX_NOTES_PER_TASK:
+                    raise learning.LearningError(f"{task.id} already has {noted} notes; a task records at most "
+                                                 f"{learning.MAX_NOTES_PER_TASK}")
             kind = "user-correction" if args.source == "user" else "agent-note"
             with store.transaction() as book:
                 result = book.propose(
@@ -246,6 +267,13 @@ def cmd_learn(args: argparse.Namespace) -> int:  # noqa: C901
             return _report_proposal(result)
         # --- kullanıcının kendi kararları (yukarıda etkileşimli terminal denetlendi) ---
         if cmd == "add":
+            shown = learning.clean_text(args.text)
+            answer = input(f"Add this rule for {state.canonical_root(project)}?\n  {shown}\n  scope: "
+                           f"{', '.join(args.files) or 'whole project'}\nType 'add' to activate it, anything else "
+                           "cancels: ")
+            if answer.strip().lower() != "add":
+                print("cancelled; nothing changed")
+                return EXIT_ERROR
             with store.transaction() as book:
                 result = book.propose(text=args.text, kind=args.kind, source="user", files=args.files,
                                       roles=[r.removeprefix("nexus-") for r in args.role],
@@ -292,9 +320,8 @@ def _report_proposal(result: dict) -> int:
     rule = result.get("rule")
     if result["result"] == "recorded":
         print(f"recorded {rule['id']}: {rule['status']}, confidence {rule['confidence']}"
-              + (", high risk — the user activates it with 'agentnexus learn approve "
-                 f"{rule['id']}' in their own terminal" if rule["status"] == "verified" and rule["risk"] == "high"
-                 else "") + (f", contradicts {', '.join(rule['conflicts_with'])}" if rule["conflicts_with"] else ""))
+              + (" — the user decides whether later tasks receive it ('agentnexus learn approve "
+                 f"{rule['id']}' in their own terminal)" if rule["status"] == "verified" else "") + (f", contradicts {', '.join(rule['conflicts_with'])}" if rule["conflicts_with"] else ""))
         return EXIT_OK
     if result["result"] == "merged":
         print(f"already known as {rule['id']} ({rule['status']}, confidence {rule['confidence']}); evidence added")

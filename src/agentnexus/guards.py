@@ -79,12 +79,13 @@ _USER_ONLY_CLI = re.compile(r"\bagentnexus(?:\.exe)?\b.*\b(?:task\s+approve|appr
                             r"learn\s+(?:approve|reject|disable|rollback|add|export)|"
                             r"learn\s+note\b.*--source[=\s]+['\"]?user)")
 # Ajan kimliği hook girdisinden gelir; bir ajanın bu değişkenleri kendisi vermesi kimlik taklididir.
-_IDENTITY_ENV = re.compile(r"AGENTNEXUS_(?:AGENT_ID|AGENT_TYPE|SESSION|STATE|STATE_DIR|USER_DIR)\b")
+_IDENTITY_ENV = re.compile(r"AGENTNEXUS_(?:AGENT_ID|AGENT_TYPE|SESSION|STATE|STATE_DIR|USER_DIR|MAIN_SESSION)\b")
 _BRANCH_SWITCH = re.compile(r"^git\s+(?:-C\s+\S+\s+)?(?:switch\b|worktree\b|checkout\s+(?!--)(?:-[bB]\s+)?[A-Za-z0-9_./-]+\s*$)")
 _GIT_INTERNALS = re.compile(r"(?:^|[\s/\\'\"=])\.git[/\\](?:hooks|config|info)\b", re.I)
 _PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python[0-9.]*)\b")
 _STATE_PATH = re.compile(r"\.agentnexus[/\\](?:projects[/\\][^/\\\s]+[/\\])?(?:tasks\.json|tasks\.lock|"
-                         r"config\.json|metrics\.jsonl|journal[^/\\\s]*\.jsonl|guard-state\.json|approval\.json)",
+                         r"config\.json|metrics\.jsonl|journal[^/\\\s]*\.jsonl|guard-state\.json|approval\.json|"
+                         r"learning[/\\])",
                          re.I)
 _CLAUDE_CONFIG_PATH = re.compile(r"(?:^|[\s/\\'\"=])\.claude[/\\](?:settings[^\s/\\]*\.json|agents|skills|commands|hooks)", re.I)
 
@@ -201,10 +202,8 @@ def _check_orchestrator_agentnexus(words: list[str], cwd: Path | None, project_r
     if top == "integrate" and "--apply" in args:
         raise Denied("'agentnexus integrate --apply' updates the USER's branch and is the user's decision; report "
                      "that integrated work is waiting instead")
-    if top == "learn" and (("--source" in args and args[args.index("--source") + 1:][:1] == ["user"])
-                           or "--source=user" in args or "--repair" in args):
-        raise Denied("only the main session records a USER correction, and repairing the learning store is the "
-                     "user's decision; record your own lesson with 'agentnexus learn note --task <ID> --text …'")
+    if top == "learn":
+        _check_learn_args(args, "orchestrator")
     if top == "models" and "--live" in args:
         raise Denied("live model probes spend the user's quota; ask the user to run them")
 
@@ -235,7 +234,87 @@ def check_orchestrator_bash(command: str, cwd: Path | None = None, project_root:
                      "read-only commands. Delegate this work to a specialist agent.")
 
 
-def check_writer_bash(command: str, in_workspace: bool = False) -> None:
+# `learn` alt komutları: kim neyi çalıştırabilir. Karar komutları her zaman kullanıcınındır.
+_LEARN_USER_ONLY = frozenset({"approve", "reject", "disable", "rollback", "add"})
+_LEARN_AGENT_DENIED = _LEARN_USER_ONLY | {"export"}
+
+
+def _agentnexus_calls(command: str) -> list[list[str]]:
+    """Komuttaki her `agentnexus …` çağrısının argümanları (kabuk tırnakları çözülmüş hâliyle).
+
+    Düz metin kalıpları tırnaklarla (`'learn' "approve"`, `u''ser`) atlatılabilir; burada komut
+    kabuğun yapacağı gibi sözcüklere ayrılır. Ayrıştırılamayan bir komutta `agentnexus` geçiyorsa
+    çağrı denetlenemez sayılır ve reddedilir.
+    """
+    if "agentnexus" not in command:
+        return []
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        words = list(lexer)
+    except ValueError as exc:
+        raise Denied(f"this agentnexus command cannot be checked ({exc}); write it without unusual quoting") from exc
+    calls: list[list[str]] = []
+    segment: list[str] = []
+    for word in words + [";"]:
+        if word and set(word) <= set("&|;()<>"):
+            while segment and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", segment[0]):
+                segment.pop(0)
+            if segment:
+                name = Path(segment[0]).name.lower()
+                if name in ("agentnexus", "agentnexus.exe"):
+                    calls.append(segment[1:])
+                elif "agentnexus" in segment[1:4] and name.startswith(("python", "py", "uv", "pipx")):
+                    calls.append(segment[segment.index("agentnexus") + 1:])
+            segment = []
+        else:
+            segment.append(word)
+    return calls
+
+
+def _check_learn_args(args: list[str], role: str) -> None:
+    """`agentnexus learn …`: kullanıcının kararları ve kullanıcı düzeltmesi ajanlarca verilemez."""
+    if "learn" not in args:
+        return
+    rest = args[args.index("learn") + 1:]
+    sub = next((a for a in rest if not a.startswith("-")), "")
+    if any(ch in sub for ch in "$`") or not sub:
+        raise Denied("write the 'agentnexus learn' subcommand literally")
+    denied = _LEARN_USER_ONLY if role == "session" else _LEARN_AGENT_DENIED
+    if sub in denied or (sub == "doctor" and "--repair" in rest) \
+            or (sub == "export" and any(a == "--out" or a.startswith("--out=") for a in rest)):
+        raise Denied(f"'agentnexus learn {sub}' is the USER's decision about what this project has learned; it "
+                     "must be run by the user in a terminal outside Claude")
+    if sub == "note" and role != "session":
+        for i, arg in enumerate(rest):
+            name, eq, inline = arg.partition("=")
+            is_source = len(name) > 3 and "--source".startswith(name)     # kısaltılmış yazım da sayılır
+            value = inline if (is_source and eq) else (
+                rest[i + 1] if is_source and i + 1 < len(rest) else ("" if is_source else None))
+            if value is not None and value != "agent":
+                raise Denied("only the main session, which talks to the user, records a USER correction; record "
+                             "your own lesson with 'agentnexus learn note --task <ID> --text …'")
+
+
+def _check_same_project(args: list[str], cwd: Path | None, project_root: Path | None) -> None:
+    """Yazan ajan başka bir projenin durumuna `--project-dir` ile erişemez."""
+    for i, arg in enumerate(args):
+        target = args[i + 1] if arg == "--project-dir" and i + 1 < len(args) else (
+            arg.split("=", 1)[1] if arg.startswith("--project-dir=") else None)
+        if target is None:
+            continue
+        if cwd is None or project_root is None:
+            return
+        if any(ch in target for ch in "$`~"):
+            raise Denied("--project-dir must be written literally")
+        resolved = (Path(target) if Path(target).is_absolute() else Path(cwd) / target).resolve()
+        root = Path(project_root).resolve()
+        if resolved != root and root not in resolved.parents:
+            raise Denied(f"--project-dir must be this project ({root}); an agent works in one project only")
+
+
+def check_writer_bash(command: str, in_workspace: bool = False, cwd: Path | None = None,
+                      project_root: Path | None = None) -> None:
     """Yazan ajanlar: bilinen yıkıcı / yayımlayan komutlar ve durum dosyası kurcalama reddedilir.
 
     `in_workspace`: ajan bir görev worktree'sinde çalışıyorsa dal değiştirmek ve
@@ -251,6 +330,9 @@ def check_writer_bash(command: str, in_workspace: bool = False) -> None:
     if _IDENTITY_ENV.search(flat):
         raise Denied("AGENTNEXUS_* identity and state variables are set by AgentNexus; agents must not set or "
                      "override them")
+    for args in _agentnexus_calls(command):
+        _check_learn_args(args, "writer")
+        _check_same_project(args, cwd, project_root)
     pieces = re.split(r"\s*(?:&&|\|\||;|\|)\s*", flat)
     for piece in pieces:
         piece = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+", "", piece.strip())
@@ -291,6 +373,8 @@ def check_session_bash(command: str) -> None:
                      "must be run by the user in their own terminal, outside Claude Code")
     if _IDENTITY_ENV.search(flat):
         raise Denied("AGENTNEXUS_* identity and state variables are set by AgentNexus; do not set or override them")
+    for args in _agentnexus_calls(command):
+        _check_learn_args(args, "session")
     for piece in re.split(r"\s*(?:&&|\|\||;|\|)\s*", flat):
         first = piece.strip().split(" ", 1)[0] if piece.strip() else ""
         reads_only = (first in _READ_COMMANDS or first == "agentnexus") and ">" not in piece
@@ -306,7 +390,7 @@ def check_bash(role: str, command: str, cwd: Path | None = None, project_root: P
     elif role == "session":
         check_session_bash(command)
     else:
-        check_writer_bash(command, in_workspace)
+        check_writer_bash(command, in_workspace, cwd, project_root)
 
 
 def _inside(path: Path, root: Path) -> bool:

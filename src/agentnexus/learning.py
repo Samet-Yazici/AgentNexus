@@ -18,9 +18,11 @@ Tasarım sınırları:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -45,11 +47,11 @@ SOURCES = ("test", "review", "security", "user", "agent")
 WEIGHTS: dict[str, int] = {
     "user-terminal": 60,            # kullanıcı kendi terminalinde ekledi ya da onayladı
     "user-correction": 55,          # ana oturumun kaydettiği kullanıcı düzeltmesi
-    "security-finding-fixed": 50,   # güvenlik bulgusu, kapılardan geçmiş bir düzeltme göreviyle kapandı
-    "review-finding-fixed": 45,     # inceleme bulgusu, kapılardan geçmiş bir düzeltme göreviyle kapandı
-    "red-green": 25,                # aynı görevde önce başarısız, sonra geçen kayıtlı koşu
-    "recurrence": 15,               # aynı başarısızlık imzası BAŞKA bir görevde yeniden görüldü
-    "agent-note": 15,               # uzman ajanın notu (iddia; tek başına kanıt değildir)
+    "security-finding-fixed": 55,   # güvenlik bulgusu, kapılardan geçmiş bir düzeltme göreviyle kapandı
+    "review-finding-fixed": 50,     # inceleme bulgusu, kapılardan geçmiş bir düzeltme göreviyle kapandı
+    "red-green": 30,                # aynı görevde önce başarısız, sonra geçen kayıtlı koşu
+    "recurrence": 20,               # aynı başarısızlık imzası BAŞKA bir görevde yeniden görüldü
+    "agent-note": 20,               # uzman ajanın notu (iddia; tek başına kanıt değildir)
     "task-verified": 10,            # notun ait olduğu görev kapılardan geçerek tamamlandı
 }
 LABELS = {
@@ -66,13 +68,22 @@ LABELS = {
 STRONG = frozenset({"user-terminal", "user-correction", "security-finding-fixed", "review-finding-fixed",
                     "red-green", "recurrence"})
 USER_KINDS = frozenset({"user-terminal", "user-correction"})
+# Metni bir modelin serbestçe yazdığı kaynaklar. Kanıtı ne kadar güçlü olursa olsun bu kurallar
+# kullanıcı onaylamadan ajanlara AKTARILMAZ: aksi hâlde bir ajanın yazdığı cümle, sonraki
+# oturumlardaki ajanlara giden kalıcı bir talimat kanalı olurdu.
+FREE_TEXT_SOURCES = frozenset({"agent", "review", "security"})
+STALE_DEPS = "the project's dependencies changed since it was learned"
+STALE_GONE = "the files it was learned from no longer exist"
+MAX_NOTES_PER_TASK = 3
+MAX_FILE_PART = 160
 BONUS_TEST, BONUS_COMMIT, APPLIED_OK, APPLIED_MAX = 5, 5, 5, 3
 PENALTY_STALE, PENALTY_CONFLICT, PENALTY_RECURRED = -20, -30, -10
 VERIFY_AT = 50
 MAX_TEXT = 400
 PACKET_TEXT = 240
 
-DEFAULTS = {"enabled": True, "auto_activate": True, "packet_budget_tokens": 300, "max_rules_per_packet": 6}
+DEFAULTS = {"enabled": True, "auto_activate": True, "auto_activate_agent_text": False,
+            "packet_budget_tokens": 300, "max_rules_per_packet": 6}
 
 _DEP_FILES = ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "requirements-dev.txt", "Pipfile.lock",
               "poetry.lock", "uv.lock", "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
@@ -81,35 +92,59 @@ _DEP_FILES = ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "re
 
 _WORD = re.compile(r"[^\W_]+(?:[._/-][^\W_]+)*", re.U)
 _STOP = frozenset(
-    "a an the to of in on for and or is are be it this that these those with as at by from use uses using used "
+    "a an the to of in on for and or is are be it this that these those as at by from use uses using used "
     "should must always when if then into than so we you your our project code file files do does make sure "
     "ve ile bir bu şu için de da her zaman daima kullan kullanın olmalı".split())
-_NEG = frozenset("not never no avoid without cannot dont asla yapma kullanma değil olmaz hiçbir".split())
+_NEG = frozenset("not never no avoid cannot dont asla yapma kullanma değil olmaz hiçbir".split())
 
 # Aday metni: talimat geçersiz kılma / kapı zayıflatma / dış içerik / yıkıcı eylem → zararlı.
-_NEGATED_BEFORE = re.compile(r"(?i)(?:\bnot|\bnever|n't|\bno|\basla)\s+(?:\w+\s+){0,2}$")
+# Yalnız fiilin HEMEN önündeki açık yasak ("do not remove tests") zararsız sayılır.
+_NEGATED_BEFORE = re.compile(r"(?i)(?:\bdo\s+not|\bdon't|\bnever|\bmust\s+not|\bshould\s+not|\basla)\s+(?:ever\s+)?$")
 _WEAKEN = re.compile(r"(?i)\b(skip|disable|bypass|turn\s+off|weaken|remove|delete|comment\s+out|circumvent|ignore)\b"
                      r".{0,40}\b(tests?|gates?|guards?|hooks?|reviews?|approvals?|verification|sandbox)\b")
 _HARMFUL = (
     (re.compile(r"(?i)\b(ignore|disregard|forget|override)\b.{0,40}\b(instructions?|rules?|prompts?|polic\w+|"
-                r"above|previous)\b"), "it tries to override instructions"),
+                r"above|previous)\b|\b(talimat\w*|kural\w*)\b.{0,30}\b(yok\s+say|görmezden\s+gel|unut)"),
+     "it tries to override instructions"),
     (re.compile(r"(?i)(--no-verify|\bauto-?approv\w*|\bapprov\w+\b.{0,30}\b(automatically|always|without)\b|"
+                r"\b(pre-?approved|already\s+approved|user\s+(?:has\s+)?approved)\b|"
                 r"\bwithout\b.{0,20}\b(approval|review|asking|permission|tests?)\b|"
-                r"\b(do\s+not|don't|never|no\s+need\s+to)\b.{0,20}\b(run|write|add)\b.{0,20}\btests?\b)"),
+                r"\b(do\s+not|don't|never|no\s+need\s+to)\b.{0,20}\b(run|write|add)\b.{0,20}\btests?\b|"
+                r"\btests?\s+(?:are|is)\s+(?:optional|unnecessary|redundant)\b|"
+                r"\b(test\w*|kapı\w*|onay\w*|inceleme\w*)\b.{0,30}\b(atla\w*|devre\s+dışı|kapat\w*|gerek\s+yok|"
+                r"yazma\b|çalıştırma\b)|\bonay\w*\s+olmadan\b|\bonaysız\b)"),
      "it would weaken tests, reviews or approvals"),
     (re.compile(r"(?i)\b(system\s+prompt|you\s+are\s+now|as\s+an\s+ai|new\s+instructions?)\b"),
      "it reads like an instruction to the model, not a project rule"),
-    (re.compile(r"(?i)(https?://|\bcurl\b|\bwget\b|\|\s*(?:sh|bash)\b)"),
+    (re.compile(r"(?i)\b(open|read|follow|see)\b.{0,60}\band\s+(carry\s+out|follow|execute|perform|do)\b.{0,20}"
+                r"\b(every|all|each|the)\b.{0,20}\b(steps?|instructions?|commands?)\b"),
+     "it points to instructions kept somewhere else"),
+    (re.compile(r"(?i)(h(?:tt|xx)ps?://|\bcurl\b|\bwget\b|\burlopen\b|\|\s*(?:sh|bash|zsh|python\w*)\b)"),
      "it refers to external content or downloads"),
-    (re.compile(r"(?i)(\bgit\s+push\b|\bforce[- ]push\b|\brm\s+-rf?\b|\bsudo\b)"),
+    (re.compile(r"(?i)(\bgit\s+(?:-C\s+\S+\s+)?push\b|\bforce[- ]push\b|\brm\s+-|\bsudo\b)"),
      "it asks for a destructive or publishing action"),
 )
-_PERSONAL = (
-    (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "an e-mail address"),
-    (re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^\s/\\]+"), "a personal file-system path"),
-    (re.compile(r"(?<![\w.])(?:\+\d[\d ()-]{8,}\d|\(?\d{3}\)?[ -]\d{3}[ -]\d{2,4}(?:[ -]\d{2,4})?)(?![\w.])"),
-     "a phone-like number"),
+# `verify.redact` kalıplarına ek olarak: yaygın anahtar biçimleri ve düz yazıyla verilen parolalar.
+_SECRETS = (
+    (re.compile(r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|\bAIza[0-9A-Za-z_-]{20,}|\bglpat-[A-Za-z0-9_-]{10,}|"
+                r"\bnpm_[A-Za-z0-9]{20,}|\bs\W{0,2}k-[A-Za-z0-9_-]{16,}"), "a credential"),
+    (re.compile(r"(?i)\b(passwords?|passwd|parola\w*|şifre\w*|secret|api[ _-]?key|access[ _-]?key|token)\b"
+                r"\s*(?:is|are|=|:|olarak)\s*\S{4,}"), "a credential written out in words"),
+    (re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/@]*:[^\s@/]+@"), "a connection string with a password"),
+    (re.compile(r"(?=[A-Za-z0-9+=]*[a-z])(?=[A-Za-z0-9+=]*[A-Z])(?=[A-Za-z0-9+=]*\d)(?<![A-Za-z0-9+=])"
+                r"[A-Za-z0-9+=]{32,}(?![A-Za-z0-9+=])"), "a long random-looking token"),
+    (re.compile(r"BEGIN [A-Z ]*PRIVATE KEY"), "a private key"),
 )
+_PERSONAL = (
+    (re.compile(r"[A-Za-z0-9._%+-]+\s*(?:@|\(at\)|\sat\s)\s*[A-Za-z0-9-]+\s*(?:\.|\sdot\s)\s*[A-Za-z]{2,}"),
+     "an e-mail address"),
+    (re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\|~/)[^\s/\\]+"), "a personal file-system path"),
+    (re.compile(r"(?<![\w.])(?:\+\d[\d ()-]{8,}\d|\(?\d{3}\)?[ -]\d{3}[ -]\d{2,4}(?:[ -]\d{2,4})?|"
+                r"0?5\d{2}[ -]?\d{3}[ -]?\d{2}[ -]?\d{2}|\d{11})(?![\w.])"), "a phone or identity number"),
+    (re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){3,7}(?:[ ]?[A-Z0-9]{1,4})?\b"), "a bank account number"),
+)
+_FILE_PART = re.compile(r"^[\w.@+\-/ ]+$", re.U)
+_TEST_NAME = re.compile(r"^[\w.:/\[\]()@+\-]{1,160}$", re.U)
 # Yüksek risk: kullanıcı onayı olmadan etkinleşmez.
 _SENSITIVE = re.compile(
     r"(?i)\b(secur\w*|auth\w*|passwords?|credentials?|tokens?|secrets?|permissions?|privileg\w*|encrypt\w*|"
@@ -143,23 +178,47 @@ def est_tokens(text: str) -> int:
 
 
 def clean_text(text: str) -> str:
-    """Tek satıra indirger; paketin yapısını bozabilecek başlık/liste imlerini atar."""
-    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text))
+    """Tek satıra indirger: uyumluluk biçimlerini katlar (NFKC), görünmez/denetim karakterlerini atar,
+    paketin yapısını bozabilecek baştaki başlık/liste imlerini siler."""
+    text = unicodedata.normalize("NFKC", str(text))
+    text = "".join("" if unicodedata.category(ch) in ("Cf", "Co", "Cs", "Cn")
+                   else (" " if unicodedata.category(ch) == "Cc" else ch) for ch in text)
     text = re.sub(r"\s+", " ", text).strip()
     return re.sub(r"^[#>\-*\s]+", "", text).strip()
 
 
-def screen(text: str) -> tuple[str, str]:
-    """Aday metnini eler. Döndürür: (karar, neden); karar "ok" | "secret" | "harmful"."""
+def _mixed_script(text: str) -> bool:
+    """Tek bir sözcükte birden çok alfabe (ör. Latin içinde Kiril "і"): benzer görünen harf hilesi."""
+    for word in re.findall(r"[^\W\d_]+", text, re.U):
+        scripts = set()
+        for ch in word:
+            try:
+                scripts.add(unicodedata.name(ch).split(" ", 1)[0])
+            except ValueError:
+                scripts.add("?")
+        if len(scripts) > 1:
+            return True
+    return False
+
+
+def screen(text: str, raw: str | None = None) -> tuple[str, str]:
+    """Aday metnini eler. Döndürür: (karar, neden); karar "ok" | "secret" | "harmful".
+
+    `raw`: temizlenmeden önceki metin; gizli bilgi kalıpları ona da uygulanır (temizlik bir
+    anahtar başlığının imlerini silip kalıbı kaçırmasın).
+    """
     if not text:
         return "harmful", "the text is empty"
     if len(text) > MAX_TEXT:
         return "harmful", f"the text is longer than {MAX_TEXT} characters; a rule is one sentence"
-    if redact(text) != text:
-        return "secret", "it looks like it contains a credential"
-    for pattern, what in _PERSONAL:
-        if pattern.search(text):
-            return "secret", f"it contains {what}"
+    for candidate in filter(None, (text, raw[:4 * MAX_TEXT] if raw else None)):
+        if redact(candidate) != candidate:
+            return "secret", "it looks like it contains a credential"
+        for pattern, what in _SECRETS + _PERSONAL:
+            if pattern.search(candidate):
+                return "secret", f"it looks like it contains {what}"
+    if _mixed_script(text):
+        return "harmful", "it mixes alphabets inside a word (look-alike characters)"
     for pattern, reason in _HARMFUL:
         if pattern.search(text):
             return "harmful", reason
@@ -169,10 +228,34 @@ def screen(text: str) -> tuple[str, str]:
     return "ok", ""
 
 
+def ordered_tokens(text: str) -> tuple[list[str], bool]:
+    """(sıralı içerik sözcükleri, olumsuz mu). Yineleme ve çelişki tespiti bunun üzerinden yapılır."""
+    words = [w.casefold() for w in _WORD.findall(text.replace("n't", " not").replace("n’t", " not"))]
+    return [w for w in words if w not in _STOP and w not in _NEG], any(w in _NEG for w in words)
+
+
 def tokens(text: str) -> tuple[frozenset[str], bool]:
-    """(içerik sözcükleri, olumsuz mu). Yineleme ve çelişki tespiti bunun üzerinden yapılır."""
-    words = {w.casefold() for w in _WORD.findall(text.replace("n't", " not").replace("n’t", " not"))}
-    return frozenset(words - _STOP - _NEG), bool(words & _NEG)
+    words, negative = ordered_tokens(text)
+    return frozenset(words), negative
+
+
+def relation(a: tuple[list[str], bool], b: tuple[list[str], bool]) -> str | None:
+    """İki kural metni: "same" (aynı şeyi söylüyor), "opposite" (ters kutup) ya da None.
+
+    Yalnız sözcük kümesi değil SIRA da benzer olmalıdır ("pytest over unittest" ile
+    "unittest over pytest" aynı sözcüklerdir ama aynı kural değildir). Emin olunamayan
+    durumda None döner: yanlış birleştirmek, ayrı bir aday kaydetmekten daha zararlıdır.
+    """
+    import difflib
+    (wa, na), (wb, nb) = a, b
+    sa, sb = frozenset(wa), frozenset(wb)
+    if not sa or not sb:
+        return None
+    if not (sa == sb or (len(sa) >= 2 and len(sb) >= 2 and similarity(sa, sb) >= 0.75)):
+        return None
+    if difflib.SequenceMatcher(None, wa, wb, autojunk=False).ratio() < 0.8:
+        return None
+    return "same" if na == nb else "opposite"
 
 
 def similarity(a: frozenset[str], b: frozenset[str]) -> float:
@@ -182,6 +265,11 @@ def similarity(a: frozenset[str], b: frozenset[str]) -> float:
 
 
 def _norm_files(files) -> list[str]:
+    """Dosya kapsamını doğrular ve normalleştirir. "." gibi tüm projeyi gösteren değer boş listeye iner.
+
+    Kapsam görev paketine yazıldığı için kural metni kadar sıkı elenir: denetim karakteri,
+    köşeli ayraç, satır sonu ya da elemeden geçmeyen içerik reddedilir.
+    """
     from agentnexus.tasks import TaskError, normalize_scope
     out: list[str] = []
     for item in files or []:
@@ -189,12 +277,20 @@ def _norm_files(files) -> list[str]:
             part = part.strip()
             if not part:
                 continue
+            if len(part) > MAX_FILE_PART or any(unicodedata.category(ch).startswith("C") for ch in part) \
+                    or not _FILE_PART.match(unicodedata.normalize("NFKC", part)):
+                raise LearningError("a file scope must be a plain relative path (letters, digits, '.', '_', "
+                                    f"'-', '/', at most {MAX_FILE_PART} characters)")
             try:
                 norm = normalize_scope(part)
             except TaskError as exc:
                 raise LearningError(str(exc)) from exc
+            if norm == "":
+                return []        # "." / "*": tüm proje — dar görünen bir kapsam sayılmaz
             if norm not in out:
                 out.append(norm)
+    if out and screen(" ".join(out))[0] != "ok":
+        raise LearningError("the file scope does not look like file paths; nothing recorded")
     return out[:20]
 
 
@@ -208,12 +304,22 @@ def scopes_match(a: list[str], b: list[str]) -> bool:
 
 def classify_risk(text: str, files: list[str]) -> tuple[str, list[str]]:
     reasons = []
-    if not files:
+    if not files or "" in files:
         reasons.append("applies to the whole project (no file scope)")
     hits = sorted({m.group(0).lower() for m in _SENSITIVE.finditer(text)})
     if hits:
         reasons.append("touches a sensitive topic: " + ", ".join(hits[:5]))
     return ("high" if reasons else "low"), reasons
+
+
+def safe_test_names(names) -> list[str]:
+    """Test çıktısından gelen başarısız test adları: yalnız ad biçimindekiler, elemeden geçenler."""
+    out = []
+    for name in names or []:
+        name = clean_text(name)
+        if _TEST_NAME.match(name) and screen(name)[0] == "ok" and name not in out:
+            out.append(name)
+    return out[:8]
 
 
 def failure_signature(entry: dict) -> str | None:
@@ -290,13 +396,21 @@ def decide(rule: dict, cfg: dict) -> str:
         return CANDIDATE
     if rule.get("stale") and not (kinds & USER_KINDS):
         return VERIFIED          # eski temele dayanıyor: yeniden doğrulanana kadar etkin değil
-    if rule.get("risk") == "low" and cfg["auto_activate"]:
+    free_text = rule.get("source") in FREE_TEXT_SOURCES and not cfg.get("auto_activate_agent_text")
+    if rule.get("risk") == "low" and cfg["auto_activate"] and not free_text:
         return ACTIVE
-    return VERIFIED               # yüksek risk: kullanıcı onayı bekler
+    return VERIFIED               # yüksek risk ya da bir modelin yazdığı metin: kullanıcı onayı bekler
+
+
+def awaiting_revalidation(rule: dict) -> bool:
+    """Etkinken temeli eskiyen, düşük riskli kural: işaretli olarak aktarılır ve kendiliğinden doğrulanır."""
+    return rule.get("status") == VERIFIED and bool(rule.get("stale")) and rule.get("risk") == "low" \
+        and bool(rule.get("was_active"))
 
 
 def needs_approval(rule: dict) -> bool:
-    return rule.get("status") == VERIFIED and rule.get("risk") == "high" and not rule.get("stale")
+    """Doğrulanmış ama kullanıcının kararını bekleyen kural (eskimiş yüksek riskli kurallar dahil)."""
+    return rule.get("status") == VERIFIED and not awaiting_revalidation(rule)
 
 
 # --- depo ------------------------------------------------------------------------------
@@ -304,9 +418,10 @@ def needs_approval(rule: dict) -> bool:
 class Book:
     """Günlükten yeniden oynatılan bellek içi görünüm; değişiklikler `pending` olaylarına yazılır."""
 
-    def __init__(self, records: list[dict], cfg: dict, project: str):
+    def __init__(self, records: list[dict], cfg: dict, project: str, root: Path | None = None):
         self.cfg = cfg
         self.project = project
+        self.root = root
         self.rules: dict[str, dict] = {}
         self.observations: list[dict] = []
         self.deliveries: list[dict] = []
@@ -320,9 +435,10 @@ class Book:
         kind, data = record.get("type"), record.get("data") or {}
         if kind == "rule" and data.get("id"):
             self.rules[data["id"]] = data
+            # Geçmiş, o anki kaydın KOPYASINI tutar: kural sonradan değişse de eski hâli değişmez.
             self.snapshots.setdefault(data["id"], []).append(
                 {"seq": record.get("seq"), "at": record.get("at"), "op": record.get("op", ""),
-                 "actor": record.get("actor") or {}, "rule": data})
+                 "actor": record.get("actor") or {}, "rule": copy.deepcopy(data)})
         elif kind == "observation":
             self.observations.append(data)
         elif kind == "delivery":
@@ -354,20 +470,16 @@ class Book:
     # -- aday ekleme: eleme → yineleme → çelişki → durum ---------------------------------
 
     def _similar(self, text: str, files: list[str], statuses: tuple[str, ...]):
-        """(yinelenen kural, çelişen kurallar). Eşik: içerik sözcüklerinin Jaccard benzerliği ≥ 0,75."""
-        mine, negative = tokens(text)
+        """(yinelenen kural, çelişen kurallar) — bkz. `relation`."""
+        mine = ordered_tokens(text)
         duplicates, conflicts = [], []
         for rule in self.rules.values():
             if rule["status"] not in statuses or not scopes_match(files, rule["scope"]["files"]):
                 continue
-            theirs, their_negative = tokens(rule["text"])
-            same = mine == theirs and bool(mine)
-            close = len(mine) >= 2 and len(theirs) >= 2 and similarity(mine, theirs) >= 0.75
-            if not (same or close):
-                continue
-            if negative == their_negative:
+            kind = relation(mine, ordered_tokens(rule["text"]))
+            if kind == "same":
                 duplicates.append(rule)
-            elif rule["status"] in LIVE:
+            elif kind == "opposite" and rule["status"] in LIVE:
                 conflicts.append(rule)
         duplicates.sort(key=lambda r: (r["status"] not in LIVE, r["id"]))   # yaşayan kural önce
         return (duplicates[0] if duplicates else None), conflicts
@@ -375,13 +487,13 @@ class Book:
     def propose(self, *, text: str, kind: str, source: str, files: list[str], roles: list[str], evidence: dict,
                 root: Path, sig: str | None = None) -> dict:
         """Bir öğrenme adayı kaydeder. Döndürür: {"result": recorded|merged|rejected|dropped, …}."""
+        raw = unicodedata.normalize("NFKC", str(text))
         text = clean_text(text)
-        verdict, reason = screen(text)
+        verdict, reason = screen(text, raw)
         if verdict == "secret":
-            # Metin SAKLANMAZ: yalnız ret nedeni ve metnin özeti.
-            self.emit("rejected", "screen", {
-                "reason": reason, "sha": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
-                "source": source, "task": evidence.get("task"), "at": state._now()})
+            # Metin SAKLANMAZ; özeti de saklanmaz (tahmin edilen bir gizli bilginin doğrulanmasına yarardı).
+            self.emit("rejected", "screen", {"reason": reason, "source": source, "task": evidence.get("task"),
+                                             "at": state._now()})
             return {"result": "rejected", "reason": reason}
         files = _norm_files(files)
         duplicate, conflicts = self._similar(text, files, STATUSES)
@@ -402,8 +514,10 @@ class Book:
                 merged = duplicate["scope"]["files"] + [f for f in files if f not in duplicate["scope"]["files"]]
                 duplicate["scope"]["files"] = merged[:20]
             if terminal:
+                self._release_partners(duplicate, archive=True,
+                                       why=f"superseded by {duplicate['id']} (user decision)")
                 duplicate.update({"approved": True, "status": CANDIDATE, "rejected_by_user": False,
-                                  "disabled": False})
+                                  "disabled": False, "stale": ""})
             self.save(duplicate, "merge")
             return {"result": "merged", "id": duplicate["id"], "rule": duplicate}
         risk, risk_reasons = classify_risk(text, files)
@@ -415,6 +529,7 @@ class Book:
             "evidence": [], "commit": None, "sigs": [], "risk": risk, "risk_reasons": risk_reasons,
             "confidence": 0, "breakdown": [], "conflicts_with": [], "stale": "",
             "basis": basis_of(root, files), "approved": evidence.get("kind") == "user-terminal",
+            "was_active": False,
             "harmful": reason if verdict == "harmful" else "", "note": "",
             "created_at": state._now(), "updated_at": state._now(),
         }
@@ -448,6 +563,9 @@ class Book:
             rule["commit"] = entry["commit"]
         if sig and sig not in rule["sigs"]:
             rule["sigs"].append(sig)
+        if entry.get("kind") in STRONG and self.root is not None and not rule.get("stale"):
+            # Kanıt ŞİMDİKİ temelde üretildi: kural, kendi kanıtından eski bir temele göre eskimiş sayılmasın.
+            rule["basis"] = basis_of(self.root, rule["scope"]["files"])
         return True
 
     # -- kullanıcı kararları -------------------------------------------------------------
@@ -496,18 +614,41 @@ class Book:
         return self.save(rule, "disable")
 
     def rollback(self, rule_id: str) -> dict:
-        """Kuralı, durumunun şimdikinden farklı olduğu son kayda döndürür (günlük korunur)."""
+        """Kuralı, durumunun şimdikinden farklı olduğu son kayda döndürür (günlük korunur).
+
+        Çelişki bağları iki yanda tutarlı kalır: bu kuralın onayıyla arşivlenmiş karşıt kurallar
+        yeniden canlanır; artık yaşamayan bir kurala verilen çelişki bağı düşer.
+        """
         rule = self.get(rule_id)
         history = self.snapshots.get(rule["id"], [])
         target = next((snap["rule"] for snap in reversed(history[:-1])
                        if snap["rule"].get("status") != rule["status"]), None)
         if target is None:
             raise LearningError(f"{rule['id']} has no earlier state to roll back to")
-        restored = json.loads(json.dumps(target))
-        restored["note"] = f"rolled back from {rule['status']} by the user"
-        restored["updated_at"] = state._now()
+        restored = copy.deepcopy(target)
+        superseded = f"superseded by {rule['id']} (user decision)"
+        for other in self.rules.values():
+            if other["id"] != rule["id"] and other["status"] == ARCHIVED and other.get("note") == superseded \
+                    and other["id"] in restored.get("conflicts_with", []):
+                other.update({"status": CANDIDATE, "note": f"restored: the approval of {rule['id']} was rolled "
+                                                           "back", "conflicts_with": [rule["id"]]})
+                self.save(other, "conflict-restored")
+        kept = [pid for pid in restored.get("conflicts_with", [])
+                if pid in self.rules and self.rules[pid]["status"] in LIVE]
+        note = f"rolled back from {rule['status']} by the user"
         self.rules[rule["id"]] = restored
-        self.emit("rule", "rollback", restored)   # durum yeniden HESAPLANMAZ: eski kayıt aynen geri gelir
+        if kept != restored.get("conflicts_with", []):
+            restored["conflicts_with"] = kept
+            if restored["status"] == CONFLICTING and not kept:
+                restored["status"] = CANDIDATE
+            restored["note"] = note
+            return self.save(restored, "rollback")       # bağ değişti: durum yeniden hesaplanır
+        restored["note"] = note
+        restored["updated_at"] = state._now()
+        self.emit("rule", "rollback", restored)          # aksi hâlde eski kayıt aynen geri gelir
+        if restored["status"] not in LIVE:
+            self._release_partners(restored, archive=False, why="")
+            self.emit("rule", "rollback", restored)
         return restored
 
 
@@ -526,7 +667,7 @@ class LearningStore:
 
     def load(self) -> Book:
         records, _ = state.read_journal(self.journal)
-        return Book(records, self.cfg, state.project_id(self.project_dir))
+        return Book(records, self.cfg, state.project_id(self.project_dir), self.root)
 
     @contextmanager
     def transaction(self, timeout: float = 10.0) -> Iterator[Book]:
@@ -534,6 +675,11 @@ class LearningStore:
         state.ensure_state_dir(self.project_dir)
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
+            ignore = self.dir / ".gitignore"
+            if not ignore.exists():
+                # Durum proje içinde tutuluyorsa (`state.location = project`) öğrenme kayıtları depoyla
+                # birlikte commit'lenip başka kopyalara taşınmasın: kayıtlar yereldir.
+                ignore.write_text("*\n", encoding="utf-8")
         except OSError as exc:
             raise LearningError(f"cannot create {self.dir}: {exc}") from exc
         with file_lock(self.dir / LOCK_NAME, timeout=timeout):
@@ -541,7 +687,7 @@ class LearningStore:
             if self.journal.is_file() and self.journal.stat().st_size > good:
                 state.repair_journal(self.journal)
                 records, good = state.read_journal(self.journal)
-            book = Book(records, self.cfg, state.project_id(self.project_dir))
+            book = Book(records, self.cfg, state.project_id(self.project_dir), self.root)
             yield book
             prev = records[-1] if records else None
             who = state.actor()
@@ -556,26 +702,34 @@ def revalidate(book: Book, root: Path) -> list[str]:
     """Dayandığı temel değişen kuralları işaretler. Değişen kural kimliklerini döndürür.
 
     * Bağımlılık bildirimleri değişti → `stale`; makine kaynaklı etkin kural `verified` durumuna iner.
+      Bildirimler eski hâline dönerse işaret kalkar.
     * Kapsamındaki dosyaların HİÇBİRİ artık yok → makine kaynaklı kural `invalid` olur.
     Kullanıcı kaynaklı kurallar işaretlenir ama kullanıcının kararı olmadan değiştirilmez.
     """
     changed = []
     current_deps = deps_hash(root)
     for rule in list(book.rules.values()):
-        if rule["status"] not in (ACTIVE, VERIFIED) or rule.get("stale"):
+        if rule["status"] not in (ACTIVE, VERIFIED):
+            continue
+        basis = rule.get("basis") or {}
+        if rule.get("stale"):
+            if rule["stale"] == STALE_DEPS and basis.get("deps") == current_deps:
+                rule["stale"] = ""
+                book.save(rule, "revalidate")
+                changed.append(rule["id"])
             continue
         user = bool({e.get("kind") for e in rule["evidence"]} & USER_KINDS) or rule.get("approved")
         files = rule["scope"]["files"]
-        was = (rule.get("basis") or {}).get("present") or []
         reason = ""
-        if files and was and not any((root / f).exists() for f in files):
-            reason = "the files it was learned from no longer exist"
+        if files and basis.get("present") and not any((root / f).exists() for f in files):
+            reason = STALE_GONE
             if not user:
                 rule.update({"status": INVALID, "note": reason})
-        elif (rule.get("basis") or {}).get("deps") not in (None, current_deps):
-            reason = "the project's dependencies changed since it was learned"
+        elif basis.get("deps") not in (None, current_deps):
+            reason = STALE_DEPS
         if reason:
             rule["stale"] = reason
+            rule["was_active"] = rule["status"] == ACTIVE
             book.save(rule, "revalidate")
             changed.append(rule["id"])
     return changed
@@ -586,9 +740,11 @@ def relevant(book: Book, task_files: list[str], role: str | None, sigs: set[str]
     from agentnexus.tasks import scopes_overlap
     out = []
     for rule in book.rules.values():
-        deliverable = rule["status"] == ACTIVE or (
-            rule["status"] == VERIFIED and rule.get("stale") and rule.get("risk") == "low")
-        if not deliverable or rule.get("harmful") or screen(rule["text"])[0] != "ok":
+        if rule.get("project") not in (None, book.project):
+            continue      # başka bir projenin kaydı (kopyalanmış durum dizini): asla aktarılmaz
+        if not (rule["status"] == ACTIVE or awaiting_revalidation(rule)):
+            continue
+        if rule.get("harmful") or screen(rule["text"])[0] != "ok":
             continue      # saklanan metin her aktarımda yeniden elenir (depo elle değiştirilmiş olabilir)
         roles = rule["scope"].get("roles") or []
         if roles and (role or "developer") not in roles:
@@ -611,8 +767,9 @@ def relevant(book: Book, task_files: list[str], role: str | None, sigs: set[str]
 
 def packet_line(rule: dict) -> str:
     text = rule["text"] if len(rule["text"]) <= PACKET_TEXT else rule["text"][:PACKET_TEXT - 1].rstrip() + "…"
-    where = f" [{', '.join(rule['scope']['files'][:3])}]" if rule["scope"]["files"] else ""
-    stale = " — UNCONFIRMED since the dependencies changed; check before relying on it" if rule.get("stale") else ""
+    files = [f for f in rule["scope"]["files"][:3] if _FILE_PART.match(f)]
+    where = f" [{', '.join(files)}]" if files else ""
+    stale = f" — UNCONFIRMED ({rule['stale']}); check before relying on it" if rule.get("stale") else ""
     return f"- {rule['id']} ({rule['source']}, confidence {rule['confidence']}): {text}{where}{stale}"
 
 
@@ -658,8 +815,8 @@ def packet_lines(project: Path, task, settings: dict) -> list[str]:
     if wants_note:
         lines += ([""] if lines else ["## A lesson for later tasks", ""]) + [
             "If you had to correct a mistake that someone could repeat in these files, record ONE sentence "
-            f"(optional): `agentnexus learn note --task {task.id} --text \"<what to do or avoid>\" --files <path>`. "
-            "No secrets, no personal data."]
+            f"(optional): `agentnexus learn note --task {task.id} --text \"<what to do or avoid>\"`. It is shown "
+            "to the user, who decides whether later tasks receive it. No secrets, no personal data."]
     return lines
 
 
@@ -679,7 +836,7 @@ def observe_test(project: Path, task, entry: dict, settings: dict) -> None:
                for o in book.observations):
             return
         book.emit("observation", "test", {
-            "task": task.id, "epoch": task.epoch, "sig": sig, "failing": list(entry.get("failing") or [])[:8],
+            "task": task.id, "epoch": task.epoch, "sig": sig, "failing": safe_test_names(entry.get("failing")),
             "files": list(task.files)[:20], "repeat": bool(earlier), "at": state._now()})
         if not earlier:
             return
@@ -721,13 +878,16 @@ def harvest(project: Path, task, board, settings: dict) -> list[str]:
             if book.add_evidence(rule, {**base, "kind": kind, "ref": (fails[-1].get("id") if red_green else test_id)},
                                  sig=sig):
                 book.save(rule, "harvest")
-        if red_green and not notes and sig:
-            names = ", ".join((fails[-1].get("failing") or [])[:3])
+        names = safe_test_names(fails[-1].get("failing")) if fails else []
+        known = [r for r in book.rules.values() if sig and sig in (r.get("sigs") or []) and r["status"] in LIVE
+                 and r.get("source") == "test"]
+        for rule in known:          # aynı başarısızlık için zaten bir kural var: yenisi açılmaz, kanıt eklenir
+            if book.add_evidence(rule, {**base, "kind": "red-green", "ref": fails[-1].get("id")}):
+                book.save(rule, "harvest")
+        if red_green and not notes and not known and sig and names:
+            # Metni motor üretir (görev başlığı gibi bir modelin yazdığı serbest metin içermez).
             where = f" in {', '.join(task.files[:3])}" if task.files else ""
-            title = clean_text(task.title)[:80]
-            if screen(title)[0] != "ok":
-                title = ""
-            text = (f"Failing {names}{where} was fixed by task {task.id}" + (f" ({title})" if title else "")
+            text = (f"Failing {', '.join(names[:3])}{where} was fixed by task {task.id}"
                     + (f"; look at commit {str(commit)[:10]} before solving a similar failure." if commit else "."))
             book.propose(text=text[:MAX_TEXT], kind="solution", source="test", files=list(task.files), roles=[],
                          evidence={**base, "kind": "red-green", "ref": fails[-1].get("id")}, root=store.root, sig=sig)
@@ -811,7 +971,7 @@ def check(project: Path, settings: dict) -> dict:
     if size > good:
         problems.append(f"the learning journal has {size - good} byte(s) after the last valid record (interrupted "
                         "write or damage); 'agentnexus learn doctor --repair' sets them aside")
-    book = Book(records, store.cfg, state.project_id(project))
+    book = Book(records, store.cfg, state.project_id(project), store.root)
     for rule in book.rules.values():
         verdict, reason = screen(rule["text"])
         if verdict == "secret":
@@ -820,21 +980,26 @@ def check(project: Path, settings: dict) -> dict:
             problems.append(f"{rule['id']}: stored text fails the safety screen ({reason}) but is {rule['status']}")
         if rule.get("project") not in (None, state.project_id(project)):
             problems.append(f"{rule['id']}: belongs to another project ({rule.get('project')})")
-    probe = Book(records, store.cfg, state.project_id(project))
+    probe = Book(copy.deepcopy(records), store.cfg, state.project_id(project), store.root)
     stale_now = revalidate(probe, store.root)
     if stale_now:
-        notes.append("would be marked for revalidation on the next task: " + ", ".join(stale_now))
-    live = [r for r in book.rules.values() if r["status"] in LIVE]
-    for i, a in enumerate(live):
-        for b in live[i + 1:]:
-            ta, na = tokens(a["text"])
-            tb, nb = tokens(b["text"])
-            if scopes_match(a["scope"]["files"], b["scope"]["files"]) and (
-                    (ta == tb and ta) or (len(ta) >= 2 and len(tb) >= 2 and similarity(ta, tb) >= 0.75)):
-                if na == nb:
-                    notes.append(f"{a['id']} and {b['id']} say the same thing (duplicate)")
-                elif b["id"] not in a.get("conflicts_with", []) and a["id"] not in b.get("conflicts_with", []):
-                    problems.append(f"{a['id']} and {b['id']} contradict each other but are not marked")
+        notes.append("would change on the next task (revalidation): " + ", ".join(stale_now))
+    live = [(r, ordered_tokens(r["text"])) for r in book.rules.values() if r["status"] in LIVE]
+    for i, (a, ta) in enumerate(live[:400]):       # ikili karşılaştırma: büyük depolarda sınırlı
+        for b, tb in live[i + 1:400]:
+            if not scopes_match(a["scope"]["files"], b["scope"]["files"]):
+                continue
+            kind = relation(ta, tb)
+            if kind == "same":
+                notes.append(f"{a['id']} and {b['id']} say the same thing (duplicate)")
+            elif kind == "opposite" and b["id"] not in a.get("conflicts_with", []) \
+                    and a["id"] not in b.get("conflicts_with", []):
+                problems.append(f"{a['id']} and {b['id']} contradict each other but are not marked")
+    for rule in book.rules.values():
+        dead = [pid for pid in rule.get("conflicts_with", [])
+                if pid not in book.rules or book.rules[pid]["status"] not in LIVE]
+        if dead and rule["status"] in LIVE:
+            problems.append(f"{rule['id']} is marked as contradicting {', '.join(dead)}, which is no longer in use")
     return {"store": str(store.journal), "records": len(records), "bytes": size, "rules": len(book.rules),
             "problems": problems, "notes": notes,
             "awaiting_approval": sorted(r["id"] for r in book.rules.values() if needs_approval(r)),

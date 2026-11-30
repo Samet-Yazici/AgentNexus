@@ -83,6 +83,8 @@ DEFAULTS: dict = {
     "learning": {
         "enabled": True,
         "auto_activate": True,
+        # Bir modelin yazdığı metin (ajan notu, bulgu özeti) kullanıcı onaylamadan etkinleşmez.
+        "auto_activate_agent_text": False,
         "packet_budget_tokens": 300,
         "max_rules_per_packet": 6,
     },
@@ -166,7 +168,7 @@ def validate_settings(raw: dict) -> dict:
                 out[section][key] = _check_int(section, key, item, 0, 20)
             elif section == "recovery" and key == "stale_after_minutes":
                 out[section][key] = _check_int(section, key, item, 1, 7 * 24 * 60)
-            elif section == "learning" and key in ("enabled", "auto_activate"):
+            elif section == "learning" and key in ("enabled", "auto_activate", "auto_activate_agent_text"):
                 if not isinstance(item, bool):
                     raise ConfigError(f"learning.{key} must be true or false")
                 out[section][key] = item

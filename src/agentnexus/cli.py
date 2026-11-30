@@ -170,7 +170,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also import subagents that never finished (interrupted session); marked partial")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--json", action="store_true")
+    _no_abbreviations(parser)
     return parser
+
+
+def _no_abbreviations(parser: argparse.ArgumentParser) -> None:
+    """`--appl`, `--sour` gibi kısaltmalar kabul edilmez.
+
+    Koruyucu hook'lar seçenekleri TAM adlarıyla arar (`--apply`, `--project-dir`, `--source` …);
+    argparse'ın önek eşleştirmesi bu denetimleri atlatmanın yolu olurdu.
+    """
+    parser.allow_abbrev = False
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                _no_abbreviations(child)
 
 
 def _print_plan(plan: Plan, dry_run: bool) -> None:
