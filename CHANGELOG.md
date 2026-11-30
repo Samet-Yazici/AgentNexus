@@ -49,7 +49,12 @@ Not part of 0.3.0. Details: [docs/LEARNING.md](docs/LEARNING.md).
   names; argparse's prefix matching was a way around those checks — also for
   options that exist in 0.3.0 (`integrate --apply`, `--project-dir`,
   `models check --live`).
-- Writing agents may not pass a `--project-dir` outside their project.
+- Writing agents may not pass a `--project-dir` outside their project, or `cd`
+  to another project before an `agentnexus` command.
+- The guard hook of writing agents now passes the agent's identity
+  (`AGENTNEXUS_AGENT_ID`, `AGENTNEXUS_AGENT_TYPE`) to `agentnexus` commands, as
+  the orchestrator's hook already did.
+- `config set learning.*` works only in the user's own terminal.
 
 ## 0.3.0 — unreleased (private beta) — Isolation, ownership, performance, platforms
 

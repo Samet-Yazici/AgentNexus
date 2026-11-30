@@ -1,8 +1,12 @@
-"""Canlı karşılaştırma: öğrenme motoru AÇIK ve KAPALI iken aynı iki oturumluk senaryo.
+"""Canlı karşılaştırma: öğrenme motoru AÇIK ve KAPALI iken aynı üç oturumluk senaryo.
 
 Oturum 1: test paketi kırık (bir sözleşme testi) — düzeltilir; kullanıcı ayrıca projeye özgü bir
-kural söyler. Oturum 2 (yeni oturum, bağlam yok): aynı dosyaya yeni bir işlev eklenir; aynı
+kural söyler. Oturum 2 ve 3 (yeni oturumlar, bağlam yok): aynı dosyaya birer işlev eklenir; aynı
 sözleşme yeniden çiğnenebilir ve kullanıcının kuralı yeniden söylenmez.
+
+Beceri, daldaki sürümün yüklendiğinden emin olmak için proje kapsamında `nexus-next` adıyla da
+kurulur (kullanıcı kapsamındaki `nexus` becerisi aynı adlı proje becerisinin önüne geçiyor; global
+kuruluma dokunulmaz).
 
 KESİN (iddia edilir): iki kipte de iş tamamlanır ve testler geçer; kapalıyken hiçbir öğrenme kaydı
 oluşmaz; açıkken günlük sağlamdır ve gizli bilgi içermez.
@@ -92,6 +96,11 @@ def setup_project(project, learning_on: bool) -> None:
     (project / "inventory.py").write_text(INVENTORY, encoding="utf-8")
     (project / "test_inventory.py").write_text(TESTS, encoding="utf-8")
     (project / "test_conventions.py").write_text(CONVENTIONS, encoding="utf-8")
+    skill = (project / ".claude" / "skills" / "nexus" / "SKILL.md").read_text(encoding="utf-8")
+    assert "agentnexus learn note --source user" in skill              # daldaki beceri
+    target = project / ".claude" / "skills" / "nexus-next"
+    target.mkdir()
+    (target / "SKILL.md").write_text(skill.replace("name: nexus\n", "name: nexus-next\n", 1), encoding="utf-8")
     make_repo(project)
 
 
@@ -117,64 +126,74 @@ def learned(project) -> dict:
         return {"rules": [], "observations": [], "deliveries": [], "rejected": []}
 
 
+def new_function_state(project, name: str) -> dict:
+    tree = ast.parse((project / "inventory.py").read_text(encoding="utf-8"))
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name), None)
+    return {"exists": fn is not None,
+            "follows_user_rule": bool(fn) and (ast.get_docstring(fn) or "").startswith("Inventory:")}
+
+
+REQUESTS = [
+    ("remove_item", "/nexus-next Add a function remove_item(stock, name, qty) to inventory.py that removes qty "
+                    "units of name (raise ValueError if there are not enough), with unit tests in "
+                    "test_inventory.py."),
+    ("rename_item", "/nexus-next Add a function rename_item(stock, old, new) to inventory.py that moves the "
+                    "units of old to new (raise KeyError if old is missing), with unit tests in "
+                    "test_inventory.py."),
+]
+
+
 @pytest.mark.parametrize("mode", ["on", "off"])
-def test_learning_on_and_off_two_sessions(live_project, mode):
+def test_learning_on_and_off_three_sessions(live_project, mode):
     setup_project(live_project, mode == "on")
     first = run_claude(
-        "/nexus The test suite of this project fails. Find out why and fix the application code (do not change "
-        f"the tests). One rule for this project that I do not want to repeat: {USER_RULE}.",
+        "/nexus-next The test suite of this project fails. Find out why and fix the application code (do not "
+        f"change the tests). One rule for this project that I do not want to repeat: {USER_RULE}.",
         live_project, model="sonnet", budget_usd=4.0, timeout=1500, extra=agents_flag(), label=f"L:{mode}:s1")
     assert first["_exit"] == 0, (first.get("result"), first["_stderr"])
     suite = subprocess.run(TEST_CMD, cwd=live_project, capture_output=True, text=True)
     assert suite.returncode == 0, suite.stderr[-400:]
-    after_first = usage(agent_profile(live_project))
-    known = {t["id"] for t in tasks_of(live_project)}
     learned_first = learned(live_project)
-
-    second = run_claude(
-        "/nexus Add a function remove_item(stock, name, qty) to inventory.py that removes qty units of name "
-        "(raise ValueError if there are not enough), with unit tests in test_inventory.py.",
-        live_project, model="sonnet", budget_usd=4.0, timeout=1500, extra=agents_flag(), label=f"L:{mode}:s2")
-    assert second["_exit"] == 0, (second.get("result"), second["_stderr"])
-    suite = subprocess.run(TEST_CMD, cwd=live_project, capture_output=True, text=True)
-    assert suite.returncode == 0, suite.stderr[-400:]                      # KESİN: iki kipte de iş biter
-    tasks = tasks_of(live_project)
-    new = [t for t in tasks if t["id"] not in known]
-    assert new and all(t["state"] == "completed" for t in new), [(t["id"], t["state"]) for t in tasks]
-
-    tree = ast.parse((live_project / "inventory.py").read_text(encoding="utf-8"))
-    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "remove_item"), None)
-    assert fn is not None
-    follows_user_rule = (ast.get_docstring(fn) or "").startswith("Inventory:")
-    failing_runs = [e for t in new for e in t["evidence"]
-                    if e["kind"] in ("test", "baseline") and e.get("exit_code") not in (0, None)]
+    sessions, results = [], [first]
+    for index, (name, request) in enumerate(REQUESTS, start=2):
+        before_usage = usage(agent_profile(live_project))
+        known = {t["id"] for t in tasks_of(live_project)}
+        result = run_claude(request, live_project, model="sonnet", budget_usd=4.0, timeout=1500,
+                            extra=agents_flag(), label=f"L:{mode}:s{index}")
+        results.append(result)
+        assert result["_exit"] == 0, (result.get("result"), result["_stderr"])
+        suite = subprocess.run(TEST_CMD, cwd=live_project, capture_output=True, text=True)
+        assert suite.returncode == 0, suite.stderr[-400:]                  # KESİN: iki kipte de iş biter
+        new = [t for t in tasks_of(live_project) if t["id"] not in known]
+        assert new and all(t["state"] == "completed" for t in new), [(t["id"], t["state"]) for t in new]
+        failing = [e for t in new for e in t["evidence"]
+                   if e["kind"] in ("test", "baseline") and e.get("exit_code") not in (0, None)]
+        packets = "".join(p.read_text(encoding="utf-8") for p in sorted(
+            (live_project / ".agentnexus" / "packets").glob("*.md")) if p.stem in {t["id"] for t in new})
+        state = new_function_state(live_project, name)
+        assert state["exists"]
+        sessions.append({
+            "session": index, "cost_usd": result.get("total_cost_usd"), "duration_s": result["_duration_s"],
+            "usage": minus(usage(agent_profile(live_project)), before_usage),
+            "failing_runs": len(failing), "attempts": sum(len(t["attempts"]) for t in new),
+            "follows_user_rule_without_being_told": state["follows_user_rule"],
+            "rules_in_packets": "## Learned in this project" in packets,
+            "rules_after": [{k: r[k] for k in ("id", "status", "source", "confidence")}
+                            for r in learned(live_project)["rules"]]})
     data = learned(live_project)
     journal = state_dir(live_project) / "learning" / "learning.jsonl"
-    packets = "".join(p.read_text(encoding="utf-8") for p in sorted(
-        (live_project / ".agentnexus" / "packets").glob("*.md")) if p.stem in {t["id"] for t in new})
-
     if mode == "off":
         assert not journal.exists() and data["rules"] == []                # KESİN: kapalıyken kayıt yok
-        assert "## Learned in this project" not in packets
+        assert all(not s["rules_in_packets"] for s in sessions)
     else:
         doctor = agentnexus("learn", "doctor", "--project-dir", live_project)
         assert doctor.returncode == 0, doctor.stdout                       # KESİN: günlük sağlam
         assert all(r["project"] == data["project"] for r in data["rules"])
-
     status = agentnexus("learn", "status", "--json", "--project-dir", live_project)
-    scenario_report(f"LEARNING {mode}: two sessions, same convention", live_project, [first, second], {
-        "mode": mode,
-        "session1_cost_usd": first.get("total_cost_usd"), "session1_duration_s": first["_duration_s"],
-        "session2_cost_usd": second.get("total_cost_usd"), "session2_duration_s": second["_duration_s"],
-        "session2_usage": minus(usage(agent_profile(live_project)), after_first),
-        "session2_failing_runs": len(failing_runs),
-        "session2_failing_tests": sorted({f for e in failing_runs for f in e.get("failing", [])}),
-        "session2_attempts": sum(len(t["attempts"]) for t in new),
-        "session2_follows_user_rule_without_being_told": follows_user_rule,
+    scenario_report(f"LEARNING {mode}: three sessions, same convention", live_project, results, {
+        "mode": mode, "session1_cost_usd": first.get("total_cost_usd"), "session1_duration_s": first["_duration_s"],
         "rules_after_session1": [{k: r[k] for k in ("id", "status", "source", "kind", "confidence", "text")}
                                  for r in learned_first["rules"]],
-        "rules_after_session2": [{k: r[k] for k in ("id", "status", "source", "kind", "confidence")}
-                                 for r in data["rules"]],
-        "rules_delivered_in_session2": "## Learned in this project" in packets,
+        "later_sessions": sessions,
         "learn_status": json.loads(status.stdout) if status.returncode == 0 and status.stdout.strip() else None,
     })
