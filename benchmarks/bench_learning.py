@@ -70,7 +70,11 @@ def main() -> None:
                                  ("learning on, 50 rules in scope", 50, True)):
             proj = make(tmp, label.replace(" ", "_").replace(",", ""), binary, env)
             if not on:
-                sh([binary, "config", "set", "learning.enabled", "false", "--project-dir", str(proj)], proj, env)
+                # `config set learning.*` yalnız kullanıcının terminalinde çalışır; ölçüm dosyayı doğrudan yazar.
+                cfg = proj / ".agentnexus" / "config.json"
+                raw = json.loads(cfg.read_text(encoding="utf-8"))
+                raw["learning"] = {"enabled": False}
+                cfg.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
             if rules:
                 store = learning.LearningStore(proj, load_settings(proj))
                 with store.transaction() as book:
