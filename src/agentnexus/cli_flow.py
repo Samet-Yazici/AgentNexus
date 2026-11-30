@@ -217,6 +217,15 @@ def write_task_packet(project: Path, task: Task, settings: dict) -> Path:
         lines += ["", "## Earlier attempts and open findings", ""] + notes
         if last_fail and last_fail.get("tail"):
             lines += ["", f"Last failing run ({last_fail['id']}):", "", "```", last_fail["tail"][-2500:], "```"]
+    try:
+        from agentnexus import learning
+        learned = learning.packet_lines(project, task, settings)
+    except Exception:   # öğrenme katmanı en iyi çabadır: görev paketini asla engellemez
+        if learning.strict():
+            raise
+        learned = []
+    if learned:
+        lines += [""] + learned
     lines += ["", "## When you are done", "",
               "Reply in at most 8 lines: files changed, what you verified (verify id), anything you could not do. "
               "Do not paste code or diffs."]
@@ -436,6 +445,13 @@ def _begin_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                                     "failing": entry.get("failing", [])[:8]}
         if baseline is not None:
             record_test_result(project, task, entry, f"{entry['id']} baseline (before the fix)")
+            try:   # aynı başarısızlık daha önce görüldüyse öğrenilen kural bu görevin paketine girer
+                from agentnexus import learning
+                learning.observe_test(project, task, entry, settings)
+            except Exception:
+                if learning.strict():
+                    raise
+                pass
         if started:
             metrics.record(project, "task_started", task=task.id, agent=task.agent, session=session)
     info["workspace"] = task.workspace
@@ -526,6 +542,13 @@ def run_task_tests(project: Path, store: TaskStore, task_id: str, session: str |
     metrics.record(project, "verification", task=task.id, agent=task.agent, session=session,
                    exit_code=entry["exit_code"], duration_s=entry["duration_s"])
     record_test_result(project, task, entry)
+    try:
+        from agentnexus import learning
+        learning.observe_test(project, task, entry, settings)
+    except Exception:   # öğrenme kaydı test kanıtını ya da akışı asla etkilemez
+        if learning.strict():
+            raise
+        pass
     return task, entry
 
 
@@ -743,6 +766,13 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
     if closed:
         out.append(f"  findings closed with this task's evidence: {', '.join(closed)}")
     try:
+        from agentnexus import learning
+        out += ["  " + line for line in learning.harvest(project, task, store.load(), settings)]
+    except Exception:   # görev zaten tamamlandı; öğrenme kaydı başarısız olsa da sonuç değişmez
+        if learning.strict():
+            raise
+        pass
+    try:
         append_memory(project, "progress.md", summary + "\n" + "\n".join(
             [line.strip() for line in out] + [f"{r.gate}: {r.detail}" for r in results if r.status != gates.SKIP]))
         refresh_architecture(project, settings)
@@ -898,6 +928,19 @@ def cmd_brief(args: argparse.Namespace) -> int:
     temp = temporary_workspace(project)
     if temp:
         lines.insert(1, f"WARNING: {temp['reason']}")
+    try:   # yalnız kullanıcının bir kararı bekleniyorsa tek satır (aksi hâlde hiçbir şey eklenmez)
+        from agentnexus import learning
+        if learning.enabled(settings) and learning.LearningStore(project, settings).exists():
+            learned = learning.summary(project, settings)
+            if learned["awaiting_approval"] or learned["conflicting"]:
+                lines.append("learning: tell the user that "
+                             + ", ".join(learned["awaiting_approval"] + learned["conflicting"])
+                             + " wait(s) for their decision ('agentnexus learn list', then 'agentnexus learn "
+                             "approve|reject <ID>' in their own terminal)")
+    except Exception:
+        if learning.strict():
+            raise
+        pass
 
     def described(t) -> str:
         holder = board.current_claim(t)

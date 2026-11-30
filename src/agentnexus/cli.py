@@ -26,6 +26,7 @@ from agentnexus.cli_runtime import (
     cmd_orchestrator,
 )
 from agentnexus.cli_flow import add_flow_parsers, cmd_brief, cmd_integrate, cmd_workspace
+from agentnexus.cli_learn import add_learn_parser, cmd_learn
 from agentnexus.cli_state import add_state_parser, cmd_state
 from agentnexus.cli_tasks import add_task_parser, cmd_task
 from agentnexus.doctor import FAIL, inspect_target, memory_health, run_checks
@@ -142,6 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_task_parser(sub)
     add_state_parser(sub)
     add_flow_parsers(sub)
+    add_learn_parser(sub)
     add_runtime_parsers(sub)
     add_project_parsers(sub)
     add_user_parsers(sub)
@@ -482,6 +484,7 @@ _COMMANDS = {
     "status": cmd_status,
     "task": cmd_task,
     "state": cmd_state,
+    "learn": cmd_learn,
     "brief": cmd_brief,
     "integrate": cmd_integrate,
     "workspace": cmd_workspace,

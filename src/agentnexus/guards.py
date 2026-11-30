@@ -40,6 +40,7 @@ _ORCH_AGENTNEXUS = {
     "brief": None, "integrate": None,          # `integrate --apply` ayrıca reddedilir
     "workspace": frozenset({"list"}),
     "state": frozenset({"show", "check"}),
+    "learn": frozenset({"status", "list", "show", "inspect", "doctor", "note"}),   # kararlar kullanıcınındır
     "metrics": frozenset({"summary", "invocation"}),
     "orchestrator": frozenset({"status"}),
     "models": frozenset({"check"}),
@@ -74,7 +75,9 @@ _DESTRUCTIVE = (
 )
 _USER_ONLY_CLI = re.compile(r"\bagentnexus(?:\.exe)?\b.*\b(?:task\s+approve|approval\s|config\s+test-command|"
                             r"config\s+set|orchestrator\s+(?:use|fallback|restore)|uninstall|install|"
-                            r"integrate\s+.*--apply|state\s+(?:location|repair|migrate)|workspace\s+prune)")
+                            r"integrate\s+.*--apply|state\s+(?:location|repair|migrate)|workspace\s+prune|"
+                            r"learn\s+(?:approve|reject|disable|rollback|add|export)|"
+                            r"learn\s+note\b.*--source[=\s]+['\"]?user)")
 # Ajan kimliği hook girdisinden gelir; bir ajanın bu değişkenleri kendisi vermesi kimlik taklididir.
 _IDENTITY_ENV = re.compile(r"AGENTNEXUS_(?:AGENT_ID|AGENT_TYPE|SESSION|STATE|STATE_DIR|USER_DIR)\b")
 _BRANCH_SWITCH = re.compile(r"^git\s+(?:-C\s+\S+\s+)?(?:switch\b|worktree\b|checkout\s+(?!--)(?:-[bB]\s+)?[A-Za-z0-9_./-]+\s*$)")
@@ -198,6 +201,10 @@ def _check_orchestrator_agentnexus(words: list[str], cwd: Path | None, project_r
     if top == "integrate" and "--apply" in args:
         raise Denied("'agentnexus integrate --apply' updates the USER's branch and is the user's decision; report "
                      "that integrated work is waiting instead")
+    if top == "learn" and (("--source" in args and args[args.index("--source") + 1:][:1] == ["user"])
+                           or "--source=user" in args or "--repair" in args):
+        raise Denied("only the main session records a USER correction, and repairing the learning store is the "
+                     "user's decision; record your own lesson with 'agentnexus learn note --task <ID> --text …'")
     if top == "models" and "--live" in args:
         raise Denied("live model probes spend the user's quota; ask the user to run them")
 
@@ -268,7 +275,7 @@ def check_writer_bash(command: str, in_workspace: bool = False) -> None:
 
 
 _SESSION_USER_ONLY = re.compile(r"\bagentnexus(?:\.exe)?\b.*\b(?:task\s+approve|approval\s+(?:set-passphrase|clear)|"
-                                r"state\s+location)\b")
+                                r"state\s+location|learn\s+(?:approve|reject|disable|rollback|add))\b")
 
 
 def check_session_bash(command: str) -> None:
