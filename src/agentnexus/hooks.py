@@ -325,9 +325,14 @@ def _hook_guard_bash(role: str) -> int:
             if not data.get("agent_id") and "learn" in command and "note" in command:
                 # Kullanıcı düzeltmesini yalnız ANA oturum kaydedebilir. Alt ajanların hook girdisinde
                 # `agent_id` bulunur; bulunmuyorsa çağrı ana oturumdandır ve CLI'ye bu imle bildirilir.
-                from agentnexus.guards import _agentnexus_calls
-                if any("learn" in args and "note" in args[args.index("learn"):] for args in _agentnexus_calls(command)):
-                    _hook_json({**tool_input, "command": f"export AGENTNEXUS_MAIN_SESSION=1; {command}"})
+                from agentnexus.guards import _agentnexus_calls, _segments_of
+                segments = _segments_of(command)
+                calls = _agentnexus_calls(command)
+                # İm yalnız TEK BAŞINA yazılmış `agentnexus learn note` çağrısına verilir; zincirlenmiş
+                # başka bir komut (ör. projenin test betiği) imi devralamaz.
+                if len(segments) == 1 and len(calls) == 1 and segments[0][0] == "agentnexus" \
+                        and "learn" in calls[0] and "note" in calls[0][calls[0].index("learn"):]:
+                    _hook_json({**tool_input, "command": f"AGENTNEXUS_MAIN_SESSION=1 {command.lstrip()}"})
             return EXIT_OK
         if role == "orchestrator":
             _L.check_bash(role, command, cwd, root)
@@ -363,6 +368,7 @@ def _hook_guard_bash(role: str) -> int:
                 print(f"agentnexus hook: task store unreadable ({exc}); workspace not enforced", file=sys.stderr)
             workspace = _ws(task) if task is not None else None
         _L.check_bash(role, command, cwd, root, in_workspace=workspace is not None)
+        rewritten = command
         if workspace is not None and workspace.is_dir():
             stripped = command.lstrip()
             inside = False
@@ -374,7 +380,18 @@ def _hook_guard_bash(role: str) -> int:
                     inside = False
             if not inside and not stripped.startswith("agentnexus "):
                 # Komut görevin çalışma alanında koşar; kullanıcının izin akışı değişmez.
-                _hook_json({**tool_input, "command": f"cd {shlex.quote(str(workspace))} && {command}"})
+                rewritten = f"cd {shlex.quote(str(workspace))} && {command}"
+        agent_id = data.get("agent_id")
+        from agentnexus.guards import _agentnexus_calls, mentions_cli
+        if isinstance(agent_id, str) and agent_id and (mentions_cli(command) or _agentnexus_calls(command)):
+            # CLI çağrıyı bir ALT AJANIN yaptığını bilir (ör. kullanıcı düzeltmesi kaydını reddeder).
+            import shlex as _shlex
+            prefix = f"export AGENTNEXUS_AGENT_ID={_shlex.quote(agent_id)}"
+            if isinstance(data.get("agent_type"), str):
+                prefix += f" AGENTNEXUS_AGENT_TYPE={_shlex.quote(data['agent_type'])}"
+            rewritten = f"{prefix}; {rewritten}"
+        if rewritten != command:
+            _hook_json({**tool_input, "command": rewritten})
     except _L.Denied as exc:
         print(f"AgentNexus guard ({role}): {exc}", file=sys.stderr)
         return EXIT_BLOCK

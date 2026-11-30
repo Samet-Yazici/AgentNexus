@@ -434,6 +434,15 @@ def cmd_config(args: argparse.Namespace) -> int:
     if args.config_command == "set":
         section, key = args.key.split(".", 1)
         value = args.value
+        if section == "learning":
+            # Neyin onaysız etkinleşeceği kullanıcının kararıdır: ajanlar ve oturum bu ayarları değiştiremez.
+            from agentnexus.cli_tasks import _is_interactive
+            if not _is_interactive():
+                print(f"agentnexus: '{args.key}' decides what this project learns without asking you; change it "
+                      "yourself in a terminal application outside Claude (not from inside a Claude Code session, "
+                      f"a script or a pipe):\n  agentnexus config set {args.key} {args.value} --project-dir "
+                      f"{project}", file=sys.stderr)
+                return EXIT_ERROR
         if args.key in _BOOL_SETTINGS:
             if value.lower() not in ("true", "false", "on", "off"):
                 print(f"agentnexus: error: {args.key} must be true or false", file=sys.stderr)

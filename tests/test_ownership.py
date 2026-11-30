@@ -175,7 +175,10 @@ def test_bash_runs_in_the_claimed_workspace_without_auto_approval(repo):
     already = hook(["guard-bash", "writer"], payload(repo, command=f"cd '{ws(repo)}' && ls"), repo)
     assert already.returncode == 0 and rewritten(already) is None
     cli = hook(["guard-bash", "writer"], payload(repo, command="agentnexus task verify T-0001"), repo)
-    assert cli.returncode == 0 and rewritten(cli) is None
+    spec = rewritten(cli)                       # CLI çağrısı: dizin değişmez, yalnız ajan kimliği aktarılır
+    assert cli.returncode == 0 and spec["updatedInput"]["command"] == \
+        "export AGENTNEXUS_AGENT_ID=a1 AGENTNEXUS_AGENT_TYPE=nexus-developer; agentnexus task verify T-0001"
+    assert "permissionDecision" not in spec
 
 
 @needs_git

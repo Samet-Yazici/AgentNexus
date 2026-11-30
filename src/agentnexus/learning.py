@@ -134,6 +134,11 @@ _SECRETS = (
     (re.compile(r"(?=[A-Za-z0-9+=]*[a-z])(?=[A-Za-z0-9+=]*[A-Z])(?=[A-Za-z0-9+=]*\d)(?<![A-Za-z0-9+=])"
                 r"[A-Za-z0-9+=]{32,}(?![A-Za-z0-9+=])"), "a long random-looking token"),
     (re.compile(r"BEGIN [A-Z ]*PRIVATE KEY"), "a private key"),
+    (re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{32,}(?![0-9A-Za-z])|(?<![A-Za-z0-9/+=])(?=[A-Za-z0-9/+]*[a-z])"
+                r"(?=[A-Za-z0-9/+]*[A-Z])(?=[A-Za-z0-9/+]*\d)[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])"),
+     "a key-like token"),
+    (re.compile(r"(?i)\b(pw|pass|login|parolas[ıi]|şifresi)\b(?:\s+for\s+[\w ]{1,30})?\s*(?:is|=|:)?\s*"
+                r"(?=\S*[0-9!@#$%^&*])\S{6,}"), "a credential written out in words"),
 )
 _PERSONAL = (
     (re.compile(r"[A-Za-z0-9._%+-]+\s*(?:@|\(at\)|\sat\s)\s*[A-Za-z0-9-]+\s*(?:\.|\sdot\s)\s*[A-Za-z]{2,}"),
@@ -143,8 +148,9 @@ _PERSONAL = (
                 r"0?5\d{2}[ -]?\d{3}[ -]?\d{2}[ -]?\d{2}|\d{11})(?![\w.])"), "a phone or identity number"),
     (re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){3,7}(?:[ ]?[A-Z0-9]{1,4})?\b"), "a bank account number"),
 )
-_FILE_PART = re.compile(r"^[\w.@+\-/ ]+$", re.U)
-_TEST_NAME = re.compile(r"^[\w.:/\[\]()@+\-]{1,160}$", re.U)
+_FILE_PART = re.compile(r"^[\w.@+\-/]+$", re.U)
+# unittest adları "test_x (modül.Sınıf.test_x)" biçimindedir: en çok iki boşluk kabul edilir.
+_TEST_NAME = re.compile(r"^[\w.:/\[\]()@+\-]+(?: [\w.:/\[\]()@+\-]+){0,2}$", re.U)
 # Yüksek risk: kullanıcı onayı olmadan etkinleşmez.
 _SENSITIVE = re.compile(
     r"(?i)\b(secur\w*|auth\w*|passwords?|credentials?|tokens?|secrets?|permissions?|privileg\w*|encrypt\w*|"
@@ -280,7 +286,7 @@ def _norm_files(files) -> list[str]:
             if len(part) > MAX_FILE_PART or any(unicodedata.category(ch).startswith("C") for ch in part) \
                     or not _FILE_PART.match(unicodedata.normalize("NFKC", part)):
                 raise LearningError("a file scope must be a plain relative path (letters, digits, '.', '_', "
-                                    f"'-', '/', at most {MAX_FILE_PART} characters)")
+                                    f"'-', '/', no spaces, at most {MAX_FILE_PART} characters)")
             try:
                 norm = normalize_scope(part)
             except TaskError as exc:
@@ -317,7 +323,7 @@ def safe_test_names(names) -> list[str]:
     out = []
     for name in names or []:
         name = clean_text(name)
-        if _TEST_NAME.match(name) and screen(name)[0] == "ok" and name not in out:
+        if len(name) <= 160 and _TEST_NAME.match(name) and screen(name)[0] == "ok" and name not in out:
             out.append(name)
     return out[:8]
 
@@ -485,7 +491,7 @@ class Book:
         return (duplicates[0] if duplicates else None), conflicts
 
     def propose(self, *, text: str, kind: str, source: str, files: list[str], roles: list[str], evidence: dict,
-                root: Path, sig: str | None = None) -> dict:
+                root: Path, sig: str | None = None, dedupe: bool = True) -> dict:
         """Bir öğrenme adayı kaydeder. Döndürür: {"result": recorded|merged|rejected|dropped, …}."""
         raw = unicodedata.normalize("NFKC", str(text))
         text = clean_text(text)
@@ -496,7 +502,9 @@ class Book:
                                              "at": state._now()})
             return {"result": "rejected", "reason": reason}
         files = _norm_files(files)
-        duplicate, conflicts = self._similar(text, files, STATUSES)
+        # Motorun ürettiği kurallar başarısızlık imzasıyla ayrışır; şablon metinleri birbirine benzer
+        # diye birleştirilmez (çağıran `dedupe=False` verir).
+        duplicate, conflicts = self._similar(text, files, STATUSES) if dedupe else (None, [])
         user_evidence = evidence.get("kind") in USER_KINDS
         if duplicate is not None and verdict == "harmful":
             return {"result": "rejected", "id": duplicate["id"], "reason": reason}   # aynı metin yeniden saklanmaz
@@ -885,12 +893,15 @@ def harvest(project: Path, task, board, settings: dict) -> list[str]:
             if book.add_evidence(rule, {**base, "kind": "red-green", "ref": fails[-1].get("id")}):
                 book.save(rule, "harvest")
         if red_green and not notes and not known and sig and names:
-            # Metni motor üretir (görev başlığı gibi bir modelin yazdığı serbest metin içermez).
-            where = f" in {', '.join(task.files[:3])}" if task.files else ""
-            text = (f"Failing {', '.join(names[:3])}{where} was fixed by task {task.id}"
-                    + (f"; look at commit {str(commit)[:10]} before solving a similar failure." if commit else "."))
+            # Metni yalnız motor üretir: görev başlığı da TEST ADI da girmez (ikisini de bir ajan seçebilir;
+            # test adı, alt çizgilerle yazılmış bir talimat taşıyabilirdi). Adlar `learn inspect`te görünür.
+            where = f" in {', '.join(task.files[:3])}" if task.files else " in this project"
+            text = (f"A test that failed{where} was fixed by task {task.id} ({len(names)} failing test(s), "
+                    f"evidence {fails[-1].get('id')})"
+                    + (f"; if the same tests fail again, look at commit {str(commit)[:10]} first." if commit else "."))
             book.propose(text=text[:MAX_TEXT], kind="solution", source="test", files=list(task.files), roles=[],
-                         evidence={**base, "kind": "red-green", "ref": fails[-1].get("id")}, root=store.root, sig=sig)
+                         evidence={**base, "kind": "red-green", "ref": fails[-1].get("id")}, root=store.root, sig=sig,
+                         dedupe=False)
         for other, finding in closed:
             security = finding.get("agent") == "security"
             summary = clean_text(finding.get("summary", ""))[:300]

@@ -85,7 +85,7 @@ _GIT_INTERNALS = re.compile(r"(?:^|[\s/\\'\"=])\.git[/\\](?:hooks|config|info)\b
 _PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python[0-9.]*)\b")
 _STATE_PATH = re.compile(r"\.agentnexus[/\\](?:projects[/\\][^/\\\s]+[/\\])?(?:tasks\.json|tasks\.lock|"
                          r"config\.json|metrics\.jsonl|journal[^/\\\s]*\.jsonl|guard-state\.json|approval\.json|"
-                         r"learning[/\\])",
+                         r"learning\b)",
                          re.I)
 _CLAUDE_CONFIG_PATH = re.compile(r"(?:^|[\s/\\'\"=])\.claude[/\\](?:settings[^\s/\\]*\.json|agents|skills|commands|hooks)", re.I)
 
@@ -239,37 +239,96 @@ _LEARN_USER_ONLY = frozenset({"approve", "reject", "disable", "rollback", "add"}
 _LEARN_AGENT_DENIED = _LEARN_USER_ONLY | {"export"}
 
 
-def _agentnexus_calls(command: str) -> list[list[str]]:
-    """Komuttaki her `agentnexus …` çağrısının argümanları (kabuk tırnakları çözülmüş hâliyle).
+def _unquoted(text: str) -> str:
+    """Satır devamı, tırnak ve ters bölü çıkarılmış metin: `AGENTNEXUS_MAIN_"SESSION"` ya da
+    `agent\\<satır sonu>nexus` gibi bölünmüş yazımlar da görülür."""
+    return re.sub(r"[\"'\\]", "", text.replace("\\\n", ""))
 
-    Düz metin kalıpları tırnaklarla (`'learn' "approve"`, `u''ser`) atlatılabilir; burada komut
-    kabuğun yapacağı gibi sözcüklere ayrılır. Ayrıştırılamayan bir komutta `agentnexus` geçiyorsa
-    çağrı denetlenemez sayılır ve reddedilir.
-    """
-    if "agentnexus" not in command:
-        return []
+
+# Başka bir komutu çalıştıran sarmalayıcılar: ardındaki `agentnexus` çağrısı da denetlenir.
+_WRAPPERS = frozenset({"env", "command", "exec", "nice", "nohup", "time", "timeout", "stdbuf", "builtin", "xargs"})
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+
+
+def _segments_of(command: str) -> list[list[str]]:
+    """Komutun kabuk gibi sözcüklere ayrılmış bölümleri; ayrıştırılamazsa boş liste."""
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         words = list(lexer)
-    except ValueError as exc:
-        raise Denied(f"this agentnexus command cannot be checked ({exc}); write it without unusual quoting") from exc
-    calls: list[list[str]] = []
+    except ValueError:
+        return []
+    out: list[list[str]] = []
     segment: list[str] = []
     for word in words + [";"]:
         if word and set(word) <= set("&|;()<>"):
-            while segment and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", segment[0]):
-                segment.pop(0)
             if segment:
-                name = Path(segment[0]).name.lower()
-                if name in ("agentnexus", "agentnexus.exe"):
-                    calls.append(segment[1:])
-                elif "agentnexus" in segment[1:4] and name.startswith(("python", "py", "uv", "pipx")):
-                    calls.append(segment[segment.index("agentnexus") + 1:])
+                out.append(segment)
             segment = []
         else:
             segment.append(word)
+    return out
+
+
+def _agentnexus_calls(command: str, depth: int = 0) -> list[list[str]]:
+    """Komuttaki her `agentnexus …` çağrısının argümanları (kabuk tırnakları çözülmüş hâliyle).
+
+    Düz metin kalıpları tırnaklarla (`'learn' "approve"`, `u''ser`) ve sarmalayıcılarla (`env X=1
+    agentnexus …`, `bash -c "…"`) atlatılabilir; burada komut kabuğun yapacağı gibi sözcüklere ayrılır,
+    sarmalayıcılar soyulur. Ayrıştırılamayan komut için boş liste döner; çağıran ayrıca
+    `_hidden_agentnexus` ile "çağrı var ama tanınamadı" durumunu denetler.
+    """
+    if "agentnexus" not in _unquoted(command) or depth > 3:
+        return []
+    calls: list[list[str]] = []
+    for segment in _segments_of(command):
+        words = list(segment)
+        while words:
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+                words.pop(0)
+            elif Path(words[0]).name in _WRAPPERS:
+                words.pop(0)
+                while words and (words[0].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0])
+                                 or re.match(r"^\d+[smhd]?$", words[0])):
+                    words.pop(0)
+            else:
+                break
+        if not words:
+            continue
+        name = Path(words[0]).name.lower()
+        if name in ("agentnexus", "agentnexus.exe"):
+            calls.append(words[1:])
+        elif name in _SHELLS and "-c" in words[1:]:
+            index = words.index("-c")
+            if index + 1 < len(words):
+                calls += _agentnexus_calls(words[index + 1], depth + 1)
+        elif "agentnexus" in words[1:4] and name.startswith(("python", "py", "uv", "pipx")):
+            calls.append(words[words.index("agentnexus") + 1:])
     return calls
+
+
+# Komut adı olarak `agentnexus` (bir yolun parçası olan `.agentnexus/…` değil).
+_CLI_WORD = re.compile(r"(?<![\w./\\-])agentnexus(?:\.exe)?(?![\w/\\.-])")
+
+
+def mentions_cli(command: str) -> bool:
+    return bool(_CLI_WORD.search(_unquoted(command)))
+
+
+def _hidden_learn(command: str, calls: list[list[str]]) -> bool:
+    """Komutta `agentnexus` ve `learn` geçiyor ama tanınan bir `learn` çağrısı yok mu?
+
+    Öyleyse çağrı denetlenemeyen bir biçimde yazılmıştır (komut ikamesi, boru ile `xargs`,
+    ayrıştırılamayan tırnaklar). Yazan ajanlarda bu, kullanıcıya ait bir komutu gizlemenin yoludur.
+    Sezgisel bir denetimdir: `python -c` içinde parçalardan kurulan bir komutu göremez.
+    """
+    flat = _unquoted(command)
+    if not _CLI_WORD.search(flat) or not re.search(r"\blearn\b", flat) or any("learn" in a for a in calls):
+        return False
+    segments = _segments_of(command)
+    if not segments or "$(" in command or "`" in command or re.search(r"\bxargs\b", flat):
+        return True
+    return any(_CLI_WORD.search(" ".join(segment)) and "learn" in segment for segment in segments)
 
 
 def _check_learn_args(args: list[str], role: str) -> None:
@@ -294,6 +353,31 @@ def _check_learn_args(args: list[str], role: str) -> None:
             if value is not None and value != "agent":
                 raise Denied("only the main session, which talks to the user, records a USER correction; record "
                              "your own lesson with 'agentnexus learn note --task <ID> --text …'")
+
+
+def _check_config_args(args: list[str]) -> None:
+    """`agentnexus config set|test-command`: ayarlar kullanıcının kararıdır (tırnaklı yazım da yakalanır)."""
+    if "config" not in args:
+        return
+    sub = next((a for a in args[args.index("config") + 1:] if not a.startswith("-")), "")
+    if sub in ("set", "test-command") or any(ch in sub for ch in "$`"):
+        raise Denied("'agentnexus config' settings belong to the user; agents must not change them — ask the user")
+
+
+def _check_cd_stays(command: str, cwd: Path | None, project_root: Path | None) -> None:
+    """`cd <başka proje> && agentnexus …`: proje geçerli dizinden bulunur; ajan kendi projesinde kalır."""
+    if cwd is None or project_root is None:
+        return
+    root = Path(project_root).resolve()
+    for segment in _segments_of(command):
+        if segment and segment[0] == "cd" and len(segment) > 1:
+            target = segment[1]
+            if any(ch in target for ch in "$`~"):
+                raise Denied("with an agentnexus command, 'cd' must name a literal path inside this project")
+            resolved = (Path(target) if Path(target).is_absolute() else Path(cwd) / target).resolve()
+            if resolved != root and root not in resolved.parents:
+                raise Denied(f"an agent works in one project only ({root}); do not run agentnexus from "
+                             "another directory")
 
 
 def _check_same_project(args: list[str], cwd: Path | None, project_root: Path | None) -> None:
@@ -327,12 +411,21 @@ def check_writer_bash(command: str, in_workspace: bool = False, cwd: Path | None
         raise Denied("this agentnexus command belongs to the user (approval, test-command pinning, "
                      "orchestrator model, installation, applying integrated work, moving state); agents must "
                      "not run it — ask the user")
-    if _IDENTITY_ENV.search(flat):
+    if _IDENTITY_ENV.search(_unquoted(flat)):
         raise Denied("AGENTNEXUS_* identity and state variables are set by AgentNexus; agents must not set or "
                      "override them")
-    for args in _agentnexus_calls(command):
+    calls = _agentnexus_calls(command)
+    for args in calls:
         _check_learn_args(args, "writer")
+        _check_config_args(args)
         _check_same_project(args, cwd, project_root)
+    if calls or mentions_cli(flat):
+        _check_cd_stays(command, cwd, project_root)
+        if re.search(r"\benv\s+(?:-\S*[iu]\S*|--ignore-environment|--unset)|\bunset\s", flat):
+            raise Denied("do not clear or unset environment variables around an agentnexus command")
+    if _hidden_learn(command, calls):
+        raise Denied("this 'agentnexus learn' call cannot be checked in this form; write the command plainly "
+                     "(no command substitution, pipes into it or generated command lines)")
     pieces = re.split(r"\s*(?:&&|\|\||;|\|)\s*", flat)
     for piece in pieces:
         piece = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+", "", piece.strip())
@@ -371,7 +464,7 @@ def check_session_bash(command: str) -> None:
     if _SESSION_USER_ONLY.search(flat):
         raise Denied("this command records the USER's own decision (approval, passphrase, state location) and "
                      "must be run by the user in their own terminal, outside Claude Code")
-    if _IDENTITY_ENV.search(flat):
+    if _IDENTITY_ENV.search(_unquoted(flat)):
         raise Denied("AGENTNEXUS_* identity and state variables are set by AgentNexus; do not set or override them")
     for args in _agentnexus_calls(command):
         _check_learn_args(args, "session")
