@@ -156,6 +156,7 @@ Otomatik uygulamak için: `agentnexus config set integration.apply auto`.
 | `models check [--live]` | Yapılandırılmış modelleri doğrular; `--live` hesabı yoklar. |
 | `metrics summary\|import-session` | Ajan başına model çağrısı, girdi / çıktı / önbellek-okuma / önbellek-yazma token'ları ve ajan süresi; Claude Code oturum verisinden okunur, hiçbir şey tahmin edilmez, maliyet ve kota "bilinmiyor" olarak yazılır. |
 | `approval …`, `task approve` | Kendi onayınız, kendi terminalinizde. |
+| `learn status\|list\|show\|inspect\|approve\|reject\|disable\|rollback\|add\|export\|doctor` | *(yayımlanmadı)* Projenin kendi görevlerinden ve sizin düzeltmelerinizden öğrendikleri ile bunlar hakkındaki kararlarınız — bkz. [docs/LEARNING.md](docs/LEARNING.md). |
 | `sandbox-settings` | AgentNexus ile çalışan bir Claude Code sandbox profilini yazdırır (asla bir dosyaya yazmaz). |
 | `detect`, `agents-json`, `hook …` | Dizin sınıflandırması; `claude --agents` için ajan tanımları; hook işleyicileri. |
 

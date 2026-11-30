@@ -154,6 +154,7 @@ automatically: `agentnexus config set integration.apply auto`.
 | `models check [--live]` | Validate configured models; `--live` probes the account. |
 | `metrics summary\|import-session` | Model calls, input / output / cache-read / cache-write tokens and agent time per agent, read from Claude Code session data; nothing is estimated, cost and quota are reported as unknown. |
 | `approval …`, `task approve` | Your own approval, in your own terminal. |
+| `learn status\|list\|show\|inspect\|approve\|reject\|disable\|rollback\|add\|export\|doctor` | *(unreleased)* What the project learned from its own tasks and your corrections, and your decisions about it — see [docs/LEARNING.md](docs/LEARNING.md). |
 | `sandbox-settings` | Print (never write) a Claude Code sandbox profile that works with AgentNexus. |
 | `detect`, `agents-json`, `hook …` | Directory classification; agent definitions for `claude --agents`; hook handlers. |
 

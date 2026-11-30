@@ -1,5 +1,56 @@
 # Changelog
 
+## Unreleased — Project-based learning (branch `feature/learning-engine`)
+
+Not part of 0.3.0. Details: [docs/LEARNING.md](docs/LEARNING.md).
+
+### Added
+
+- **Learning engine** (`learning.py`, no model calls): every project keeps an
+  append-only, checksummed learning journal next to its task state. Candidates
+  are recorded from task evidence — a failing run followed by a passing run,
+  the same failure seen again in another task, findings closed by a corrective
+  task, agent notes, user corrections — each with project, tasks, source,
+  evidence, commit, file scope, a confidence score and a lifecycle state
+  (candidate, verified, active, conflicting, invalid, archived).
+- **Deterministic confidence** with a printed calculation (`learn inspect`).
+  Passing tests alone never verify a rule.
+- **Delivery in the task packet**: only active rules that concern the task's
+  files, ranked, within `learning.packet_budget_tokens` (300) and
+  `learning.max_rules_per_packet` (6). Nothing is added to the orchestrator
+  prompt.
+- **Duplicates and contradictions** are detected; rules resting on changed
+  dependency manifests or removed files are revalidated.
+- `agentnexus learn status | list | show | inspect | approve | reject | disable
+  | rollback | export | doctor`, plus `learn note` (agents and the main session
+  record candidates) and `learn add` (your own rule). `approve`, `reject`,
+  `disable`, `rollback`, `add`, `export --out` and `doctor --repair` work only
+  in your own terminal.
+- Settings `learning.enabled`, `learning.auto_activate`,
+  `learning.auto_activate_agent_text`, `learning.packet_budget_tokens`,
+  `learning.max_rules_per_packet` (`config set`).
+
+### Safety decisions
+
+- Rules are advice: gates, approvals and guards never read the journal.
+- Text written by a model (agent notes, finding summaries) is never delivered
+  before the user approved it. Engine-generated rules and user corrections with
+  a file scope and no sensitive topic activate by themselves.
+- Candidate text and file scope are normalised and screened; harmful candidates
+  are kept as `invalid` and cannot be activated; candidates that look like
+  secrets or personal data are not stored.
+- Only the main session can record a user correction (its guard hook marks the
+  call); records of another project are never delivered.
+
+### Changed (affects all commands)
+
+- **Abbreviated option names are no longer accepted** (`--appl` for `--apply`,
+  `--project-d` for `--project-dir` …). Guard hooks look for the full option
+  names; argparse's prefix matching was a way around those checks — also for
+  options that exist in 0.3.0 (`integrate --apply`, `--project-dir`,
+  `models check --live`).
+- Writing agents may not pass a `--project-dir` outside their project.
+
 ## 0.3.0 — unreleased (private beta) — Isolation, ownership, performance, platforms
 
 Claude Code remains the only provider. The nine agents and eleven skills stay.

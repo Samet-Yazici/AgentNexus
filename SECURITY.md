@@ -92,6 +92,25 @@ in their task workspace and then follow your normal permission settings.
 (`agentnexus approval set-passphrase`), and even then it is only as strong as
 the protection of your home directory.
 
+## Learned rules (unreleased learning engine)
+
+- Learned rules are **advice in a task packet**. No gate, approval or guard
+  reads them.
+- A rule written by a model (agent note, finding summary) is not delivered to
+  any agent before the user approved it in their own terminal. Rules generated
+  by AgentNexus from its own records, and user corrections with a file scope
+  and no sensitive topic, are delivered without that step.
+- Candidate text is screened for instruction overrides, gate weakening,
+  external content, destructive actions, credentials and personal data. The
+  screen is a pattern filter in English and Turkish; it reduces risk and proves
+  nothing.
+- The learning journal is as forgeable as the task state: any process running
+  as the user can append a record that the next task packet will contain, as
+  long as its text passes the screen. Where guard hooks do not run, an agent
+  can also record a "user correction". `agentnexus learn list` and
+  `learn inspect` show everything that is in use; `learn reject`, `disable` and
+  `rollback` remove it.
+
 ## Security design
 
 AgentNexus writes files into your AI tool's configuration directory, so it is
