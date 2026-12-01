@@ -30,6 +30,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SOURCE = "claude-code-transcript"
+REVIEW_SOURCE = "claude-code-review-transcript"
+REVIEW_MARKER = "AGENTNEXUS_REVIEW "
 MAIN_SESSION = "main-session"
 ORCHESTRATOR_AGENT = "nexus-orchestrator"
 _SESSION_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
@@ -48,11 +50,39 @@ def _parse_time(value: str) -> datetime | None:
 
 
 def _inside(path: str, root: Path) -> bool:
-    try:
-        Path(path).resolve().relative_to(Path(root).resolve())
-        return True
-    except (ValueError, OSError):
-        return False
+    from agentnexus.detect import belongs_to_project
+    return belongs_to_project(Path(path), root)
+
+
+def _command_context(words: list[str], cwd: str, root: Path, session: str) -> bool:
+    """Açık CLI hedefi/session, transcript'in doğruladığı bağlamı değiştiremez."""
+    from agentnexus.state import canonical_root
+    for i, arg in enumerate(words):
+        name, eq, value = arg.partition("=")
+        if name not in ("--project-dir", "--session"):
+            continue
+        value = value if eq else (words[i + 1] if i + 1 < len(words) else "")
+        if name == "--session" and value != session:
+            return False
+        if name == "--project-dir":
+            if not value or any(c in value for c in "$`~"):
+                return False
+            target = Path(value) if Path(value).is_absolute() else Path(cwd) / value
+            if canonical_root(target) != canonical_root(root):
+                return False
+    return True
+
+
+def _segment_cwd(segments: list[list[str]], index: int, cwd: str, root: Path) -> str | None:
+    current = Path(cwd)
+    for words in segments[:index]:
+        if words[0] == "cd":
+            if len(words) != 2 or any(c in words[1] for c in "$`~"):
+                return None
+            current = (current / words[1]).resolve()
+            if not _inside(str(current), root):
+                return None
+    return str(current)
 
 
 def _segments(command: str) -> list[list[str]]:
@@ -179,7 +209,7 @@ def find_issuer(session: str, projects_dir: Path, project_root: Path, task_id: s
                     item = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(item, dict) or item.get("type") != "assistant":
+                if not isinstance(item, dict) or item.get("type") != "assistant" or item.get("sessionId") != session:
                     continue
                 msg = item.get("message")
                 if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
@@ -205,6 +235,10 @@ def find_issuer(session: str, projects_dir: Path, project_root: Path, task_id: s
                     if legacy_marker(call_id, reviewer, verdict) in consumed:
                         continue  # eski biçimli bir kayıt bu çağrıdaki aynı kimlik/karar komutunu tüketmiş
                     for segment in _matching_segments(command, task_id, verdict, reviewer):
+                        segments = _segments(command)
+                        actual_cwd = _segment_cwd(segments, segment, cwd, project_root)
+                        if actual_cwd is None or not _command_context(segments[segment], actual_cwd, project_root, session):
+                            continue
                         key = f"{call_id}#{segment}"
                         if key in consumed:
                             continue
@@ -218,15 +252,91 @@ def find_issuer(session: str, projects_dir: Path, project_root: Path, task_id: s
     return best
 
 
+def review_binding(task, evidence: dict, project_root: Path) -> dict:
+    from agentnexus.state import project_id
+    return {"project_id": project_id(project_root), "task_id": task.id, "epoch": evidence["epoch"],
+            "fingerprint": evidence.get("fingerprint"), "verdict": evidence["verdict"]}
+
+
+def find_review_report(task, evidence: dict, project_root: Path, projects_dir: Path,
+                       consumed: set[str]) -> dict | None:
+    """Salt-okunur ajanın son yanıtını doğrular; aktaranın Bash çağrısı karar değildir."""
+    session = evidence.get("session")
+    recorded = _parse_time(evidence.get("at", ""))
+    if not session or recorded is None or not evidence.get("fingerprint"):
+        return None
+    expected = review_binding(task, evidence, project_root)
+    role = "nexus-" + evidence["reviewer"]
+    best = None
+    for path, agent_type in _transcripts(session, projects_dir):
+        if agent_type != role:
+            continue
+        final = None
+        try:
+            with path.open(encoding="utf-8", errors="replace") as handle:
+                for number, line in enumerate(handle):
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict) and item.get("type") == "assistant":
+                        final = (number, item)
+        except OSError:
+            continue
+        if final is None:
+            continue
+        number, item = final
+        msg = item.get("message")
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            continue
+        model = msg.get("model")
+        if not isinstance(model, str) or not model or model.startswith("<"):
+            continue
+        cwd = item.get("cwd")
+        stamp = _parse_time(item.get("timestamp") or "")
+        if (item.get("sessionId") != session or not isinstance(cwd, str) or not _inside(cwd, project_root)
+                or stamp is None or not recorded - WINDOW <= stamp <= recorded + SKEW):
+            continue
+        blocks = msg["content"]
+        if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
+            continue  # ara araç çağrısı nihai karar değildir
+        text = "\n".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+                         and isinstance(b.get("text"), str)).strip()
+        if (not text.startswith("VERDICT: " + evidence["verdict"] + "\n")
+                or sum(line.startswith("VERDICT:") for line in text.splitlines()) != 1):
+            continue
+        markers = [line[len(REVIEW_MARKER):] for line in text.splitlines() if line.startswith(REVIEW_MARKER)]
+        if len(markers) != 1:
+            continue
+        try:
+            binding = json.loads(markers[0])
+        except json.JSONDecodeError:
+            continue
+        if binding != expected or type(binding.get("epoch")) is not int:
+            continue
+        report_id = f"{path.name}:{msg.get('id') or number}"
+        if report_id in consumed:
+            continue
+        if best is None or stamp > best["stamp"]:
+            best = {"stamp": stamp, "report_id": report_id, "agent_type": agent_type,
+                    "binding": binding}
+    if best:
+        best.pop("stamp")
+    return best
+
+
 def verify_task_approvals(task, project_root: Path, projects_dir: Path, now: datetime) -> int:
     """Görevin inceleme/onay kayıtlarını üreten araç çağrılarını transcript'ten bulur.
 
     * Orkestratör onayı: `verified_runtime_model` + `issuer_agent_type` doldurulur.
-    * Diğer incelemeler (reviewer/security): yalnız `issuer_agent_type` — kaydı
-      uygulayıcı ajanın kendisinin yazıp yazmadığını kapı böylece görebilir.
+    * Reviewer/security: kaydı aktaranın `issuer_agent_type` alanı ayrıdır;
+      bağımsız karar, salt-okunur ajanın son yanıtından `verified_review`,
+      `review_agent_type`, `review_session` ve `review_report_id` ile doğrulanır.
+      Yalnız aktarma komutu bulunması bağımsız karar kanıtı değildir.
 
     Kayıtlar zaman sırasıyla işlenir; her araç çağrısı tek kayda bağlanır.
-    Kanıt sözlüklerini yerinde günceller; yeni doğrulanan kayıt sayısını döndürür.
+    Kanıt sözlüklerini yerinde günceller; bu çağrıda yeni karar/komut kanıtı
+    bulunan kayıt sayısını döndürür (aynı kayıt çağrı başına bir kez sayılır).
     """
     reviews = [e for e in task.evidence if e.get("kind") == "review"]
     consumed = {e["issuer_tool_use_id"] for e in reviews if e.get("issuer_tool_use_id")}
@@ -235,8 +345,22 @@ def verify_task_approvals(task, project_root: Path, projects_dir: Path, now: dat
         if used and "#" not in used:
             consumed.add(legacy_marker(used, e.get("reviewer", ""), e.get("verdict", "")))
     verified = 0
+    consumed_reports = {e["review_report_id"] for e in reviews if e.get("review_report_id")}
     for ev in reviews:
-        if ev.get("issuer_tool_use_id") or not ev.get("session") or ev.get("reviewer") == "user":
+        if not ev.get("session") or ev.get("reviewer") == "user":
+            continue
+        report_verified = False
+        if ev.get("reviewer") in ("reviewer", "security") and not ev.get("review_report_id"):
+            report = find_review_report(task, ev, project_root, projects_dir, consumed_reports)
+            if report:
+                consumed_reports.add(report["report_id"])
+                ev.update(review_report_id=report["report_id"], review_agent_type=report["agent_type"],
+                          verified_review=report["binding"], verification_source=REVIEW_SOURCE,
+                          review_session=ev["session"],
+                          verified_at=now.astimezone(timezone.utc).isoformat(timespec="microseconds"))
+                verified += 1
+                report_verified = True
+        if ev.get("issuer_tool_use_id"):
             continue
         found = find_issuer(ev["session"], projects_dir, project_root, task.id, ev.get("verdict", ""), ev["at"],
                             reviewer=ev.get("reviewer", ""), consumed=consumed)
@@ -249,5 +373,6 @@ def verify_task_approvals(task, project_root: Path, projects_dir: Path, now: dat
             ev["verified_runtime_model"] = found["model"]
             ev["verification_source"] = SOURCE
             ev["verified_at"] = now.astimezone(timezone.utc).isoformat(timespec="microseconds")
-        verified += 1
+        if not report_verified:
+            verified += 1
     return verified

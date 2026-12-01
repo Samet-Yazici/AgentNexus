@@ -59,6 +59,33 @@ def write_transcript(home, project, *, model="claude-fable-5-2", agent_type="nex
     return path
 
 
+def write_review_report(home, project, task=None, *, reviewer="reviewer", authenticate=False):
+    """Gerçek salt-okunur karar biçimini üretir; komut aktarmak karar kanıtı değildir.
+
+    Board birim testleri task verir; CLI testlerinde kaydedilmiş son karar okunur.
+    authenticate=True yalnız birim testinde gerçek doğrulayıcıyı da çalıştırır.
+    """
+    from agentnexus.approvals import REVIEW_MARKER, review_binding
+    from agentnexus.tasks import TaskStore
+    import time
+    task = task or TaskStore(project).load().get("T-0001")
+    ev = next(e for e in reversed(task.evidence) if e.get("reviewer") == reviewer)
+    assert ev.get("fingerprint"), "fixture must include the content actually reviewed"
+    ev["session"] = ev.get("session") or SESSION
+    when = datetime.fromisoformat(ev["at"])
+    base = home / ".claude/projects/-proj" / ev["session"] / "subagents"
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / f"agent-{reviewer}-{time.time_ns()}.jsonl"
+    path.with_suffix(".meta.json").write_text(json.dumps({"agentType": "nexus-" + reviewer}), encoding="utf-8")
+    body = f"VERDICT: {ev['verdict']}\nFixture findings reviewed.\n" + REVIEW_MARKER + json.dumps(review_binding(task, ev, project))
+    path.write_text(json.dumps({"type": "assistant", "sessionId": ev["session"], "cwd": str(project),
+                               "timestamp": ev["at"], "message": {"id": "msg-review", "model": "claude-sonnet-5-5",
+                               "content": [{"type": "text", "text": body}]}}) + "\n", encoding="utf-8")
+    if authenticate:
+        assert verify_task_approvals(task, project, home / ".claude/projects", when) >= 1
+    return path
+
+
 @pytest.fixture
 def proj(project, monkeypatch, isolated_home):
     monkeypatch.setenv("AGENTNEXUS_SESSION", SESSION)
@@ -69,6 +96,8 @@ def proj(project, monkeypatch, isolated_home):
         "--project-dir", project)
     run("task", "start", "T-0001", "--project-dir", project)
     run("task", "review", "T-0001", "--reviewer", "nexus-reviewer", "--verdict", "approve", "--project-dir", project)
+    write_review_report(isolated_home, project)
+    assert run("task", "verify-approval", "T-0001", "--project-dir", project) == 0
     return project
 
 
@@ -199,6 +228,8 @@ def test_explicit_opt_out_is_visible_not_silent(proj, capsys):
 def test_command_matching(tmp_path, command, expected):
     project = tmp_path / "p"
     project.mkdir()
+    import shlex
+    command = command.replace("/p", shlex.quote(str(project)))
     write_transcript(tmp_path, project, command=command, when=T0)
     found = find_issuer(SESSION, tmp_path / ".claude" / "projects", project, "T-0001", "approve",
                         (T0 + timedelta(seconds=2)).isoformat())
@@ -314,8 +345,8 @@ def test_hand_edited_user_approval_without_confirmation_fails_the_gate():
     b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=T0 + timedelta(seconds=1))
     b.get("T-0001").evidence.append({"id": "E-2", "kind": "review", "reviewer": "user", "verdict": "approve",
                                      "at": (T0 + timedelta(seconds=2)).isoformat(), "source": "reported",
-                                     "epoch": b.get("T-0001").epoch})
-    result = next(r for r in gates.evaluate(b.get("T-0001"), DEFAULT) if r.gate == "approval")
+                                     "epoch": b.get("T-0001").epoch, "fingerprint": "fixture-content"})
+    result = next(r for r in gates.evaluate(b.get("T-0001"), DEFAULT, "fixture-content") if r.gate == "approval")
     assert result.status == gates.FAIL and "interactively" in result.detail
 
 
@@ -359,15 +390,16 @@ def desktop_transcript(home, project, *, model="claude-fable-5-1", command=CHAIN
     return path
 
 
-def record_chain(project):
+def record_chain(project, home):
     for reviewer in ("nexus-security", "orchestrator"):
         assert run("task", "review", "T-0001", "--reviewer", reviewer, "--verdict", "approve", "--project-dir", project) == 0
+    write_review_report(home, project, reviewer="security")
 
 
 def test_desktop_chained_approval_is_verified_per_command(proj, isolated_home, capsys):
     """P0: zincirlenmiş tek çağrıdaki orkestratör onayı, Fable 5.1 arka plan alt ajanından doğrulanır."""
     desktop_transcript(isolated_home, proj)
-    record_chain(proj)
+    record_chain(proj, isolated_home)
     mark_guards(proj)
     code, data = out_json(capsys, "task", "verify-approval", "T-0001", "--project-dir", proj, "--json")
     assert code == 0 and data["verified_now"] == 3                 # inceleyici, güvenlik ve orkestratör: üç ayrı komut
@@ -387,7 +419,7 @@ def test_desktop_chained_approval_is_verified_per_command(proj, isolated_home, c
 def test_runtime_model_variants_are_judged_by_the_verified_identity(proj, isolated_home, capsys, model, ok):
     """Gerçek Fable sürümleri kabul edilir; Fable'a benzeyen uydurma adlar ve kısıtlı modeller edilmez."""
     desktop_transcript(isolated_home, proj, model=model)
-    record_chain(proj)
+    record_chain(proj, isolated_home)
     mark_guards(proj)
     code, data = out_json(capsys, "task", "gates", "T-0001", "--project-dir", proj, "--json")
     approval = next(g for g in data["gates"] if g["gate"] == "approval")
@@ -397,7 +429,7 @@ def test_runtime_model_variants_are_judged_by_the_verified_identity(proj, isolat
 def test_one_chained_command_cannot_verify_two_records(proj, isolated_home, capsys):
     """Tekrar oynatma: çağrıda TEK orkestratör onay komutu varsa ikinci bir onay kaydı doğrulanmaz."""
     desktop_transcript(isolated_home, proj)
-    record_chain(proj)
+    record_chain(proj, isolated_home)
     assert run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve", "--summary",
                "second record, no second command", "--project-dir", proj) == 0
     code, data = out_json(capsys, "task", "verify-approval", "T-0001", "--project-dir", proj, "--json")
@@ -411,7 +443,7 @@ def test_one_chained_command_cannot_verify_two_records(proj, isolated_home, caps
 
 def test_configured_fable_alone_never_passes_the_gate(proj, isolated_home, capsys):
     """Yapılandırılmış model Fable olsa da, onay komutu dökümde yoksa kapı geçilmez."""
-    record_chain(proj)                                              # döküm yok: komutu kimin verdiği bilinmiyor
+    record_chain(proj, isolated_home)                               # orkestratör dökümü yok
     mark_guards(proj)
     code, data = out_json(capsys, "task", "gates", "T-0001", "--project-dir", proj, "--json")
     approval = next(g for g in data["gates"] if g["gate"] == "approval")

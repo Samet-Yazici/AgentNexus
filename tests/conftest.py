@@ -11,6 +11,8 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    # Kurulum kilidi/kurtarma verisi de gerçek bir kullanıcı override'ına gitmesin.
+    monkeypatch.delenv("AGENTNEXUS_USER_DIR", raising=False)
     # Testler Claude Code'un içinden de koşturulabilir; sonuç ortama bağlı olmamalı.
     for name in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTNEXUS_SESSION", "CLAUDE_CODE_CHILD_SESSION"):
         monkeypatch.delenv(name, raising=False)

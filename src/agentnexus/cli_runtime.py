@@ -376,7 +376,11 @@ def cmd_models(args: argparse.Namespace) -> int:
 
 MEMORY_NOTES = {"progress": "progress.md", "decisions": "decisions.md", "test-results": "test-results.md"}
 # `config set` ile değiştirilebilen ayarlar (kullanıcının kararı; ajanlar bu komutu çalıştıramaz).
-SETTABLE = ("integration.apply", "workspace.mode", "workspace.cleanup")
+SETTABLE = ("integration.apply", "workspace.mode", "workspace.cleanup", "learning.enabled",
+            "learning.auto_activate", "learning.auto_activate_agent_text", "learning.packet_budget_tokens",
+            "learning.max_rules_per_packet")
+_BOOL_SETTINGS = ("learning.enabled", "learning.auto_activate", "learning.auto_activate_agent_text")
+_INT_SETTINGS = ("learning.packet_budget_tokens", "learning.max_rules_per_packet")
 PACKET_DIR_RELPATH = ".agentnexus/reviews"
 MAX_DIFF_CHARS = 200_000
 
@@ -429,14 +433,34 @@ def cmd_config(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     if args.config_command == "set":
         section, key = args.key.split(".", 1)
+        value = args.value
+        if section == "learning":
+            # Neyin onaysız etkinleşeceği kullanıcının kararıdır: ajanlar ve oturum bu ayarları değiştiremez.
+            from agentnexus.cli_tasks import _is_interactive
+            if not _is_interactive():
+                print(f"agentnexus: '{args.key}' decides what this project learns without asking you; change it "
+                      "yourself in a terminal application outside Claude (not from inside a Claude Code session, "
+                      f"a script or a pipe):\n  agentnexus config set {args.key} {args.value} --project-dir "
+                      f"{project}", file=sys.stderr)
+                return EXIT_ERROR
+        if args.key in _BOOL_SETTINGS:
+            if value.lower() not in ("true", "false", "on", "off"):
+                print(f"agentnexus: error: {args.key} must be true or false", file=sys.stderr)
+                return EXIT_ERROR
+            value = value.lower() in ("true", "on")
+        elif args.key in _INT_SETTINGS:
+            if not value.isdigit():
+                print(f"agentnexus: error: {args.key} must be a whole number", file=sys.stderr)
+                return EXIT_ERROR
+            value = int(value)
         with file_lock(safe_join(project, MEMORY_LOCK_RELPATH)):
             raw = json.loads(path.read_text(encoding="utf-8"))
-            raw[section] = {**(raw.get(section) or {}), key: args.value}
+            raw[section] = {**(raw.get(section) or {}), key: value}
             validate_settings(raw)  # geçersiz değer yazılmadan reddedilir
             atomic_write_text(safe_join(project, f".agentnexus/{CONFIG_FILENAME}"), json.dumps(raw, indent=2) + "\n")
-        metrics.record(project, "config_changed", key=args.key, value=args.value,
+        metrics.record(project, "config_changed", key=args.key, value=value,
                        session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
-        print(f"{args.key} = {args.value}")
+        print(f"{args.key} = {json.dumps(value) if not isinstance(value, str) else value}")
         return EXIT_OK
     command = list(args.cmd)
     if not args.clear and not command:
@@ -501,13 +525,26 @@ def write_review_packet(project: Path, task) -> Path:
     paths = [s or "." for s in scopes] or ["."]
     ws = ws_of(task)
     base_dir = work_dir(project, task)
+    content_fingerprint = fingerprint(project, task)
     lines = [f"# Review packet {task.id}", "",
              f"- Title: {task.title}", f"- Agent: {task.agent or '-'}  Priority: {task.priority}  "
              f"Kind: {task.kind}  Round: {task.epoch}  State: {task.state}",
              f"- Declared files: {', '.join(task.files) or '(none declared)'}",
-             f"- Content reviewed: {fingerprint(project, task) or 'not available'}"
+             f"- Content reviewed: {content_fingerprint or 'not available'}"
              + (" (git tree of the task commit)" if ws else " (hash of the declared files)"),
              f"- Read the changed files under: `{base_dir}`", ""]
+    from agentnexus.approvals import REVIEW_MARKER
+    from agentnexus.state import project_id
+    lines += ["## Authenticated review response", "",
+              "Return your own final response with `VERDICT: approve` or `VERDICT: changes-requested` "
+              "as its first line. After your findings, include exactly one matching line below, "
+              "without a code fence. Do not approve unavailable content. The orchestrator relays your "
+              "verdict; AgentNexus checks your read-only agent transcript, project, round and fingerprint.", ""]
+    for verdict in ("approve", "changes-requested"):
+        payload = {"project_id": project_id(project), "task_id": task.id, "epoch": task.epoch,
+                   "fingerprint": content_fingerprint, "verdict": verdict}
+        lines.append(REVIEW_MARKER + json.dumps(payload, ensure_ascii=True, sort_keys=True))
+    lines.append("")
     if task.description:
         lines += ["## Acceptance criteria", "", task.description, ""]
     lines += ["## Test evidence (current round)", ""]

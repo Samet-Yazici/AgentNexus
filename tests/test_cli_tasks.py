@@ -72,7 +72,9 @@ def test_conflicting_start_exit_code(proj, capsys):
     assert "conflict" in capsys.readouterr().out
 
 
-def test_full_cli_flow_with_real_verification(proj, capsys):
+def test_full_cli_flow_with_real_verification(proj, capsys, isolated_home, monkeypatch):
+    from test_approvals import SESSION, write_review_report
+    monkeypatch.setenv("AGENTNEXUS_SESSION", SESSION)
     task(proj, "add", "feature", "--agent", "developer", "--priority", "high", "--files", "src")
     assert task(proj, "start", "T-0001") == 0
     assert task(proj, "complete", "T-0001") == EXIT_GATE
@@ -83,6 +85,7 @@ def test_full_cli_flow_with_real_verification(proj, capsys):
     assert task(proj, "attempt", "T-0001", "--agent", "debugger", "--note", "fix boom") == 0
     assert task(proj, "verify", "T-0001", "--", *PASS_CMD) == EXIT_OK
     assert task(proj, "review", "T-0001", "--reviewer", "nexus-reviewer", "--verdict", "approve") == 0
+    write_review_report(isolated_home, proj)
     assert task(proj, "finding", "T-0001", "--severity", "critical", "--summary", "secret logged") == 0
     code, data = task_json(proj, capsys, "gates", "T-0001")
     assert code == EXIT_GATE and not data["passed"]

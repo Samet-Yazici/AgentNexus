@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from pathlib import Path
 
 from agentnexus.memory import MEMORY_DIRNAME
@@ -31,6 +32,16 @@ MAX_BYTES = 200 * 1024 * 1024
 
 class _TooLarge(Exception):
     pass
+
+
+def _is_link(path: Path) -> bool:
+    """Windows junction'ları dahil, içerik ağacının dışına çıkabilen bağlar."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
 def _file_digest(path: Path, budget: dict) -> str:
@@ -58,19 +69,29 @@ def scope_fingerprint(project_dir: Path, scopes: list[str]) -> str | None:
     try:
         for scope in sorted(set(scopes)):
             base = root / scope if scope else root
-            if base.is_symlink():
-                entries.append((scope, "symlink"))
-            elif base.is_file():
+            # Alt dizini bağ olan bir yol da is_file() ile izlenebilirdi.
+            current = root
+            for part in Path(scope).parts:
+                current = current / part
+                if _is_link(current):
+                    return None
+            if base.is_file():
                 budget["files"] += 1
+                if budget["files"] > MAX_FILES:
+                    raise _TooLarge
                 entries.append((scope, _file_digest(base, budget)))
             elif base.is_dir():
                 for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
                     dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+                    if any(_is_link(Path(dirpath) / d) for d in dirnames):
+                        return None
                     for name in sorted(filenames):
                         if name in IGNORED_FILES or name.endswith(IGNORED_SUFFIXES):
                             continue
                         path = Path(dirpath) / name
-                        if path.is_symlink() or not path.is_file():
+                        if _is_link(path):
+                            return None
+                        if not path.is_file():
                             continue
                         budget["files"] += 1
                         if budget["files"] > MAX_FILES:

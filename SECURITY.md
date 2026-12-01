@@ -65,6 +65,7 @@ Code 2.1.332 on macOS; see `docs/CLAUDE-CODE.md`.
 | One writing agent per task and round, one task per agent | Claim bound to Claude Code's `agent_id` (from hook input) + git refuses to check out one branch in two worktrees | Enforced on Write/Edit and on workspace selection. Verified live. | Needs guard hooks; an agent's shell can still write into another workspace. |
 | Task rules (states, dependencies, gates, limits) | `agentnexus` CLI | Deterministic for everything done **through the CLI** | State files can be edited directly by a process with your permissions. |
 | Critical approval is genuine | Transcript verification bound 1:1 to the approving **command** (one `task review` command inside a tool call verifies one record; the runtime model is read from that message); interactive-only user approval with process-ancestry check and optional passphrase | Prevents silent, accidental and replayed approvals; a configured Fable model alone never passes | Transcripts and state can be forged by a local process; terminal presence is not authentication. |
+| Required independent review has identity evidence | The named reviewer/security subagent's final response, project/task/round/fingerprint/verdict marker, session, time window and one-use report ID | Fails closed without a matching independent decision, including when a relay command is present | Transcript files and metadata are local, undocumented and forgeable by the same OS user; this is not cryptographic identity. New format verified with offline fixtures, not a new live run. |
 | Orchestrator does not do the work | Tools: Agent and Bash only; Bash allowlist hook (own project, orchestration subcommands, no command after `--`) | Allowlist, fail closed. Verified live. | Hook must be running (below). |
 | Writers stay in their task's files | `guard-write` on Write/Edit (workspace, declared files; state, `.claude/`, `.git/` always protected) | Enforced for Write/Edit. Verified live. | **Bash is not confined.** |
 | Writers do not run destructive commands | `guard-bash writer` denylist | Known patterns only | A denylist. **Not a sandbox.** |
@@ -92,6 +93,25 @@ in their task workspace and then follow your normal permission settings.
 (`agentnexus approval set-passphrase`), and even then it is only as strong as
 the protection of your home directory.
 
+## Learned rules (unreleased learning engine)
+
+- Learned rules are **advice in a task packet**. No gate, approval or guard
+  reads them.
+- A rule written by a model (agent note, finding summary) is not delivered to
+  any agent before the user approved it in their own terminal. Rules generated
+  by AgentNexus from its own records, and user corrections with a file scope
+  and no sensitive topic, are delivered without that step.
+- Candidate text is screened for instruction overrides, gate weakening,
+  external content, destructive actions, credentials and personal data. The
+  screen is a pattern filter in English and Turkish; it reduces risk and proves
+  nothing.
+- The learning journal is as forgeable as the task state: any process running
+  as the user can append a record that the next task packet will contain, as
+  long as its text passes the screen. Where guard hooks do not run, an agent
+  can also record a "user correction". `agentnexus learn list` and
+  `learn inspect` show everything that is in use; `learn reject`, `disable` and
+  `rollback` remove it.
+
 ## Security design
 
 AgentNexus writes files into your AI tool's configuration directory, so it is
@@ -103,6 +123,10 @@ built to be conservative:
   `reviews/`, `worktrees/`); the project's state directory under
   `~/.agentnexus/projects/`; and, in the project's git repository, branches
   named `agentnexus/*` and their worktrees.
+  Installation also uses `~/.agentnexus/install-locks/` and private
+  `install-recovery/` directories, plus `.agentnexus-stage-*` links beside
+  managed assets while an interrupted create remains pending. If recovery crosses filesystems, an existing
+  file's inode is retained in a hidden `.agentnexus-recovery-*` sibling instead.
 - **Git.** AgentNexus commits only on `agentnexus/*` branches, with its own
   identity, with your git hooks, commit signing and fsmonitor disabled for
   those commands. It never rewrites history, never deletes branches and never
@@ -113,9 +137,17 @@ built to be conservative:
 - **State durability.** Every change is appended to a checksummed journal
   (fsync) before the snapshot is replaced; a torn or corrupt tail is set
   aside, never deleted; `agentnexus state check|repair|backup` are explicit.
-- **No overwrites.** Existing files not created by AgentNexus are never
-  modified. Files created by AgentNexus and later edited by the user are never
-  overwritten or deleted.
+- **Installation concurrency.** Install/uninstall operations for one target
+  share a lock; a stale manifest aborts the old plan. New files are staged and
+  hard-linked only to an absent destination. Updates/removals atomically detach
+  the old file into recovery and verify its digest again; a changed file is
+  restored without replacing a new user file. The detached inode is retained,
+  so an editor still holding it can finish writing without losing that copy.
+  Recovery paths are reported and are never automatically deleted. New recovery
+  directories are private on POSIX; existing mode bits are preserved on updates.
+  Unsupported publication or OS sharing restrictions stop safely. These checks
+  are not a sandbox against a process swapping parent directories or forging
+  local state; they do not provide a portable filesystem compare-and-swap.
 - **Path containment.** Every path is checked to stay inside the target
   directory; absolute paths, `..` components and symlinks are refused. This
   also applies to paths read from the manifest, so a tampered manifest cannot
@@ -133,8 +165,21 @@ built to be conservative:
   refuses any other — pin it. It stores the exit code, duration, parsed failing
   test ids and the last 20 lines of output in the task state. Common secret
   shapes (API keys, tokens, `password=`, bearer headers, private keys, URL
-  credentials, JWTs) are masked in that stored tail; this is best effort, so
-  avoid printing secrets in tests. The command line itself is stored unmasked. Skills do not declare `allowed-tools`, so every
+  credentials, JWTs) are masked before the output tail is truncated and in
+  parsed failing test IDs, including IDs copied to project memory. This is
+  best effort, so avoid printing secrets in tests. The command line itself is
+  stored unmasked: pass credentials through the test environment, not literal
+  command arguments. Earlier saved evidence is not rewritten by this fix.
+  Output is drained concurrently with bounded memory: 8 KiB reads, lines up to
+  16,384 decoded characters and at most 50 parsed IDs of up to 512 characters.
+  The stored tail remains at most 20 lines / 3,000 characters. Combined raw
+  output over 128 MiB aborts verification and terminates its process tree;
+  no executed result is returned. `output_bytes` counts raw bytes read and
+  `output_limited` marks omitted lines/IDs or ambiguous cross-stream secret
+  continuation. Private-key masking spans chunks and lines. If a secret starts
+  in stdout and may continue in stderr, stderr evidence is conservatively
+  omitted. Captured output is never spooled to an unredacted temporary file.
+  Skills do not declare `allowed-tools`, so every
   `agentnexus` invocation from Claude Code still goes through its permission
   prompt.
 - **Transcript reading.** `agentnexus metrics import-session` reads Claude Code
@@ -149,7 +194,8 @@ built to be conservative:
   only for the session in which `/nexus` is used; it is never written to a
   settings file. It reads the session's transcript path from the hook input,
   imports only *finished* `nexus-*` subagents in an initialised project whose
-  root contains the transcripts' working directory, stores only model names,
+  root owns the transcripts' working directory (nested independent projects
+  are excluded), stores only model names,
   token counts and timestamps, and always exits 0 (it cannot block Claude
   Code).
 - **Live model probes.** `agentnexus models check --live` and
@@ -159,7 +205,21 @@ built to be conservative:
 - **Project isolation.** Each project's memory lives in its own `.agentnexus/`
   and its task state in its own directory, keyed by the project's path.
   Project discovery never treats your home directory as a project root, and
-  metrics from a session that worked in another directory are not imported.
+  metrics and approval decisions from another project, including an initialized
+  nested project, are not imported. CLI guards check the canonical project root,
+  not just a directory prefix; Write/Edit scopes cannot grant access to a nested
+  independent project. Ordinary subdirectories and task worktrees keep their
+  owning project. Agent CLI calls cannot select another session with `--session`
+  or override `CLAUDE_CODE_SESSION_ID`. These hooks are not a filesystem sandbox.
+
+Required reviewer/security decisions use `verification_source:
+claude-code-review-transcript`. A caller's reported verdict or the orchestrator's
+relay command alone cannot pass. Generate a new `task packet`, have the named
+read-only agent return the matching `AGENTNEXUS_REVIEW` line in its final response,
+record the exact verdict, and use `task verify-approval` or `task finish`.
+Missing metadata, session or response-format changes fail closed; use a fresh
+packet/response or your own `task approve`. Older unverified reviews are preserved
+and are never silently authenticated. Finding summaries remain reported data.
 - **No permission changes.** AgentNexus never edits Claude Code permission
   settings and never uses `--dangerously-skip-permissions`.
 - **Prompt-injection posture.** Agent and skill instructions tell the model to

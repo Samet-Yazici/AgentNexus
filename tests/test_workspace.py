@@ -456,7 +456,9 @@ def test_debugger_tasks_are_fixes_by_default(repo):
 
 # --- test bütünlüğü -----------------------------------------------------------------
 
-def test_changing_an_existing_test_file_requires_independent_review(repo, capsys):
+def test_changing_an_existing_test_file_requires_independent_review(repo, capsys, monkeypatch, isolated_home):
+    from test_approvals import SESSION, write_review_report
+    monkeypatch.setenv("AGENTNEXUS_SESSION", SESSION)
     (repo / "test_feature.py").write_text("assert True\n", encoding="utf-8")
     git(repo, "add", "test_feature.py")
     git(repo, "commit", "-q", "-m", "a test")
@@ -469,6 +471,7 @@ def test_changing_an_existing_test_file_requires_independent_review(repo, capsys
     assert code == 3 and "existing test file(s) were changed (test_feature.py)" in review["detail"]
     assert run("task", "review", "T-0001", "--reviewer", "nexus-reviewer", "--verdict", "approve", "--summary",
                "test change is justified", "--project-dir", repo) == 0
+    write_review_report(isolated_home, repo)
     assert run("task", "finish", "T-0001", "--project-dir", repo) == 0
 
 
@@ -609,6 +612,27 @@ def test_integration_is_undone_when_completion_fails_for_any_reason(repo, monkey
     assert TaskStore(repo).load().get("T-0001").state != "completed"
     monkeypatch.setattr(Board, "record_note", original)
     assert run("task", "finish", "T-0001", "--project-dir", repo) == 0
+
+
+def test_passing_post_merge_test_that_changes_content_is_not_applied(repo):
+    script = ("from pathlib import Path\n"
+              "if Path('a.txt').exists() and Path('b.txt').exists():\n"
+              "    Path('a.txt').write_text('not the tested value', encoding='utf-8')\n"
+              "print('ok')\n")
+    (repo / "check.py").write_text(script, encoding="utf-8")
+    git(repo, "commit", "-q", "-am", "post-merge content change fixture")
+    add(repo, "a", "a.txt")
+    add(repo, "b", "b.txt")
+    assert run("task", "begin", "T-0001", "T-0002", "--project-dir", repo) == 0
+    (ws(repo, "T-0001") / "a.txt").write_text("a", encoding="utf-8")
+    (ws(repo, "T-0002") / "b.txt").write_text("b", encoding="utf-8")
+    assert run("task", "finish", "T-0001", "--project-dir", repo) == 0
+    previous = git(repo, "rev-parse", "agentnexus/integration")
+    assert run("task", "finish", "T-0002", "--project-dir", repo) != 0
+    assert git(repo, "rev-parse", "agentnexus/integration") == previous
+    assert TaskStore(repo).load().get("T-0002").state != "completed"
+    assert git(repo, "show", "agentnexus/integration:a.txt") == "a"
+    assert not (repo / "a.txt").exists() and not (repo / "b.txt").exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

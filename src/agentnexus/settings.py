@@ -79,6 +79,15 @@ DEFAULTS: dict = {
         # Bu süreden uzun nabız atmayan aktif görev "kesintiye uğramış" sayılır.
         "stale_after_minutes": 30,
     },
+    # Proje bazlı öğrenme (learning.py). Kurallar yalnız tavsiyedir; kalite kapılarını etkilemez.
+    "learning": {
+        "enabled": True,
+        "auto_activate": True,
+        # Bir modelin yazdığı metin (ajan notu, bulgu özeti) kullanıcı onaylamadan etkinleşmez.
+        "auto_activate_agent_text": False,
+        "packet_budget_tokens": 300,
+        "max_rules_per_packet": 6,
+    },
 }
 
 
@@ -159,6 +168,14 @@ def validate_settings(raw: dict) -> dict:
                 out[section][key] = _check_int(section, key, item, 0, 20)
             elif section == "recovery" and key == "stale_after_minutes":
                 out[section][key] = _check_int(section, key, item, 1, 7 * 24 * 60)
+            elif section == "learning" and key in ("enabled", "auto_activate", "auto_activate_agent_text"):
+                if not isinstance(item, bool):
+                    raise ConfigError(f"learning.{key} must be true or false")
+                out[section][key] = item
+            elif section == "learning" and key == "packet_budget_tokens":
+                out[section][key] = _check_int(section, key, item, 0, 4000)
+            elif section == "learning" and key == "max_rules_per_packet":
+                out[section][key] = _check_int(section, key, item, 0, 50)
     return out
 
 

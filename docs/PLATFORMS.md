@@ -4,7 +4,36 @@
 suite actually executed there. Everything else is *designed for* (code reviewed
 for that platform, CI job defined) or *not verified*.
 
-## Verification matrix (v0.3.0)
+## Current release: v0.4.0-rc.1
+
+The release includes the 997-test deterministic suite and an offline pilot
+check with 22 steps. `scripts/build_windows_pilot.py` builds the Windows ZIP
+from a wheel; `WINDOWS-KONTROL.cmd` runs the check on the recipient's machine.
+The check isolates HOME, USERPROFILE, state, Git configuration and Python
+installation. It never calls Claude or changes real Claude settings.
+
+The release CI also runs the packaged pilot on Python 3.12 across its platform
+matrix. A configured job is not evidence that it passed; the exact run and
+results must be checked before a platform is called verified. No new live
+Claude agent verification is included. See [release scope](RELEASE_0.4.0rc1.md).
+
+## Historical verification matrix (v0.3.0)
+
+Local follow-up on 2026-12-01: the uncommitted installation/learning-growth
+fixes at base `71a0ef8` passed 990 deterministic tests on macOS ARM64 /
+Python 3.13.9; 27 live tests were skipped. No new Windows/Linux or live-Claude
+execution is claimed. See [the fix report](FIXES_INSTALL_LEARNING_GROWTH_2026-12-01.md).
+
+Local follow-up on 2026-12-01: the uncommitted output-memory/learning-race
+fixes at base `71a0ef8` passed 952 deterministic tests on macOS ARM64 /
+Python 3.13.9; 27 live tests were skipped. This is no new Windows/Linux or
+live-Claude execution. See [the fix report](FIXES_OUTPUT_LEARNING_RACES_2026-12-01.md).
+
+Local follow-up on 2026-11-30: the uncommitted review identity/project isolation
+fixes on `feature/learning-engine` at base `71a0ef8` passed 913 deterministic
+tests on macOS ARM64 / Python 3.13.9; 27 live tests were skipped. This adds no
+new Windows/Linux or live Claude verification to the historical matrix below.
+See [the fix report](FIXES_REVIEW_PROJECT_ISOLATION_2026-11-30.md) for evidence.
 
 Two different things are verified, and they must not be confused:
 
@@ -50,7 +79,7 @@ command); the product code needed no change.
 | File locking | `fcntl.flock` on POSIX, `msvcrt.locking` on Windows; the OS releases the lock if the process dies | `fsutil.file_lock` |
 | Atomic replacement | temp file in the same directory + `os.replace`; brief retry on Windows when a reader holds the target | `fsutil.atomic_write_text` |
 | Path separators / drive letters | task scopes are normalised to `/`; absolute paths, `..` and `C:` forms are rejected | `tasks.normalize_scope` |
-| Case-insensitive file systems | scope overlap and write-guard comparisons are case-folded (conservative on Linux) | `tasks.scopes_overlap`, `guards.check_write` |
+| Unicode and case aliases | scheduling uses conservative NFC + case folding; write permission and scope gates require exact spelling or filesystem-confirmed identity, preserving distinct Linux/case-sensitive-volume paths | `fsutil.scope_conflict_key`, `fsutil.scope_contains` |
 | Paths with spaces / Unicode | all file I/O is explicit UTF-8; covered by tests | `tests/test_install_lifecycle.py`, `tests/test_guards.py` |
 | Console encoding | text output never raises on a non-UTF-8 console (`backslashreplace`); `--json` output falls back to ASCII-safe JSON | `cli.main`, `cli_tasks.json_text` |
 | Hook input encoding | hook JSON is read as bytes and decoded as UTF-8 (text mode would use the Windows code page) | `hooks._read_hook_input` |

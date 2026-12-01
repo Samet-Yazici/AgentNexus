@@ -217,6 +217,15 @@ def write_task_packet(project: Path, task: Task, settings: dict) -> Path:
         lines += ["", "## Earlier attempts and open findings", ""] + notes
         if last_fail and last_fail.get("tail"):
             lines += ["", f"Last failing run ({last_fail['id']}):", "", "```", last_fail["tail"][-2500:], "```"]
+    try:
+        from agentnexus import learning
+        learned = learning.packet_lines(project, task, settings)
+    except Exception:   # öğrenme katmanı en iyi çabadır: görev paketini asla engellemez
+        if learning.strict():
+            raise
+        learned = []
+    if learned:
+        lines += [""] + learned
     lines += ["", "## When you are done", "",
               "Reply in at most 8 lines: files changed, what you verified (verify id), anything you could not do. "
               "Do not paste code or diffs."]
@@ -436,6 +445,13 @@ def _begin_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                                     "failing": entry.get("failing", [])[:8]}
         if baseline is not None:
             record_test_result(project, task, entry, f"{entry['id']} baseline (before the fix)")
+            try:   # aynı başarısızlık daha önce görüldüyse öğrenilen kural bu görevin paketine girer
+                from agentnexus import learning
+                learning.observe_test(project, task, entry, settings)
+            except Exception:
+                if learning.strict():
+                    raise
+                pass
         if started:
             metrics.record(project, "task_started", task=task.id, agent=task.agent, session=session)
     info["workspace"] = task.workspace
@@ -503,11 +519,21 @@ def run_task_tests(project: Path, store: TaskStore, task_id: str, session: str |
         board._touch(task, now_utc())  # uzun test koşusu boyunca görev "kesintiye uğramış" görünmesin
     ws = ws_of(task)
     tested: dict | None = None
-    if ws and Path(ws["path"]).is_dir():
+    if ws and (ws.get("removed") or not ws.get("path") or not Path(ws["path"]).is_dir()):
+        raise TaskError(f"{task_id}: task workspace is unavailable; restore it before verification")
+    if ws:
         tested = workspace.checkpoint(Path(ws["path"]), f"{task.id}: checkpoint (round {task.epoch})", settings)
+    starting_fp = tested["tree"] if tested is not None else fingerprint(project, task)
+    # Ayrı yüklenen görev nesnelerinden karşılaştırılır; heartbeat gibi sıradan
+    # canlılık güncellemeleri bir koşuyu geçersiz kılmaz.
+    execution = (task.epoch, task.session, task.claim, task.files, task.agent, task.workspace)
     evidence = run_verification(command, work_dir(project, task), timeout)
     with store.transaction(f"task verify {task_id}") as board:
         current = board.get(task_id)
+        if execution != (current.epoch, current.session, current.claim, current.files, current.agent,
+                         current.workspace):
+            raise TaskError(f"{task_id} changed round, owner, scope or workspace during verification; "
+                            "the result was not recorded. Verify the current task again")
         if tested is not None:
             # Kanıt TEST EDİLEN commit'in ağacına bağlanır. Koşu sırasında dal ilerlediyse ya da
             # commit'lenmemiş görev içeriği oluştuysa kanıt hiçbir commit'le eşleşmez (yeniden koşulur).
@@ -517,8 +543,10 @@ def run_task_tests(project: Path, store: TaskStore, task_id: str, session: str |
             evidence["fingerprint"] = tested["tree"] if unchanged else f"changed-during-test:{now_utc().isoformat()}"
             evidence["commit"] = tested["commit"]
         else:
-            # Ortak ağaç: koşu bittikten sonraki içerik; tamamlanırken aynı olmalı.
-            evidence["fingerprint"] = fingerprint(project, current)
+            ending_fp = fingerprint(project, current)
+            evidence["fingerprint"] = (starting_fp if starting_fp and starting_fp == ending_fp else
+                                       (f"changed-during-test:{now_utc().isoformat()}"
+                                        if starting_fp and ending_fp else None))
         task = board.record_test(task_id, evidence, max_attempts=settings["self_healing"]["max_attempts"],
                                  now=now_utc(), session=session)
         entry = task.evidence[-1]
@@ -526,6 +554,13 @@ def run_task_tests(project: Path, store: TaskStore, task_id: str, session: str |
     metrics.record(project, "verification", task=task.id, agent=task.agent, session=session,
                    exit_code=entry["exit_code"], duration_s=entry["duration_s"])
     record_test_result(project, task, entry)
+    try:
+        from agentnexus import learning
+        learning.observe_test(project, task, entry, settings)
+    except Exception:   # öğrenme kaydı test kanıtını ya da akışı asla etkilemez
+        if learning.strict():
+            raise
+        pass
     return task, entry
 
 
@@ -571,6 +606,9 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
         return EXIT_ERROR, (f"{task_id} is {task.state}; only running, reviewing or testing tasks can "
                             "be finished"), {"completed": False}
     ws = ws_of(task)
+    if ws and (ws.get("removed") or not ws.get("path") or not Path(ws["path"]).is_dir()):
+        return EXIT_ERROR, f"{task_id}: task workspace is unavailable; restore it before completion", {
+            "completed": False}
     ws_path = Path(ws["path"]) if ws and Path(ws.get("path", "")).is_dir() else None
     out: list[str] = []
     checkpoint: dict | None = None
@@ -621,7 +659,7 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
         checkpoint = {"commit": workspace._rev(ws_path, "HEAD"), "tree": workspace.tree_of(ws_path, "HEAD")}
     diff = changed(project, task)
     observed = _guards_observed(project, task)
-    results = gates.evaluate(task, settings, fp, observed, diff)
+    results = gates.evaluate(task, settings, fp, observed, diff, scope_root=work_dir(project, task))
     if not gates.passed(results):
         text = "\n".join([f"Cannot complete {task_id}:"] + _gate_lines(results))
         failed = {r.gate for r in results if r.status == gates.FAIL}
@@ -661,6 +699,9 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                     workspace.link_shared_paths(state.canonical_root(project), integ_path, settings)
                     try:
                         post = run_verification(command, integ_path, timeout)
+                        if workspace.tree_of(integ_path, "HEAD") != merged["tree"] \
+                                or workspace.dirty_paths(integ_path, None, settings):
+                            raise VerifyError("integrated content changed during verification; verify again")
                     except VerifyError as exc:
                         workspace.rollback_integration(project, merged["previous"], settings)
                         return EXIT_ERROR, f"{task_id}: could not verify the integrated result: {exc}", {
@@ -695,7 +736,7 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                 with store.transaction(f"task finish {task_id}") as board:
                     board.record_note(task_id, "integration", note, now_utc())
                     results = board.complete(task_id, settings, session=session, now=now_utc(), fingerprint=fp,
-                                             guards_observed=observed, changed=diff)
+                                             guards_observed=observed, changed=diff, scope_root=ws_path)
                     current = board.get(task_id)
                     current.workspace = {**(current.workspace or {}), "integrated": merged["commit"],
                                          "tree": checkpoint["tree"], "changed": (diff or [])[:500]}
@@ -730,8 +771,9 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                            "applies them with 'agentnexus integrate --apply'")
     else:
         with store.transaction(f"task finish {task_id}") as board:
-            results = board.complete(task_id, settings, session=session, now=now_utc(), fingerprint=fp,
-                                     guards_observed=observed, changed=diff)
+            current_fp = fingerprint(project, board.get(task_id))
+            results = board.complete(task_id, settings, session=session, now=now_utc(), fingerprint=current_fp,
+                                     guards_observed=observed, changed=diff, scope_root=project)
             _write_board(project, board)
     task = store.load().get(task_id)
     metrics.record(project, "task_completed", task=task.id, agent=task.agent, session=session)
@@ -742,6 +784,13 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                      for f in store.load().get(ref.partition(":")[0]).findings if f["id"] == ref.partition(":")[2])]
     if closed:
         out.append(f"  findings closed with this task's evidence: {', '.join(closed)}")
+    try:
+        from agentnexus import learning
+        out += ["  " + line for line in learning.harvest(project, task, store.load(), settings)]
+    except Exception:   # görev zaten tamamlandı; öğrenme kaydı başarısız olsa da sonuç değişmez
+        if learning.strict():
+            raise
+        pass
     try:
         append_memory(project, "progress.md", summary + "\n" + "\n".join(
             [line.strip() for line in out] + [f"{r.gate}: {r.detail}" for r in results if r.status != gates.SKIP]))
@@ -898,6 +947,19 @@ def cmd_brief(args: argparse.Namespace) -> int:
     temp = temporary_workspace(project)
     if temp:
         lines.insert(1, f"WARNING: {temp['reason']}")
+    try:   # yalnız kullanıcının bir kararı bekleniyorsa tek satır (aksi hâlde hiçbir şey eklenmez)
+        from agentnexus import learning
+        if learning.enabled(settings) and learning.LearningStore(project, settings).exists():
+            learned = learning.summary(project, settings)
+            if learned["awaiting_approval"] or learned["conflicting"]:
+                lines.append("learning: tell the user that "
+                             + ", ".join(learned["awaiting_approval"] + learned["conflicting"])
+                             + " wait(s) for their decision ('agentnexus learn list', then 'agentnexus learn "
+                             "approve|reject <ID>' in their own terminal)")
+    except Exception:
+        if learning.strict():
+            raise
+        pass
 
     def described(t) -> str:
         holder = board.current_claim(t)

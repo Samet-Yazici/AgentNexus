@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  AGENTNEXUS_LIVE: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+
 permissions:
   contents: read
 
@@ -44,6 +48,27 @@ jobs:
       - name: Test with a non-UTF-8 console encoding
         shell: bash
         run: PYTHONIOENCODING=cp1252 python -m pytest -q -k "non_utf8 or console or redact"
+      - name: Check the packaged Windows pilot without model calls
+        if: matrix.python-version == '3.12'
+        shell: bash
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir "$RUNNER_TEMP/agentnexus-wheel"
+          python scripts/build_windows_pilot.py --wheel-dir "$RUNNER_TEMP/agentnexus-wheel" --output-dir "$RUNNER_TEMP/agentnexus-pilot"
+          python - <<'EOF'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import os, subprocess, sys, json
+          pilot = Path(os.environ["RUNNER_TEMP"]) / "agentnexus-pilot"
+          with ZipFile(next(pilot.glob("*.zip"))) as archive:
+              archive.extractall(pilot / "unpacked")
+          check = next((pilot / "unpacked").glob("*/windows_kontrol.py"))
+          subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(check)], check=True)
+          result = json.loads((check.parent / "KONTROL-SONUCU.json").read_text(encoding="utf-8"))
+          assert result["ok"], result
+          if sys.platform == "win32":
+              assert result["native_windows_checked"], result
+          EOF
       - name: CLI smoke test (temporary config dir)
         shell: bash
         run: |

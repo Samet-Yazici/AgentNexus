@@ -10,6 +10,9 @@ from __future__ import annotations
 import fnmatch
 import shlex
 from dataclasses import dataclass
+from pathlib import Path
+
+from agentnexus.fsutil import scope_contains
 
 from agentnexus.profiles import (
     APPROVER_ROLES,
@@ -64,23 +67,18 @@ def review_required(task, settings: dict, changed: list[dict] | None = None) -> 
     return task.priority in settings["quality_gates"]["review_priorities"]
 
 
-def _in_scope(path: str, scopes: list[str]) -> bool:
-    folded = path.casefold()
-    for scope in scopes:
-        s = scope.casefold()
-        if s == "" or folded == s or folded.startswith(s + "/"):
-            return True
-    return False
+def _in_scope(path: str, scopes: list[str], root: Path | None = None) -> bool:
+    return any(scope_contains(path, scope, root) for scope in scopes)
 
 
-def scope_gate(task, changed: list[dict]) -> GateResult:
+def scope_gate(task, changed: list[dict], scope_root: Path | None = None) -> GateResult:
     """Görevin GERÇEKTEN değiştirdiği yollar, bildirdiği kapsamın içinde mi?
 
     Girdi, görev dalının git farkıdır: Bash ile yapılan değişiklikleri de görür.
     """
     scopes = task.write_scopes()
     paths = [c.get("path", "") for c in changed]
-    outside = [p for p in paths if not _in_scope(p, scopes)] if task.writes else paths
+    outside = [p for p in paths if not _in_scope(p, scopes, scope_root)] if task.writes else paths
     if outside:
         shown = ", ".join(outside[:10]) + (f" (+{len(outside) - 10} more)" if len(outside) > 10 else "")
         return GateResult("scope", FAIL,
@@ -88,6 +86,18 @@ def scope_gate(task, changed: list[dict]) -> GateResult:
                           f"if they belong to this task — widen the scope with 'agentnexus task scope {task.id} "
                           "--add <path>'")
     return GateResult("scope", PASS, f"{len(paths)} changed path(s), all inside the declared files")
+
+
+def matching_failing_runs(task, green: dict) -> list[dict]:
+    """Aynı komutun daha önce gerçekten başarısız olduğu koşular (eski tur olabilir)."""
+    return sorted((e for e in task.evidence
+                   if e.get("kind") in ("test", "baseline") and e.get("source") == "executed"
+                   and e.get("exit_code") not in (0, None)
+                   and (e.get("started_at") or e.get("at", ""))
+                   < (green.get("started_at") or green.get("at", ""))
+                   and list(e.get("command", [])) == list(green.get("command", []))
+                   and not str(e.get("fingerprint") or "").startswith(("changed-during-test:", "uncommitted:"))),
+                  key=lambda e: e.get("started_at") or e.get("at", ""))
 
 
 def reproduction_gate(task, settings: dict) -> GateResult | None:
@@ -107,10 +117,7 @@ def reproduction_gate(task, settings: dict) -> GateResult | None:
     if not passing:
         return GateResult("reproduction", FAIL, "no passing run yet for this fix")
     green = passing[-1]
-    reds = [e for e in task.evidence if e.get("kind") in ("test", "baseline") and e.get("source") == "executed"
-            and e.get("exit_code") not in (0, None)
-            and e.get("started_at", e["at"]) < green.get("started_at", green["at"])
-            and list(e.get("command", [])) == list(green.get("command", []))]
+    reds = matching_failing_runs(task, green)
     if not reds:
         return GateResult(
             "reproduction", FAIL,
@@ -141,7 +148,12 @@ def _stale_note(task, kind: str, roles: frozenset[str] | None = None) -> str:
 def _fingerprint_problem(evidence: dict, fingerprint: str | None, what: str) -> str | None:
     """Kanıt alındığındaki dosya içeriği ile şimdiki içerik aynı mı?"""
     recorded = evidence.get("fingerprint")
-    if recorded and fingerprint and recorded != fingerprint:
+    if not recorded or not fingerprint:
+        return (f"content fingerprint unavailable for {what} ({evidence['id']}); verify readable, bounded, "
+                "link-free task files and run it again")
+    if str(recorded).startswith(("changed-during-test:", "uncommitted:")):
+        return f"content changed during {what} ({evidence['id']}); run it again"
+    if recorded != fingerprint:
         return f"files in the task's scope changed after {what} ({evidence['id']}); run it again"
     return None
 
@@ -205,12 +217,31 @@ def approval_required(task, settings: dict) -> bool:
     return task.priority in settings["quality_gates"]["approval_priorities"]
 
 
+def _independent_review_verified(task, evidence: dict, scope_root: Path | None = None) -> bool:
+    if evidence.get("reviewer") == "user":
+        return evidence.get("verification_source") in USER_SOURCES
+    binding = evidence.get("verified_review")
+    if scope_root is not None:
+        from agentnexus.state import project_id
+        if not isinstance(binding, dict) or binding.get("project_id") != project_id(scope_root):
+            return False
+    return (evidence.get("verification_source") == "claude-code-review-transcript"
+            and evidence.get("review_agent_type") == "nexus-" + evidence.get("reviewer", "")
+            and bool(evidence.get("review_report_id")) and isinstance(binding, dict)
+            and bool(evidence.get("session")) and evidence.get("review_session") == evidence.get("session")
+            and bool(binding.get("project_id"))
+            and binding.get("task_id") == task.id and binding.get("epoch") == evidence.get("epoch")
+            and bool(binding.get("fingerprint")) and binding.get("fingerprint") == evidence.get("fingerprint")
+            and binding.get("verdict") == evidence.get("verdict"))
+
+
 def evaluate(task, settings: dict, fingerprint: str | None = None,
-             guards_observed: bool | None = None, changed: list[dict] | None = None) -> list[GateResult]:
+             guards_observed: bool | None = None, changed: list[dict] | None = None,
+             *, scope_root: Path | None = None) -> list[GateResult]:
     """Kapıları değerlendirir.
 
-    `fingerprint`: görevin dosya kapsamının şu anki içerik özeti (yoksa içerik
-    karşılaştırması yapılmaz ve kapı yalnız tur/zaman kurallarına dayanır).
+    `fingerprint`: görevin dosya kapsamının şu anki içerik özeti. Yazan görevde
+    zorunlu kanıtın özeti yoksa kapı geçmez; saf çağrılarda da aynı kural geçerlidir.
     """
     results: list[GateResult] = []
     last_attempt = task.attempts[-1]["at"] if task.attempts else ""
@@ -218,7 +249,7 @@ def evaluate(task, settings: dict, fingerprint: str | None = None,
     # 0. Kapsam: görev çalışma alanı varsa GERÇEK fark bildirilen dosyalarla karşılaştırılır.
     #    `changed is None`: ortak çalışma ağacı (fark bilinmiyor) → kapı değerlendirilmez.
     if changed is not None:
-        results.append(scope_gate(task, changed))
+        results.append(scope_gate(task, changed, scope_root))
 
     # 1. Testler: güncel turun, en son BAŞLAYAN test kanıtı AgentNexus'un koştuğu ve
     #    geçen bir çalıştırma olmalı; son düzeltmeden sonra başlamış ve kapsamdaki
@@ -277,7 +308,10 @@ def evaluate(task, settings: dict, fingerprint: str | None = None,
         for e in task.evidence:
             if e.get("kind") == "review" and e.get("reviewer") in REVIEWER_ROLES:
                 last_word[e["reviewer"]] = e
-        objecting = sorted(r for r, e in last_word.items() if e.get("verdict") != "approve")
+        objectors = {e.get("reviewer") for e in task.evidence if e.get("kind") == "review"
+                     and e.get("verdict") == "changes-requested"}
+        objecting = sorted(r for r, e in last_word.items() if e.get("verdict") != "approve"
+                           or (r in objectors and not _independent_review_verified(task, e, scope_root)))
         implementer = f"nexus-{task.agent}" if task.agent else None
         if objecting:
             results.append(GateResult("review", FAIL, "changes requested by " + ", ".join(objecting)
@@ -300,8 +334,13 @@ def evaluate(task, settings: dict, fingerprint: str | None = None,
                                                       f"({implementer}), not by an independent reviewer"))
         elif last_attempt and latest["at"] <= last_attempt:
             results.append(GateResult("review", FAIL, "code was corrected after the last review"))
-        elif _fingerprint_problem(latest, fingerprint, "the last review"):
+        elif task.writes and _fingerprint_problem(latest, fingerprint, "the last review"):
             results.append(GateResult("review", FAIL, _fingerprint_problem(latest, fingerprint, "the last review")))
+        elif not _independent_review_verified(task, latest, scope_root):
+            results.append(GateResult("review", FAIL, "independent review is unverified; give a fresh review packet "
+                                      "to the named reviewer/security agent, then record its exact verdict "
+                                      "and run 'agentnexus task verify-approval', or use 'agentnexus task approve' "
+                                      "in your own terminal"))
         else:
             results.append(GateResult("review", PASS, f"{latest['id']}: approved by {latest.get('reviewer')}"))
     else:
@@ -322,7 +361,7 @@ def evaluate(task, settings: dict, fingerprint: str | None = None,
             results.append(GateResult("approval", FAIL, f"latest final-approval verdict: {latest.get('verdict')}"))
         elif last_attempt and latest["at"] <= last_attempt:
             results.append(GateResult("approval", FAIL, "code was corrected after the final approval"))
-        elif _fingerprint_problem(latest, fingerprint, "the final approval"):
+        elif task.writes and _fingerprint_problem(latest, fingerprint, "the final approval"):
             results.append(GateResult("approval", FAIL, _fingerprint_problem(latest, fingerprint,
                                                                              "the final approval")))
         elif latest.get("reviewer") == "user":

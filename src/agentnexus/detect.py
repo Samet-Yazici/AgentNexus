@@ -54,6 +54,23 @@ def find_project_root(start: Path) -> Path | None:
     return None
 
 
+def belongs_to_project(path: Path, project_root: Path) -> bool:
+    """Alt dizin ve görev worktree'si kabul edilir; iç içe bağımsız proje edilmez.
+
+    Henüz başlatılmamış test/keşif köklerinde de fiziksel dizin sınırı korunur.
+    Bu kontrol dosya erişimini sandbox'a dönüştürmez.
+    """
+    from agentnexus.state import canonical_root
+    try:
+        root = canonical_root(project_root)
+        candidate = canonical_root(path)
+        candidate.relative_to(root)
+        owner = find_project_root(candidate)
+        return owner is None or owner == root
+    except (ValueError, OSError):
+        return False
+
+
 def _git_root(start: Path) -> Path | None:
     start = start.resolve()
     home = Path.home().resolve()

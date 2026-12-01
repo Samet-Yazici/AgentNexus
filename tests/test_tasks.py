@@ -21,6 +21,8 @@ from agentnexus.tasks import (
 
 T0 = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
 SETTINGS = copy.deepcopy(DEFAULTS)
+# Saf Board testleri dosya okumaz; kanıt ve değerlendirme aynı fixture içeriğine bağlıdır.
+CONTENT = "fixture-content"
 
 
 def at(minutes=0):
@@ -28,7 +30,8 @@ def at(minutes=0):
 
 
 def passing():
-    return {"source": "executed", "command": ["pytest"], "exit_code": 0, "duration_s": 1.0, "failing": [], "tail": ""}
+    return {"source": "executed", "command": ["pytest"], "exit_code": 0, "duration_s": 1.0,
+            "failing": [], "tail": "", "fingerprint": CONTENT}
 
 
 def failing():
@@ -128,7 +131,7 @@ def test_topological_order_and_dependency_unlock():
     assert order.index("T-0001") < order.index("T-0002")
     b.start("T-0001", session="s", now=at())
     b.record_test("T-0001", passing(), max_attempts=3, now=at(1))
-    b.complete("T-0001", SETTINGS, session="s", now=at(2))
+    b.complete("T-0001", SETTINGS, session="s", now=at(2), fingerprint=CONTENT)
     assert [t.id for t in b.ready()] == ["T-0002"]
 
 
@@ -161,15 +164,17 @@ def test_illegal_transitions_rejected():
         b.transition("T-0001", "done", session=None, now=at())
 
 
-def test_full_lifecycle_states():
+def test_full_lifecycle_states(tmp_path, isolated_home):
+    from test_approvals import write_review_report
     b = board_with(("a", {"priority": "high"}))
     b.start("T-0001", session="s", now=at())
     assert b.get("T-0001").state == RUNNING
     b.record_test("T-0001", passing(), max_attempts=3, now=at(1))
     assert b.get("T-0001").state == TESTING
     b.transition("T-0001", REVIEWING, session="s", now=at(2))
-    b.record_review("T-0001", reviewer="nexus-reviewer", verdict="approve", summary="ok", now=at(3))
-    b.complete("T-0001", SETTINGS, session="s", now=at(4))
+    b.record_review("T-0001", reviewer="nexus-reviewer", verdict="approve", summary="ok", now=at(3), fingerprint=CONTENT)
+    write_review_report(isolated_home, tmp_path, b.get("T-0001"), authenticate=True)
+    b.complete("T-0001", SETTINGS, session="s", now=at(4), fingerprint=CONTENT)
     t = b.get("T-0001")
     assert t.state == COMPLETED
     assert [h["to"] for h in t.history] == [PENDING, RUNNING, TESTING, REVIEWING, COMPLETED]
@@ -178,14 +183,14 @@ def test_full_lifecycle_states():
 def test_completed_tasks_are_immutable():
     b = board_with(("a", {"requires_tests": False}))
     b.start("T-0001", session="s", now=at())
-    b.complete("T-0001", SETTINGS, session="s", now=at(1))
+    b.complete("T-0001", SETTINGS, session="s", now=at(1), fingerprint=CONTENT)
     for action in (
         lambda: b.start("T-0001", session="s", now=at()),
         lambda: b.transition("T-0001", RUNNING, session="s", now=at()),
         lambda: b.record_test("T-0001", passing(), max_attempts=3, now=at()),
         lambda: b.add_finding("T-0001", severity="low", summary="x", agent=None, now=at()),
         lambda: b.fail("T-0001", reason="x", session="s", now=at()),
-        lambda: b.complete("T-0001", SETTINGS, session="s", now=at()),
+        lambda: b.complete("T-0001", SETTINGS, session="s", now=at(), fingerprint=CONTENT),
     ):
         with pytest.raises(TaskError):
             action()
@@ -276,7 +281,7 @@ def test_parallel_batch_is_conflict_free_and_respects_running():
 # --- kalite kapıları ---------------------------------------------------------
 
 def _gate(b, tid):
-    return {r.gate: r.status for r in gates.evaluate(b.get(tid), SETTINGS)}
+    return {r.gate: r.status for r in gates.evaluate(b.get(tid), SETTINGS, fingerprint=CONTENT)}
 
 
 def test_tests_gate_requires_executed_passing_run():
@@ -298,7 +303,7 @@ def test_latest_test_run_wins():
     b.record_test("T-0001", passing(), max_attempts=3, now=at(1))
     b.record_test("T-0001", failing(), max_attempts=3, now=at(2))
     with pytest.raises(GateError):
-        b.complete("T-0001", SETTINGS, session="s", now=at(3))
+        b.complete("T-0001", SETTINGS, session="s", now=at(3), fingerprint=CONTENT)
 
 
 def test_correction_after_passing_run_requires_new_run():
@@ -317,16 +322,18 @@ def test_tests_not_required_for_docs_and_read_only_roles():
     assert _gate(b, "T-0003")["tests"] == gates.FAIL
 
 
-def test_significant_change_requires_independent_approval():
+def test_significant_change_requires_independent_approval(tmp_path, isolated_home):
+    from test_approvals import write_review_report
     b = board_with(("a", {"agent": "developer", "priority": "critical"}))
     b.start("T-0001", session="s", now=at())
     b.record_test("T-0001", passing(), max_attempts=3, now=at(1))
     assert _gate(b, "T-0001")["review"] == gates.FAIL
-    b.record_review("T-0001", reviewer="developer", verdict="approve", summary="self", now=at(2))
+    b.record_review("T-0001", reviewer="developer", verdict="approve", summary="self", now=at(2), fingerprint=CONTENT)
     assert _gate(b, "T-0001")["review"] == gates.FAIL  # bağımsız değil
-    b.record_review("T-0001", reviewer="reviewer", verdict="changes-requested", summary="", now=at(3))
+    b.record_review("T-0001", reviewer="reviewer", verdict="changes-requested", summary="", now=at(3), fingerprint=CONTENT)
     assert _gate(b, "T-0001")["review"] == gates.FAIL
-    b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=at(4))
+    b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=at(4), fingerprint=CONTENT)
+    write_review_report(isolated_home, tmp_path, b.get("T-0001"), authenticate=True)
     assert _gate(b, "T-0001")["review"] == gates.PASS
 
 
@@ -343,12 +350,12 @@ def test_unresolved_critical_finding_blocks_completion():
     b.add_finding("T-0001", severity="high", summary="meh", agent="reviewer", now=at())
     b.add_finding("T-0001", severity="critical", summary="RCE", agent="security", now=at())
     with pytest.raises(GateError) as exc:
-        b.complete("T-0001", SETTINGS, session="s", now=at(1))
+        b.complete("T-0001", SETTINGS, session="s", now=at(1), fingerprint=CONTENT)
     assert "F-2" in str(exc.value) and "F-1" not in str(exc.value)
     with pytest.raises(TaskError):
         b.resolve_finding("T-0001", "F-2", note="", now=at())
     b.resolve_finding("T-0001", "F-2", note="patched", now=at(2))
-    b.complete("T-0001", SETTINGS, session="s", now=at(3))
+    b.complete("T-0001", SETTINGS, session="s", now=at(3), fingerprint=CONTENT)
 
 
 def test_blocking_severities_are_configurable():
@@ -357,7 +364,7 @@ def test_blocking_severities_are_configurable():
     b.start("T-0001", session="s", now=at())
     b.add_finding("T-0001", severity="high", summary="x", agent=None, now=at())
     with pytest.raises(GateError):
-        b.complete("T-0001", settings, session="s", now=at(1))
+        b.complete("T-0001", settings, session="s", now=at(1), fingerprint=CONTENT)
 
 
 def test_gate_failure_leaves_task_unchanged():
@@ -365,7 +372,7 @@ def test_gate_failure_leaves_task_unchanged():
     b.start("T-0001", session="s", now=at())
     before = b.to_json()
     with pytest.raises(GateError):
-        b.complete("T-0001", SETTINGS, session="s", now=at(1))
+        b.complete("T-0001", SETTINGS, session="s", now=at(1), fingerprint=CONTENT)
     assert b.to_json() == before
 
 
@@ -455,7 +462,7 @@ def test_interrupted_only_when_heartbeat_is_stale():
 def test_recover_preserves_evidence_attempts_and_completed_work():
     b = board_with(("done", {"requires_tests": False}), "wip")
     b.start("T-0001", session="old", now=at())
-    b.complete("T-0001", SETTINGS, session="old", now=at(1))
+    b.complete("T-0001", SETTINGS, session="old", now=at(1), fingerprint=CONTENT)
     b.start("T-0002", session="old", now=at(2))
     b.record_test("T-0002", failing(), max_attempts=3, now=at(3))
     b.attempt("T-0002", agent="debugger", note="half done", max_attempts=3, session="old", now=at(4))
@@ -573,18 +580,18 @@ def test_symlinked_task_file_is_refused(project, tmp_path):
 def test_review_invalidated_by_later_correction():
     b = board_with(("a", {"agent": "developer", "priority": "high"}))
     b.start("T-0001", session="s", now=at())
-    b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=at(1))
+    b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=at(1), fingerprint=CONTENT)
     b.attempt("T-0001", agent="debugger", note="rewrite", max_attempts=3, session="s", now=at(2))
     b.record_test("T-0001", passing() | {"started_at": at(3).isoformat()}, max_attempts=3, now=at(3))
     with pytest.raises(GateError, match="no longer count"):   # düzeltme yeni tur başlatır
-        b.complete("T-0001", SETTINGS, session="s", now=at(4))
+        b.complete("T-0001", SETTINGS, session="s", now=at(4), fingerprint=CONTENT)
 
 
 @pytest.mark.parametrize("reviewer", ["developer", "developer-2", "anyone"])
 def test_only_accepted_reviewers_count(reviewer):
     b = board_with(("a", {"priority": "critical", "requires_tests": False}))  # ajan atanmamış
     b.start("T-0001", session="s", now=at())
-    b.record_review("T-0001", reviewer=reviewer, verdict="approve", summary="", now=at(1))
+    b.record_review("T-0001", reviewer=reviewer, verdict="approve", summary="", now=at(1), fingerprint=CONTENT)
     assert _gate(b, "T-0001")["review"] == gates.FAIL
 
 
@@ -594,10 +601,10 @@ def test_user_approval_is_accepted_only_when_interactive():
     b = board_with(("a", {"priority": "critical", "requires_tests": False}))
     b.start("T-0001", session="s", now=at())
     with pytest.raises(TaskError, match="interactively"):
-        b.record_review("T-0001", reviewer="user", verdict="approve", summary="agent pretending", now=at(1))
+        b.record_review("T-0001", reviewer="user", verdict="approve", summary="agent pretending", now=at(1), fingerprint=CONTENT)
     assert _gate(b, "T-0001")["review"] == gates.FAIL
     b.record_review("T-0001", reviewer="user", verdict="approve", summary="looked at diff", now=at(1),
-                    user_confirmed=True)
+                    user_confirmed=True, fingerprint=CONTENT)
     assert _gate(b, "T-0001")["review"] == gates.PASS
     assert _gate(b, "T-0001")["approval"] == gates.PASS
 
@@ -607,16 +614,16 @@ def test_configured_test_command_must_match():
     b = board_with("a")
     b.start("T-0001", session="s", now=at())
     b.record_test("T-0001", passing() | {"command": ["true"]}, max_attempts=3, now=at(1))
-    assert {r.gate: r.status for r in gates.evaluate(b.get("T-0001"), settings)}["tests"] == gates.FAIL
+    assert {r.gate: r.status for r in gates.evaluate(b.get("T-0001"), settings, fingerprint=CONTENT)}["tests"] == gates.FAIL
     b.record_test("T-0001", passing() | {"command": ["pytest", "-q"]}, max_attempts=3, now=at(2))
-    assert {r.gate: r.status for r in gates.evaluate(b.get("T-0001"), settings)}["tests"] == gates.PASS
+    assert {r.gate: r.status for r in gates.evaluate(b.get("T-0001"), settings, fingerprint=CONTENT)}["tests"] == gates.PASS
 
 
 def test_unconfigured_test_command_is_disclosed():
     b = board_with("a")
     b.start("T-0001", session="s", now=at())
     b.record_test("T-0001", passing(), max_attempts=3, now=at(1))
-    detail = next(r.detail for r in gates.evaluate(b.get("T-0001"), SETTINGS) if r.gate == "tests")
+    detail = next(r.detail for r in gates.evaluate(b.get("T-0001"), SETTINGS, fingerprint=CONTENT) if r.gate == "tests")
     assert "test_command configured" in detail
 
 
@@ -647,7 +654,7 @@ def test_test_run_started_before_correction_does_not_count():
 def test_completed_task_dependencies_are_immutable():
     b = board_with(("a", {"requires_tests": False}), "b")
     b.start("T-0001", session="s", now=at())
-    b.complete("T-0001", SETTINGS, session="s", now=at(1))
+    b.complete("T-0001", SETTINGS, session="s", now=at(1), fingerprint=CONTENT)
     with pytest.raises(TaskError):
         b.set_depends("T-0001", ["T-0002"], at(2))
 
