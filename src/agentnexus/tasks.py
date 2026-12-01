@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Iterator
 
 from agentnexus import gates, state
-from agentnexus.fsutil import LockTimeout, atomic_write_text, file_lock, safe_join
+from agentnexus.fsutil import LockTimeout, atomic_write_text, file_lock, safe_join, scope_conflict_key
 from agentnexus.memory import MEMORY_DIRNAME
 from agentnexus.profiles import READ_ONLY_ROLES, ROLES
 from agentnexus.settings import PRIORITIES, SEVERITIES
@@ -135,7 +135,7 @@ def normalize_scope(path: str) -> str:
 
 def scopes_overlap(a: str, b: str) -> bool:
     # macOS/Windows dosya sistemleri büyük/küçük harfe duyarsızdır: muhafazakâr karşılaştır.
-    a, b = a.casefold(), b.casefold()
+    a, b = scope_conflict_key(a), scope_conflict_key(b)
     if a == "" or b == "" or a == b:
         return True
     return a.startswith(b + "/") or b.startswith(a + "/")
@@ -763,6 +763,8 @@ class Board:
           Doğrulanana kadar `verified_runtime_model` boştur.
         * `user`: yalnız etkileşimli terminal onayıyla (`user_confirmed`) kabul
           edilir; bir ajanın kullanıcı adına onay yazması reddedilir.
+        * `reviewer`/`security`: bildirilen karar kaydedilir; bağımsız ajanın
+          son transcript yanıtı doğrulanmadan gerekli inceleme kapısını geçmez.
         """
         task = self.get(task_id)
         self._require_open(task)
@@ -801,6 +803,10 @@ class Board:
                 "verification_source": None,
                 "verified_at": None,
             })
+        elif reviewer in ("reviewer", "security"):
+            entry.update({"verification_source": None, "verified_at": None,
+                          "review_agent_type": None, "review_report_id": None,
+                          "verified_review": None, "review_session": None})
         elif reviewer == "user":
             entry.update({"source": "interactive", "verification_source": user_source,
                           "verified_at": iso(now)})
@@ -979,7 +985,7 @@ class Board:
 
     def complete(self, task_id: str, settings: dict, *, session: str | None, now: datetime,
                  fingerprint: str | None = None, guards_observed: bool | None = None,
-                 changed: list[dict] | None = None) -> list[gates.GateResult]:
+                 changed: list[dict] | None = None, scope_root: Path | None = None) -> list[gates.GateResult]:
         """Kalite kapıları geçerse görevi tamamlar.
 
         `fingerprint`: görevin dosya kapsamının ŞU ANKİ içerik özeti (CLI hesaplar).
@@ -993,7 +999,7 @@ class Board:
         self._check_owner(task, session)
         if not self.deps_completed(task):
             raise TaskError(f"{task_id} has unfinished dependencies")
-        results = gates.evaluate(task, settings, fingerprint, guards_observed, changed)
+        results = gates.evaluate(task, settings, fingerprint, guards_observed, changed, scope_root=scope_root)
         if not gates.passed(results):
             raise GateError(task_id, results)
         task.session = None
@@ -1159,13 +1165,11 @@ class TaskStore:
         if not root.is_dir():
             raise TaskError(f"{root} not found (run 'agentnexus init')")
         try:
-            lock = state.ensure_state_dir(self.project_dir) / state.LOCK_NAME
-        except state.StateError as exc:
-            raise TaskError(str(exc)) from exc
-        try:
-            with file_lock(lock, self.lock_timeout):
-                yield
-        except LockTimeout as exc:
+            with state.project_lock(self.project_dir, self.lock_timeout):
+                lock = state.ensure_state_dir(self.project_dir) / state.LOCK_NAME
+                with file_lock(lock, self.lock_timeout):
+                    yield
+        except (LockTimeout, state.StateError) as exc:
             raise TaskError(str(exc)) from exc
 
     def migrate_legacy(self) -> Path | None:

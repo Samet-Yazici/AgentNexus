@@ -297,14 +297,15 @@ def test_fallback_refuses_user_edited_orchestrator(installed, capsys):
 def test_restricted_orchestrator_cannot_give_final_approval(installed, capsys, isolated_home):
     """v0.2.1: kısıtlılık artık YAPILANDIRILMIŞ modele değil, transcript'ten doğrulanan
     çalışma modeline göre değerlendirilir (ayrıntılı testler: test_approvals.py)."""
-    from test_approvals import SESSION, mark_guards, write_transcript
+    from test_approvals import SESSION, mark_guards, write_transcript, write_review_report
 
     run("orchestrator", "use", "sonnet", "--project-dir", installed)
     run("task", "add", "core schema", "--priority", "critical", "--no-tests", "--project-dir", installed)
     run("task", "start", "T-0001", "--project-dir", installed, "--session", SESSION)
     mark_guards(installed)   # koruyucu hook'lar görev sırasında çalıştı
     run("task", "review", "T-0001", "--reviewer", "nexus-reviewer", "--verdict", "approve",
-        "--project-dir", installed)
+        "--project-dir", installed, "--session", SESSION)
+    write_review_report(isolated_home, installed)
     run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve",
         "--project-dir", installed, "--session", SESSION)
     write_transcript(isolated_home, installed, model="claude-sonnet-5-5")
@@ -328,8 +329,8 @@ def test_user_can_approve_critical_task_directly():
     b.start("T-0001", session="s", now=now)
     b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=now + timedelta(seconds=1))
     b.record_review("T-0001", reviewer="user", verdict="approve", summary="", now=now + timedelta(seconds=2),
-                    user_confirmed=True)
-    results = {r.gate: r.status for r in gates.evaluate(b.get("T-0001"), DEFAULTS)}
+                    user_confirmed=True, fingerprint="fixture-content")
+    results = {r.gate: r.status for r in gates.evaluate(b.get("T-0001"), DEFAULTS, "fixture-content")}
     assert results["approval"] == gates.PASS and results["review"] == gates.PASS
 
 

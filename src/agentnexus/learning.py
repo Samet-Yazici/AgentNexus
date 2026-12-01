@@ -21,20 +21,26 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
+import tempfile
 import unicodedata
+from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 from agentnexus import state
-from agentnexus.fsutil import file_lock
+from agentnexus.fsutil import file_lock, safe_join, _fsync_dir
 from agentnexus.verify import redact
 
 SCHEMA = 1
+JOURNAL_FORMAT = 2
 DIRNAME = "learning"
 JOURNAL_NAME = "learning.jsonl"
 LOCK_NAME = "learning.lock"
+JOURNAL_ROTATE_BYTES = 8 * 1024 * 1024
+JOURNAL_ROTATE_RECORDS = 256
 
 CANDIDATE, VERIFIED, ACTIVE, CONFLICTING, INVALID, ARCHIVED = (
     "candidate", "verified", "active", "conflicting", "invalid", "archived")
@@ -234,6 +240,17 @@ def screen(text: str, raw: str | None = None) -> tuple[str, str]:
     return "ok", ""
 
 
+def _safe_reason(reason: str) -> str:
+    if len(reason) > MAX_TEXT:
+        return "[reason omitted: too long]"
+    cleaned = clean_text(reason)
+    if len(cleaned) > MAX_TEXT:
+        return "[reason omitted: too long]"
+    if screen(cleaned, reason)[0] == "secret":
+        return "[REDACTED]"
+    return cleaned[:200]
+
+
 def ordered_tokens(text: str) -> tuple[list[str], bool]:
     """(sıralı içerik sözcükleri, olumsuz mu). Yineleme ve çelişki tespiti bunun üzerinden yapılır."""
     words = [w.casefold() for w in _WORD.findall(text.replace("n't", " not").replace("n’t", " not"))]
@@ -421,10 +438,28 @@ def needs_approval(rule: dict) -> bool:
 
 # --- depo ------------------------------------------------------------------------------
 
+class _HistoryView(Mapping):
+    """Eski snapshots API'si; yalnız istenen kuralın geçmişini yükler."""
+
+    def __init__(self, rules, pending, loader):
+        self.rules, self.pending, self.loader = rules, pending, loader
+
+    def __iter__(self):
+        return iter(self.rules)
+
+    def __len__(self):
+        return len(self.rules)
+
+    def __getitem__(self, key):
+        if key not in self.rules:
+            raise KeyError(key)
+        return list(self.loader(key, self.pending))
+
+
 class Book:
     """Günlükten yeniden oynatılan bellek içi görünüm; değişiklikler `pending` olaylarına yazılır."""
 
-    def __init__(self, records: list[dict], cfg: dict, project: str, root: Path | None = None):
+    def __init__(self, records, cfg: dict, project: str, root: Path | None = None, *, history: bool = True):
         self.cfg = cfg
         self.project = project
         self.root = root
@@ -434,17 +469,49 @@ class Book:
         self.rejected: list[dict] = []
         self.pending: list[dict] = []
         self.snapshots: dict[str, list[dict]] = {}
+        self._history = history
+        self._history_loader = None
+        self._persisted: dict[str, dict] = {}
+        self.user_decisions = 0
         for record in records:
             self._apply(record)
 
     def _apply(self, record: dict) -> None:
         kind, data = record.get("type"), record.get("data") or {}
-        if kind == "rule" and data.get("id"):
-            self.rules[data["id"]] = data
+        if record.get("journal_format", 1) not in (1, JOURNAL_FORMAT) \
+                or (kind in ("rule-delta", "checkpoint") and record.get("journal_format") != JOURNAL_FORMAT):
+            raise LearningError("unsupported learning journal format; use a compatible AgentNexus version")
+        if kind == "checkpoint":
+            if data.get("project") != self.project or data.get("schema") != SCHEMA:
+                raise LearningError("learning checkpoint belongs to another project or schema")
+            self.observations = list(data.get("observations", []))
+            self.deliveries = list(data.get("deliveries", []))
+            self.rejected = list(data.get("rejected", []))
+            self.user_decisions = data.get("user_decisions", 0)
+            for rule in data["rules"]:
+                self._apply({"type": "rule", "data": rule})
+            return
+        if record.get("op") in ("approve", "reject", "disable", "rollback"):
+            self.user_decisions += 1
+        if kind in ("rule", "rule-delta") and data.get("id"):
+            if kind == "rule-delta":
+                if data["id"] not in self._persisted:
+                    raise LearningError(f"learning delta has no base rule: {data['id']}")
+                rule = copy.deepcopy(self._persisted[data["id"]])
+                rule.update(copy.deepcopy(data.get("set", {})))
+                for key, values in data.get("append", {}).items():
+                    rule[key].extend(copy.deepcopy(values))
+                for key in data.get("remove", []):
+                    rule.pop(key, None)
+            else:
+                rule = data
+            self.rules[rule["id"]] = rule
+            self._persisted[rule["id"]] = copy.deepcopy(rule)
             # Geçmiş, o anki kaydın KOPYASINI tutar: kural sonradan değişse de eski hâli değişmez.
-            self.snapshots.setdefault(data["id"], []).append(
-                {"seq": record.get("seq"), "at": record.get("at"), "op": record.get("op", ""),
-                 "actor": record.get("actor") or {}, "rule": copy.deepcopy(data)})
+            if self._history:
+                self.snapshots.setdefault(rule["id"], []).append(
+                    {"seq": record.get("seq"), "at": record.get("at"), "op": record.get("op", ""),
+                     "actor": record.get("actor") or {}, "rule": copy.deepcopy(rule)})
         elif kind == "observation":
             self.observations.append(data)
         elif kind == "delivery":
@@ -453,8 +520,35 @@ class Book:
             self.rejected.append(data)
 
     def emit(self, kind: str, op: str, data: dict) -> None:
-        self.pending.append({"type": kind, "op": op, "data": json.loads(json.dumps(data))})
-        self._apply({"type": kind, "op": op, "data": data, "at": state._now(), "actor": state.actor()})
+        if kind == "rule" and data.get("id") in self._persisted:
+            old = self._persisted[data["id"]]
+            changes, appends = {}, {}
+            for key, value in data.items():
+                if key in old and value == old[key]:
+                    continue
+                if isinstance(value, list) and isinstance(old.get(key), list) \
+                        and value[:len(old[key])] == old[key]:
+                    appends[key] = value[len(old[key]):]
+                else:
+                    changes[key] = value
+            data = {"id": data["id"], "set": changes, "append": appends,
+                    "remove": [key for key in old if key not in data]}
+            kind = "rule-delta"
+        event = {"type": kind, "op": op, "journal_format": JOURNAL_FORMAT}
+        self.pending.append({**event, "data": json.loads(json.dumps(data))})
+        self._apply({**event, "data": copy.deepcopy(data), "at": state._now(), "actor": state.actor()})
+
+    def iter_history(self, rule_id: str, *, metadata: bool = False):
+        if self._history_loader is not None:
+            yield from self._history_loader(rule_id, self.pending, metadata=metadata)
+        else:
+            for snap in self.snapshots.get(rule_id, []):
+                yield ({**snap, "rule": {"status": snap["rule"]["status"]}} if metadata else snap)
+
+    def view(self) -> dict:
+        return {"schema": SCHEMA, "project": self.project, "rules": list(self.rules.values()),
+                "observations": self.observations, "deliveries": self.deliveries,
+                "rejected": self.rejected, "user_decisions": self.user_decisions}
 
     def get(self, rule_id: str) -> dict:
         rule = self.rules.get(rule_id.strip().upper())
@@ -493,10 +587,17 @@ class Book:
     def propose(self, *, text: str, kind: str, source: str, files: list[str], roles: list[str], evidence: dict,
                 root: Path, sig: str | None = None, dedupe: bool = True) -> dict:
         """Bir öğrenme adayı kaydeder. Döndürür: {"result": recorded|merged|rejected|dropped, …}."""
+        if len(str(text)) > MAX_TEXT:
+            # Uzun metin harmful olarak arşivlenirse içindeki taranmamış gizli
+            # bilgi de kalıcılaşır. Ham metni ve özetini hiçbir kayda koyma.
+            reason = f"the input is longer than {MAX_TEXT} characters; text not stored"
+            self.emit("rejected", "screen", {"reason": reason, "source": source, "task": evidence.get("task"),
+                                             "at": state._now()})
+            return {"result": "rejected", "reason": reason}
         raw = unicodedata.normalize("NFKC", str(text))
         text = clean_text(text)
         verdict, reason = screen(text, raw)
-        if verdict == "secret":
+        if verdict == "secret" or len(text) > MAX_TEXT:
             # Metin SAKLANMAZ; özeti de saklanmaz (tahmin edilen bir gizli bilginin doğrulanmasına yarardı).
             self.emit("rejected", "screen", {"reason": reason, "source": source, "task": evidence.get("task"),
                                              "at": state._now()})
@@ -595,7 +696,23 @@ class Book:
         rule["conflicts_with"] = []
         return touched
 
-    def approve(self, rule_id: str, root: Path) -> dict:
+    def approval_digest(self, rule_id: str, root: Path) -> str:
+        """Gösterilen karar bağlamı: kural, etkilenen karşıt kurallar ve güncel temel.
+
+        Alakasız bir kuralın eklenmesi onayı geçersiz kılmaz. Bu özet kullanıcı
+        onayını güncel içeriğe bağlar; yerel dosyalara karşı kimlik doğrulama değildir.
+        """
+        rule = self.get(rule_id)
+        context = {"project": self.project, "rule": rule,
+                   "partners": {pid: self.rules.get(pid) for pid in rule.get("conflicts_with", [])},
+                   "basis": basis_of(root, rule["scope"]["files"])}
+        raw = json.dumps(context, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def approve(self, rule_id: str, root: Path, *, expected_digest: str | None = None) -> dict:
+        if expected_digest is not None and self.approval_digest(rule_id, root) != expected_digest:
+            raise LearningError(f"{rule_id} changed while you were reviewing it; nothing approved. "
+                                "Run 'agentnexus learn approve' again to review the current rule and scope")
         rule = self.get(rule_id)
         if rule.get("harmful"):
             raise LearningError(f"{rule['id']} cannot be activated: {rule['harmful']}. Learned rules are advice and "
@@ -611,14 +728,14 @@ class Book:
         rule = self.get(rule_id)
         self._release_partners(rule, archive=False, why="")
         rule.update({"status": INVALID, "approved": False, "rejected_by_user": True,
-                     "note": "rejected by the user" + (f": {clean_text(reason)[:200]}" if reason else "")})
+                     "note": "rejected by the user" + (f": {_safe_reason(reason)}" if reason else "")})
         return self.save(rule, "reject")
 
     def disable(self, rule_id: str, reason: str) -> dict:
         rule = self.get(rule_id)
         self._release_partners(rule, archive=False, why="")
         rule.update({"status": ARCHIVED, "disabled": True, "approved": False,
-                     "note": "disabled by the user" + (f": {clean_text(reason)[:200]}" if reason else "")})
+                     "note": "disabled by the user" + (f": {_safe_reason(reason)}" if reason else "")})
         return self.save(rule, "disable")
 
     def rollback(self, rule_id: str) -> dict:
@@ -628,9 +745,10 @@ class Book:
         yeniden canlanır; artık yaşamayan bir kurala verilen çelişki bağı düşer.
         """
         rule = self.get(rule_id)
-        history = self.snapshots.get(rule["id"], [])
-        target = next((snap["rule"] for snap in reversed(history[:-1])
-                       if snap["rule"].get("status") != rule["status"]), None)
+        target = None
+        for snap in self.iter_history(rule["id"]):
+            if snap["rule"].get("status") != rule["status"]:
+                target = snap["rule"]
         if target is None:
             raise LearningError(f"{rule['id']} has no earlier state to roll back to")
         restored = copy.deepcopy(target)
@@ -667,18 +785,144 @@ class LearningStore:
         self.project_dir = Path(project_dir)
         self.root = state.canonical_root(self.project_dir)
         self.cfg = config(settings)
-        self.dir = state.state_dir(self.project_dir) / DIRNAME
-        self.journal = self.dir / JOURNAL_NAME
+
+    @property
+    def dir(self) -> Path:
+        return state.state_dir(self.project_dir) / DIRNAME
+
+    @property
+    def journal(self) -> Path:
+        return self.dir / JOURNAL_NAME
 
     def exists(self) -> bool:
         return self.journal.is_file()
 
+    def _archive(self, record: dict) -> Path | None:
+        if record.get("type") != "checkpoint":
+            return None
+        name = record.get("archive", "")
+        if not isinstance(name, str) or not re.fullmatch(r"learning-\d+\.jsonl", name):
+            raise LearningError("invalid learning checkpoint archive reference")
+        data = record.get("data") or {}
+        if record.get("journal_format") != JOURNAL_FORMAT or data.get("schema") != SCHEMA \
+                or data.get("project") != state.project_id(self.project_dir) \
+                or not isinstance(record.get("seq"), int):
+            raise LearningError("learning checkpoint belongs to another project or schema")
+        path = safe_join(self.dir, name)
+        anchor = state.last_record(path)
+        if anchor is None or anchor["sha"] != record.get("archive_sha") \
+                or anchor["seq"] + 1 != record["seq"]:
+            raise LearningError(f"missing or damaged learning archive: {name}")
+        return path
+
+    def _records(self, *, full: bool = False, stats: dict | None = None, checkpoints: bool = False):
+        stats = stats if stats is not None else {}
+        stream = state.iter_journal(self.journal, stats)
+        try:
+            first = next(stream, None)
+            if first is None:
+                return
+            stats["checkpoint"] = first.get("type") == "checkpoint"
+            archive = self._archive(first)
+            paths = []
+            seen = set()
+            while full and archive is not None:
+                if archive.name in seen:
+                    raise LearningError("cycle in learning archive references")
+                seen.add(archive.name)
+                paths.append(archive)
+                header = state.iter_journal(archive)
+                try:
+                    ancestor = next(header, None)
+                    archive = self._archive(ancestor) if ancestor else None
+                finally:
+                    header.close()
+            stats["history_count"] = 0
+            stats["archive_paths"] = paths
+            for path in reversed(paths):
+                part = {}
+                for record in state.iter_journal(path, part):
+                    if record.get("type") != "checkpoint":
+                        stats["history_count"] += 1
+                        yield record
+                    elif checkpoints:
+                        yield record
+                if part["good"] != path.stat().st_size:
+                    raise LearningError(f"damaged learning archive: {path.name}")
+            if not full or first.get("type") != "checkpoint":
+                stats["history_count"] += 1
+                yield first
+            elif checkpoints:
+                yield first
+            for record in stream:
+                if record.get("type") == "checkpoint":
+                    raise LearningError("unexpected checkpoint inside learning journal")
+                stats["history_count"] += 1
+                yield record
+        finally:
+            stream.close()
+
+    def history(self, rule_id: str, *, cutoff: int | None = None, extra=(), metadata: bool = False):
+        """Tek kuralın geçmişini arşivlerden akıtır; geri alma tüm kopyaları tutmaz."""
+        rule_id = rule_id.strip().upper()
+        probe = Book([], self.cfg, state.project_id(self.project_dir), self.root, history=False)
+        from itertools import chain
+        for record in chain(self._records(full=True), extra):
+            if cutoff is not None and record.get("seq", 0) > cutoff:
+                continue
+            if record.get("type") not in ("rule", "rule-delta") or (record.get("data") or {}).get("id") != rule_id:
+                continue
+            probe._apply(record)
+            rule = probe.get(rule_id)
+            yield {"seq": record.get("seq"), "at": record.get("at"), "op": record.get("op", ""),
+                   "actor": record.get("actor") or {},
+                   "rule": {"status": rule["status"]} if metadata else copy.deepcopy(rule)}
+
+    def _attach_history(self, book: Book, cutoff: int) -> None:
+        def loader(rule_id, pending, *, metadata=False):
+            return self.history(rule_id, cutoff=cutoff, extra=pending, metadata=metadata)
+        book._history_loader = loader
+        book.snapshots = _HistoryView(book.rules, book.pending, loader)
+
+    def _load(self, stats: dict) -> Book:
+        book = Book(self._records(stats=stats), self.cfg, state.project_id(self.project_dir), self.root, history=False)
+        self._attach_history(book, (stats.get("last") or {}).get("seq", 0))
+        return book
+
     def load(self) -> Book:
-        records, _ = state.read_journal(self.journal)
-        return Book(records, self.cfg, state.project_id(self.project_dir), self.root)
+        return self._load({})
+
+    def _rotate(self, book: Book, prev: dict) -> dict:
+        archive = self.dir / f"learning-{prev['seq']:012d}.jsonl"
+        data = book.view()
+        fd, name = tempfile.mkstemp(prefix=".learning-checkpoint-", dir=self.dir)
+        os.close(fd)
+        stage = Path(name)
+        try:
+            checkpoint = state.append_record(stage, {"type": "checkpoint", "op": "checkpoint", "data": data,
+                "journal_format": JOURNAL_FORMAT,
+                "seq": prev["seq"] + 1, "archive": archive.name, "archive_sha": prev["sha"]}, None)
+            try:
+                os.link(self.journal, archive)
+            except FileExistsError:
+                old = state.last_record(archive)
+                if old is None or old["sha"] != prev["sha"]:
+                    raise LearningError(f"learning archive collision: {archive.name}")
+            _fsync_dir(self.dir)
+            os.replace(stage, self.journal)
+            _fsync_dir(self.dir)
+            return {"seq": checkpoint["seq"], "sha": checkpoint["sha"]}
+        finally:
+            stage.unlink(missing_ok=True)
 
     @contextmanager
     def transaction(self, timeout: float = 10.0) -> Iterator[Book]:
+        with state.project_lock(self.project_dir, timeout):
+            with self._transaction(timeout) as book:
+                yield book
+
+    @contextmanager
+    def _transaction(self, timeout: float) -> Iterator[Book]:
         """Kilit altında oku-değiştir-ekle. Yarım yazılmış kuyruk önce kenara alınır (silinmez)."""
         state.ensure_state_dir(self.project_dir)
         try:
@@ -691,17 +935,28 @@ class LearningStore:
         except OSError as exc:
             raise LearningError(f"cannot create {self.dir}: {exc}") from exc
         with file_lock(self.dir / LOCK_NAME, timeout=timeout):
-            records, good = state.read_journal(self.journal)
+            stats = {}
+            book = self._load(stats)
+            good = stats["good"]
             if self.journal.is_file() and self.journal.stat().st_size > good:
                 state.repair_journal(self.journal)
-                records, good = state.read_journal(self.journal)
-            book = Book(records, self.cfg, state.project_id(self.project_dir), self.root)
+                stats = {}
+                book = self._load(stats)
             yield book
-            prev = records[-1] if records else None
+            prev = stats["last"]
             who = state.actor()
+            added = len(book.pending)
             for event in book.pending:
                 prev = state.append_record(self.journal, {**event, "actor": who}, prev)
             book.pending.clear()
+            if prev is not None:
+                # Tam görünüm büyüdüğünde her küçük yazıda yeniden checkpoint üretme.
+                base = stats["first_size"]
+                body = self.journal.stat().st_size - base
+                count = stats["count"] + added - int(stats.get("checkpoint", False))
+                if body > max(JOURNAL_ROTATE_BYTES, base) or (count >= JOURNAL_ROTATE_RECORDS and body >= base):
+                    prev = self._rotate(book, prev)
+                self._attach_history(book, prev["seq"])
 
 
 # --- yeniden doğrulama, seçim, görev paketi ---------------------------------------------
@@ -863,9 +1118,15 @@ def harvest(project: Path, task, board, settings: dict) -> list[str]:
         return []
     store = LearningStore(project, settings)
     evidence = task.evidence
-    fails = [e for e in evidence if e.get("kind") in ("test", "baseline") and e.get("exit_code") not in (0, None)]
-    passing = next((e for e in reversed(evidence) if e.get("kind") == "test" and e.get("exit_code") == 0
-                    and e.get("source") == "executed" and e.get("epoch", 0) == task.epoch), None)
+    from agentnexus.gates import matching_failing_runs
+    runs = sorted((e for e in evidence if e.get("kind") == "test" and e.get("epoch", 0) == task.epoch),
+                  key=lambda e: e.get("started_at") or e.get("at", ""))
+    passing = runs[-1] if runs else None
+    if passing is not None and (passing.get("exit_code") != 0 or passing.get("source") != "executed"
+                                or not passing.get("fingerprint") or str(passing["fingerprint"]).startswith(
+                                    ("changed-during-test:", "uncommitted:"))):
+        passing = None
+    fails = matching_failing_runs(task, passing) if passing else []
     integration = next((e for e in reversed(evidence) if e.get("kind") == "integration"), None)
     commit = (integration or {}).get("commit") or (passing or {}).get("commit")
     test_id = (passing or {}).get("id")
@@ -953,8 +1214,6 @@ def summary(project: Path, settings: dict) -> dict:
             repeats += 1
     for rule in book.rules.values():
         despite += sum(1 for e in rule["evidence"] if e.get("kind") == "recurred-despite")
-    user_ops = sum(1 for snaps in book.snapshots.values() for s in snaps
-                   if s["op"] in ("approve", "reject", "disable", "rollback"))
     return {
         "enabled": enabled(settings), "store": str(store.journal), "exists": store.exists(),
         "project": state.project_id(project), "rules": len(book.rules), "by_status": counts,
@@ -966,7 +1225,7 @@ def summary(project: Path, settings: dict) -> dict:
         "repeated_despite_rule": despite,
         "deliveries": len(book.deliveries),
         "delivered_tokens": sum(int(d.get("tokens", 0)) for d in book.deliveries),
-        "user_decisions": user_ops,
+        "user_decisions": book.user_decisions,
         "packet_budget_tokens": store.cfg["packet_budget_tokens"],
         "max_rules_per_packet": store.cfg["max_rules_per_packet"],
     }
@@ -977,12 +1236,24 @@ def check(project: Path, settings: dict) -> dict:
     store = LearningStore(project, settings)
     problems: list[str] = []
     notes: list[str] = []
-    records, good = state.read_journal(store.journal)
+    stats: dict = {}
+    book = Book([], store.cfg, state.project_id(project), store.root, history=False)
+    replay_error = False
+    try:
+        for record in store._records(full=True, stats=stats, checkpoints=True):
+            if record.get("type") == "checkpoint":
+                if record["data"] != book.view():
+                    raise LearningError("learning checkpoint view does not match its archived history")
+            else:
+                book._apply(record)
+    except (LearningError, OSError, ValueError) as exc:
+        problems.append(str(exc))
+        replay_error = True
+    good = stats.get("good", 0)
     size = store.journal.stat().st_size if store.journal.is_file() else 0
-    if size > good:
+    if not replay_error and size > good:
         problems.append(f"the learning journal has {size - good} byte(s) after the last valid record (interrupted "
                         "write or damage); 'agentnexus learn doctor --repair' sets them aside")
-    book = Book(records, store.cfg, state.project_id(project), store.root)
     for rule in book.rules.values():
         verdict, reason = screen(rule["text"])
         if verdict == "secret":
@@ -991,7 +1262,8 @@ def check(project: Path, settings: dict) -> dict:
             problems.append(f"{rule['id']}: stored text fails the safety screen ({reason}) but is {rule['status']}")
         if rule.get("project") not in (None, state.project_id(project)):
             problems.append(f"{rule['id']}: belongs to another project ({rule.get('project')})")
-    probe = Book(copy.deepcopy(records), store.cfg, state.project_id(project), store.root)
+    probe = Book(({"type": "rule", "data": copy.deepcopy(r)} for r in book.rules.values()),
+                 store.cfg, state.project_id(project), store.root, history=False)
     stale_now = revalidate(probe, store.root)
     if stale_now:
         notes.append("would change on the next task (revalidation): " + ", ".join(stale_now))
@@ -1011,7 +1283,13 @@ def check(project: Path, settings: dict) -> dict:
                 if pid not in book.rules or book.rules[pid]["status"] not in LIVE]
         if dead and rule["status"] in LIVE:
             problems.append(f"{rule['id']} is marked as contradicting {', '.join(dead)}, which is no longer in use")
-    return {"store": str(store.journal), "records": len(records), "bytes": size, "rules": len(book.rules),
+    archives = stats.get("archive_paths", [])
+    unreferenced = sorted(p.name for p in store.dir.glob("learning-*.jsonl") if p not in archives)
+    if unreferenced:
+        notes.append("unreferenced recovery archives kept: " + ", ".join(unreferenced))
+    return {"store": str(store.journal), "records": stats.get("history_count", 0), "bytes": size,
+            "archives": len(archives), "archive_bytes": sum(p.stat().st_size for p in archives),
+            "rules": len(book.rules),
             "problems": problems, "notes": notes,
             "awaiting_approval": sorted(r["id"] for r in book.rules.values() if needs_approval(r)),
             "conflicting": sorted(r["id"] for r in book.rules.values() if r["status"] == CONFLICTING)}

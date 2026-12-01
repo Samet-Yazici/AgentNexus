@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agentnexus.fsutil import atomic_write_text, safe_join
+from agentnexus.fsutil import atomic_write_text, safe_join, sha256_bytes
 
 MANIFEST_RELPATH = "agentnexus/manifest.json"
 MANIFEST_SCHEMA = 1
@@ -28,6 +28,8 @@ class Manifest:
     # Yazılmak üzere olan dosyalar (yazmadan ÖNCE kaydedilir). Süreç tam o anda
     # ölürse, bir sonraki kurulum bu dosyanın bize ait olduğunu buradan bilir.
     pending: list[str] = field(default_factory=list)
+    pending_identities: dict[str, dict] = field(default_factory=dict)
+    source_digest: str | None = field(default=None, repr=False, compare=False)
 
     def to_json(self) -> str:
         data = {
@@ -42,6 +44,8 @@ class Manifest:
         }
         if self.pending:
             data["pending"] = sorted(self.pending)
+            if self.pending_identities:
+                data["pending_identities"] = self.pending_identities
         return json.dumps(data, indent=2) + "\n"
 
     @classmethod
@@ -66,6 +70,8 @@ class Manifest:
             installed_at=str(data.get("installed_at", "")),
             pending=[p for p in (data.get("pending") or []) if isinstance(p, str)]
             if isinstance(data.get("pending"), list) else [],
+            pending_identities=data.get("pending_identities", {})
+            if isinstance(data.get("pending_identities"), dict) else {},
         )
 
 
@@ -77,8 +83,11 @@ def load_manifest(target_dir: Path) -> Manifest | None:
     path = safe_join(target_dir, MANIFEST_RELPATH)
     if not path.is_file():
         return None
-    return Manifest.from_json(path.read_text(encoding="utf-8"))
+    raw = path.read_bytes()
+    manifest = Manifest.from_json(raw.decode("utf-8"))
+    manifest.source_digest = sha256_bytes(raw)
+    return manifest
 
 
-def save_manifest(target_dir: Path, manifest: Manifest) -> None:
-    atomic_write_text(safe_join(target_dir, MANIFEST_RELPATH), manifest.to_json())
+def save_manifest(target_dir: Path, manifest: Manifest, *, writer=None) -> None:
+    (writer or atomic_write_text)(safe_join(target_dir, MANIFEST_RELPATH), manifest.to_json())

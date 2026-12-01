@@ -7,10 +7,33 @@ Bir **uzman ajan** ekibi, bir dizi **iş akışı skill'i**, **proje başına
 bellek** ve bir isteği planlanmış, yalıtılmış, test edilmiş ve bütünleştirilmiş
 işe dönüştüren **deterministik bir görev çalışma zamanı** kurar.
 
-> **Durum: v0.3.0 — beta, özel ön sürüm.** Claude Code tek sağlayıcıdır.
-> Claude Code 2.1.332 ile doğrulandı. Depo kopyasından kurulur; PyPI'da
-> değildir. Hangi platformda gerçekte neyin çalıştırıldığı için bkz.
-> [docs/PLATFORMS.md](docs/PLATFORMS.md).
+> **Durum: v0.4.0-rc.1 - ön sürüm.** Claude Code tek sağlayıcıdır.
+> Wheel veya Windows pilot ZIP dosyasını
+> [GitHub sürümünden](https://github.com/Samet-Yazici/AgentNexus/releases/tag/v0.4.0-rc.1)
+> indirin ya da sürümün depo kopyasından kurun. PyPI'da değildir. Önceki Claude
+> Code referansı 2.1.332'dir; bu sürümde yeni canlı model doğrulaması yoktur.
+> Çalıştırılmış platform kontrolleri: [docs/PLATFORMS.md](docs/PLATFORMS.md).
+
+Bu sürümün gizlilik ve kanıt düzeltmeleri uzun öğrenme metnini saklamadan
+reddeder, başarısız test kimliklerini maskeler ve eksik veya bayat içerik
+kanıtının kapıyı geçmesini engeller. Ayrıntılar [değişiklik günlüğünde](CHANGELOG.md).
+
+Kapsam/durum düzeltmeleri Unicode eşdeğer yolların paralel yazıcı
+olmasını engeller; öğrenme geçmişini yedekleme ve konum taşıma sırasında korur.
+
+İnceleme/izolasyon düzeltmeleri, salt okunur inceleyicinin gerçek
+transcript kararını paketteki proje, tur ve fingerprint ile doğrular. İç içe
+bağımsız projeler ajan komutlarından ve transcript aktarımından ayrılır.
+Eski doğrulanmamış incelemeler için yeni paket/yanıt veya terminal onayınız gerekir.
+
+Çıktı/öğrenme düzeltmeleri test çıktısının RAM kullanımını sınırlar;
+iki akışın toplamı 128 MiB'ı aşarsa doğrulama durdurulur. Öğrenme notu kotası
+yazma kilidi altında denetlenir; onay beklenirken değişen kural bağlamı etkinleşmez.
+
+Kurulum/depolama düzeltmeleri kurulumları sıraya alır, değiştirilen
+dosyaları kurtarma için korur. Öğrenme, bütün geçmiş kopyaları yüklemek yerine
+artımlı kayıt ve arşivli checkpoint kullanır. Format 2 depolar güncel çalışma
+zamanını gerektirir; uyumluluk ve saklama ayrıntıları [öğrenme belgesinde](docs/LEARNING.md).
 
 **Bir kez kur, her yerde kullan:**
 

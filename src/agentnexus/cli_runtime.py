@@ -525,13 +525,26 @@ def write_review_packet(project: Path, task) -> Path:
     paths = [s or "." for s in scopes] or ["."]
     ws = ws_of(task)
     base_dir = work_dir(project, task)
+    content_fingerprint = fingerprint(project, task)
     lines = [f"# Review packet {task.id}", "",
              f"- Title: {task.title}", f"- Agent: {task.agent or '-'}  Priority: {task.priority}  "
              f"Kind: {task.kind}  Round: {task.epoch}  State: {task.state}",
              f"- Declared files: {', '.join(task.files) or '(none declared)'}",
-             f"- Content reviewed: {fingerprint(project, task) or 'not available'}"
+             f"- Content reviewed: {content_fingerprint or 'not available'}"
              + (" (git tree of the task commit)" if ws else " (hash of the declared files)"),
              f"- Read the changed files under: `{base_dir}`", ""]
+    from agentnexus.approvals import REVIEW_MARKER
+    from agentnexus.state import project_id
+    lines += ["## Authenticated review response", "",
+              "Return your own final response with `VERDICT: approve` or `VERDICT: changes-requested` "
+              "as its first line. After your findings, include exactly one matching line below, "
+              "without a code fence. Do not approve unavailable content. The orchestrator relays your "
+              "verdict; AgentNexus checks your read-only agent transcript, project, round and fingerprint.", ""]
+    for verdict in ("approve", "changes-requested"):
+        payload = {"project_id": project_id(project), "task_id": task.id, "epoch": task.epoch,
+                   "fingerprint": content_fingerprint, "verdict": verdict}
+        lines.append(REVIEW_MARKER + json.dumps(payload, ensure_ascii=True, sort_keys=True))
+    lines.append("")
     if task.description:
         lines += ["## Acceptance criteria", "", task.description, ""]
     lines += ["## Test evidence (current round)", ""]

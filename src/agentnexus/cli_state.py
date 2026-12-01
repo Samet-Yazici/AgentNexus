@@ -119,11 +119,7 @@ def cmd_state(args: argparse.Namespace) -> int:
                   f"{'the snapshot (journal re-seeded)' if reseed else 'the journal'}; {len(board.tasks)} task(s)")
             return EXIT_OK
         if cmd == "backup":
-            if not store.exists():
-                print("agentnexus: nothing to back up (no task state yet)", file=sys.stderr)
-                return EXIT_ERROR
-            with store._lock():
-                target = state.backup(project, args.label)
+            target = state.backup(project, args.label)
             print(f"backup written to {target}")
             return EXIT_OK
         if cmd == "export":
@@ -157,41 +153,69 @@ def cmd_state(args: argparse.Namespace) -> int:
 
 
 def _relocate(project: Path, store: TaskStore, where: str) -> int:
-    """Durumu kullanıcı dizini ile proje arasında taşır: kopyala, ayarı yaz, eskisini yedek olarak bırak."""
-    current = state.location(project)
-    if current == where:
-        print(f"state is already kept in the {where} location ({store.dir})")
-        return EXIT_OK
-    config = state.canonical_root(project) / MEMORY_DIRNAME / CONFIG_FILENAME
+    """Veriyi hazırla, eski hedefi arşivle, en son etkin konumu yayımla."""
+    import shutil
+    import tempfile
+    from agentnexus.fsutil import _fsync_dir, safe_join
+
+    if os.environ.get(state.STATE_DIR_ENV, "").strip() or os.environ.get(state.LOCATION_ENV, "").strip():
+        print("agentnexus: unset AGENTNEXUS_STATE and AGENTNEXUS_STATE_DIR before moving state", file=sys.stderr)
+        return EXIT_ERROR
+    root = state.canonical_root(project)
+    config = safe_join(root, f"{MEMORY_DIRNAME}/{CONFIG_FILENAME}")
     if not config.is_file():
         print(f"agentnexus: error: {config} not found (run 'agentnexus init')", file=sys.stderr)
         return EXIT_ERROR
-    with store._lock():
-        store.migrate_legacy()
-        board, _, _ = store._load()
-        source = store.dir
-        if store.exists():
-            state.backup(project, f"before-move-to-{where}")
-        with file_lock(config.parent / "memory.lock"):
-            raw = json.loads(config.read_text(encoding="utf-8"))
-            raw["state"] = {"location": where}
-            atomic_write_text(config, json.dumps(raw, indent=2) + "\n")
-    target_store = TaskStore(project)
-    with target_store._lock():
-        # Hedefte önceki bir taşımadan kalan günlük/anlık görüntü olabilir. Üzerine eklemek zinciri
-        # bozar ve eski durumu geri getirirdi: önce zaman damgasıyla arşivlenir (silinmez).
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        for name in (state.JOURNAL_NAME, state.SNAPSHOT_NAME):
-            existing = target_store.dir / name
-            if existing.is_file():
-                os.replace(existing, target_store.dir / f"{name}.before-move-{stamp}")
-        if board.tasks or board.next_id != 1:
-            # Hedefte yeni bir günlük, tam bir denetim noktasıyla başlar.
-            target_store._commit(board, {}, -1, None, True, f"moved from {source}")
-        for name in ("guard-state.json", "metrics.jsonl"):
-            src = source / name
-            if src.is_file() and not (target_store.dir / name).exists():
-                (target_store.dir / name).write_bytes(src.read_bytes())
-    print(f"state location: {where} ({target_store.dir})\nthe previous copy was left in {source} (see its "
+    with state.project_lock(project):
+        current = state.location(project)
+        if current == where:
+            print(f"state is already kept in the {where} location ({store.dir})")
+            return EXIT_OK
+        source = state.ensure_state_dir(project)
+        target = (root / MEMORY_DIRNAME if where == "project" else
+                  state.user_dir() / "projects" / state.project_id(project))
+        with state.data_locks(source, target):
+            board, _, _ = store._load()
+            if board.active():
+                print("agentnexus: cannot move state while tasks are active; complete or recover them first",
+                      file=sys.stderr)
+                return EXIT_ERROR
+            store.migrate_legacy()
+            files = state.data_files(source)
+            if files:
+                state._backup_files(source, f"before-move-to-{where}")
+            # Config belleğiyle eşzamanlı config/memory komutları da kaybolmasın.
+            with file_lock(config.parent / "memory.lock"):
+                raw = json.loads(config.read_text(encoding="utf-8"))
+                raw["state"] = {"location": where}
+                with tempfile.TemporaryDirectory(prefix=".state-move-", dir=target) as temporary:
+                    staged = Path(temporary)
+                    for rel in files:
+                        destination = staged / rel
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        with open(source / rel, "rb") as reader, open(destination, "wb") as writer:
+                            shutil.copyfileobj(reader, writer)
+                            writer.flush()
+                            shutil.copystat(source / rel, destination)
+                            os.fsync(writer.fileno())
+                    # Kilit dosyaları yerinde kalır: bekleyen süreç eski inode'da kalmasın.
+                    stamp = (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                             + "-" + staged.name.removeprefix(".state-move-"))
+                    for rel in state.data_files(target):
+                        old = target / rel
+                        archive = (target / f"learning.before-move-{stamp}" / Path(*rel.parts[1:])
+                                   if rel.parts[0] == state.LEARNING_DIRNAME else
+                                   target / f"{rel.name}.before-move-{stamp}")
+                        archive.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(old, archive)
+                        _fsync_dir(archive.parent)
+                    for rel in files:
+                        destination = safe_join(target, rel.as_posix())
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(staged / rel, destination)
+                        _fsync_dir(destination.parent)
+                    # Önceki kopya hâlâ tamdır. Buraya kadarki hata/çökmede kaynak esas kalır.
+                    atomic_write_text(config, json.dumps(raw, indent=2) + "\n")
+    print(f"state location: {where} ({target})\nthe previous copy was left in {source} (see its "
           "backups directory); it is no longer used")
     return EXIT_OK

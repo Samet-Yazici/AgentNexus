@@ -519,11 +519,21 @@ def run_task_tests(project: Path, store: TaskStore, task_id: str, session: str |
         board._touch(task, now_utc())  # uzun test koşusu boyunca görev "kesintiye uğramış" görünmesin
     ws = ws_of(task)
     tested: dict | None = None
-    if ws and Path(ws["path"]).is_dir():
+    if ws and (ws.get("removed") or not ws.get("path") or not Path(ws["path"]).is_dir()):
+        raise TaskError(f"{task_id}: task workspace is unavailable; restore it before verification")
+    if ws:
         tested = workspace.checkpoint(Path(ws["path"]), f"{task.id}: checkpoint (round {task.epoch})", settings)
+    starting_fp = tested["tree"] if tested is not None else fingerprint(project, task)
+    # Ayrı yüklenen görev nesnelerinden karşılaştırılır; heartbeat gibi sıradan
+    # canlılık güncellemeleri bir koşuyu geçersiz kılmaz.
+    execution = (task.epoch, task.session, task.claim, task.files, task.agent, task.workspace)
     evidence = run_verification(command, work_dir(project, task), timeout)
     with store.transaction(f"task verify {task_id}") as board:
         current = board.get(task_id)
+        if execution != (current.epoch, current.session, current.claim, current.files, current.agent,
+                         current.workspace):
+            raise TaskError(f"{task_id} changed round, owner, scope or workspace during verification; "
+                            "the result was not recorded. Verify the current task again")
         if tested is not None:
             # Kanıt TEST EDİLEN commit'in ağacına bağlanır. Koşu sırasında dal ilerlediyse ya da
             # commit'lenmemiş görev içeriği oluştuysa kanıt hiçbir commit'le eşleşmez (yeniden koşulur).
@@ -533,8 +543,10 @@ def run_task_tests(project: Path, store: TaskStore, task_id: str, session: str |
             evidence["fingerprint"] = tested["tree"] if unchanged else f"changed-during-test:{now_utc().isoformat()}"
             evidence["commit"] = tested["commit"]
         else:
-            # Ortak ağaç: koşu bittikten sonraki içerik; tamamlanırken aynı olmalı.
-            evidence["fingerprint"] = fingerprint(project, current)
+            ending_fp = fingerprint(project, current)
+            evidence["fingerprint"] = (starting_fp if starting_fp and starting_fp == ending_fp else
+                                       (f"changed-during-test:{now_utc().isoformat()}"
+                                        if starting_fp and ending_fp else None))
         task = board.record_test(task_id, evidence, max_attempts=settings["self_healing"]["max_attempts"],
                                  now=now_utc(), session=session)
         entry = task.evidence[-1]
@@ -594,6 +606,9 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
         return EXIT_ERROR, (f"{task_id} is {task.state}; only running, reviewing or testing tasks can "
                             "be finished"), {"completed": False}
     ws = ws_of(task)
+    if ws and (ws.get("removed") or not ws.get("path") or not Path(ws["path"]).is_dir()):
+        return EXIT_ERROR, f"{task_id}: task workspace is unavailable; restore it before completion", {
+            "completed": False}
     ws_path = Path(ws["path"]) if ws and Path(ws.get("path", "")).is_dir() else None
     out: list[str] = []
     checkpoint: dict | None = None
@@ -644,7 +659,7 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
         checkpoint = {"commit": workspace._rev(ws_path, "HEAD"), "tree": workspace.tree_of(ws_path, "HEAD")}
     diff = changed(project, task)
     observed = _guards_observed(project, task)
-    results = gates.evaluate(task, settings, fp, observed, diff)
+    results = gates.evaluate(task, settings, fp, observed, diff, scope_root=work_dir(project, task))
     if not gates.passed(results):
         text = "\n".join([f"Cannot complete {task_id}:"] + _gate_lines(results))
         failed = {r.gate for r in results if r.status == gates.FAIL}
@@ -684,6 +699,9 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                     workspace.link_shared_paths(state.canonical_root(project), integ_path, settings)
                     try:
                         post = run_verification(command, integ_path, timeout)
+                        if workspace.tree_of(integ_path, "HEAD") != merged["tree"] \
+                                or workspace.dirty_paths(integ_path, None, settings):
+                            raise VerifyError("integrated content changed during verification; verify again")
                     except VerifyError as exc:
                         workspace.rollback_integration(project, merged["previous"], settings)
                         return EXIT_ERROR, f"{task_id}: could not verify the integrated result: {exc}", {
@@ -718,7 +736,7 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                 with store.transaction(f"task finish {task_id}") as board:
                     board.record_note(task_id, "integration", note, now_utc())
                     results = board.complete(task_id, settings, session=session, now=now_utc(), fingerprint=fp,
-                                             guards_observed=observed, changed=diff)
+                                             guards_observed=observed, changed=diff, scope_root=ws_path)
                     current = board.get(task_id)
                     current.workspace = {**(current.workspace or {}), "integrated": merged["commit"],
                                          "tree": checkpoint["tree"], "changed": (diff or [])[:500]}
@@ -753,8 +771,9 @@ def finish_one(project: Path, store: TaskStore, task_id: str, session: str | Non
                            "applies them with 'agentnexus integrate --apply'")
     else:
         with store.transaction(f"task finish {task_id}") as board:
-            results = board.complete(task_id, settings, session=session, now=now_utc(), fingerprint=fp,
-                                     guards_observed=observed, changed=diff)
+            current_fp = fingerprint(project, board.get(task_id))
+            results = board.complete(task_id, settings, session=session, now=now_utc(), fingerprint=current_fp,
+                                     guards_observed=observed, changed=diff, scope_root=project)
             _write_board(project, board)
     task = store.load().get(task_id)
     metrics.record(project, "task_completed", task=task.id, agent=task.agent, session=session)

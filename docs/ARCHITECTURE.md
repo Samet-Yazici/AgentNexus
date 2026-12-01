@@ -164,7 +164,24 @@ journalled as pending and byte-identical to what it would write, and adopts it
 equals the new content is treated as already updated rather than "modified by
 user". A pre-existing file that merely happens to be identical but was never
 journalled is still a conflict and is never adopted — so uninstall can never
-delete a file AgentNexus did not write.
+delete an unjournalled identical file. New pending records also contain the
+prepared file's device/inode identity; hash equality alone cannot adopt a
+racing user's replacement. A retained staging link keeps that inode alive until
+the create is committed, preventing inode reuse from authenticating a different
+file. Legacy pending records retain their previous
+recovery behavior.
+
+Install/uninstall application is serialized by a stable per-target lock outside
+the Claude directory. Its conservative Unicode/case key grants no path access;
+it can serialize distinct case-sensitive targets too. The manifest's raw digest
+is bound to the plan. Publication stages a complete file, records intent, then
+uses a no-replace hard link. Updates/removals atomically move the old inode into
+private user-state recovery, recheck its digest, and restore a changed file
+without clobbering a newly appeared destination. Recovery retains open-editor
+writes; existing mode bits are copied to the new staged file. Cross-volume
+recovery remains in a hidden sibling on the source volume. These copies are
+retained, and their paths are reported; lack of filesystem support stops the
+operation. Manifest publication uses the same protocol.
 
 ### Uninstallation algorithm
 
@@ -172,6 +189,8 @@ For each manifest entry: remove when the on-disk hash matches the recorded hash;
 `preserve` when the user modified it; `missing` when already gone. Empty
 `skills/nexus-*` directories created by AgentNexus are removed. The manifest is
 deleted at the end. Preserved files are reported and become ordinary user files.
+Detached versions remain in recovery; cross-volume sibling recovery can also
+keep otherwise empty namespace directories from being pruned.
 
 ### Model profiles
 
@@ -286,6 +305,15 @@ whose failed state is committed before re-raising.
 - **Commands.** `state show`, `check` (chain intact, snapshot matches),
   `repair`, `backup`, `export`, `migrate`, `location`.
 
+Backups include learning journals and their history/tail files, even without
+task state. Relocation stages and flushes all state data, archives older target
+data, and publishes the config only after the target is ready. The source is
+kept. Task and learning writers acquire the project's stable
+`.agentnexus/state-location.lock` before resolving their state directory; the
+task/learning locks remain in place during a move. Active tasks or explicit
+state environment overrides prevent relocation. A failed copy or publication
+keeps the source authoritative; a retry archives any incomplete target data.
+
 ### States and transitions
 
 ```
@@ -328,6 +356,14 @@ documentation task that declares no files is assumed to write only
 scopes overlap when one is a path prefix of the other. Starting a task that
 would overlap an active one is refused (exit code 6) — also with worktrees,
 because overlapping tasks would only move the conflict to integration.
+
+Scheduling compares NFC-normalised, case-folded scope prefixes conservatively.
+This may serialize distinct files on case-sensitive volumes. Permission checks
+are stricter: a path prefix must match exactly or the actual workspace
+filesystem must confirm the alternative spelling names the same object.
+Protected-name screening remains conservative and never grants scope access.
+Pure gate callers without a filesystem root must use the declared spelling;
+CLI calls provide the task's workspace as `scope_root`.
 
 ### Task workspaces and integration
 
@@ -405,7 +441,7 @@ one result per gate:
 | scope | *(task workspaces only)* every path in the task branch's diff against the integration branch lies inside the declared files. The input is the git diff, so changes made with shell commands are seen. Not evaluated for shared-directory tasks. |
 | tests | not required, **or** the run of the **current round** that *started last* has `source: executed`, `exit_code: 0`, started after the last correction attempt, used the pinned `test_command` (or, when none is pinned, the same command as the last failing run of the round), and the content fingerprint is the same as when it ran |
 | reproduction | *(`kind: fix` with tests required and `require_reproduction_for_fixes`)* an executed failing run (`test` or `baseline`) of the **same command** started before the latest passing run. A non-critical task may instead record `task waive ID --reproduction --reason …`, shown as `[WARN]`; a critical fix cannot waive. |
-| review | not required, **or** no reviewer's last word (in any round) is `changes-requested`, and the current round has an `approve` by `reviewer`/`security`/`user` that is newer than the last correction, was not written by the implementing agent (per transcript, when available), and whose fingerprint still matches. Required for priorities in `review_priorities` (default high, critical), for `--significant`, **and whenever the task modifies or deletes an existing test file** (`review_when_tests_change`, patterns in `test_globs`). |
+| review | not required, **or** no unresolved reviewer objection, and the current round has an authenticated `approve` by `reviewer`/`security`/`user` newer than the last correction with a matching fingerprint. Reviewer/security decisions require the named read-only agent's final transcript response bound to project/task/round/content/verdict/session; a relay command alone is insufficient. User approval requires interactive confirmation. Unverified approvals cannot clear objections. Required for priorities in `review_priorities` (default high, critical), for `--significant`, **and whenever the task modifies or deletes an existing test file** (`review_when_tests_change`, patterns in `test_globs`). |
 | approval | not critical (`approval_priorities`), **or** the current round's latest verdict by `orchestrator`/`user` is `approve`, newer than the last correction, fingerprint unchanged, and either (a) orchestrator: `verified_runtime_model` is set, is Fable/Opus family, and `issuer_agent_type` is `nexus-orchestrator` or `main-session`; or (b) user: recorded by `task approve` in an interactive terminal. With `require_verified_approval: false` the configured model is accepted and the result says "NOT verified". |
 | enforcement | a guard hook **of an agent** left a trace in the task's session since the task was last started. Otherwise `[WARN]`, and for priorities in `enforce_guards_for` (default critical) a failure unless the user approved the task. A main-session skill hook alone does not count. Skipped for read-only roles. |
 | findings | no open finding whose severity is in `blocking_severities` |
@@ -426,6 +462,16 @@ declared scope (ignoring caches, dependency directories, `.agentnexus`,
 and evidence about other content does not count. An unchanged passing run is
 reused instead of repeated.
 
+For writing tasks, missing recorded or current fingerprints fail the required
+evidence gate. Shared scopes containing a symlink (including an ancestor or
+Windows reparse point), unreadable files or exceeded hash limits cannot be
+certified: use regular files and a bounded scope. Shared verification hashes
+the content both before and after the command; a changed scope is invalidated.
+The result is not recorded if its round, session, writer claim, declared files,
+agent or workspace changed during execution. Shared completion recomputes the
+fingerprint inside the task transaction. These checks do not provide an OS
+filesystem lock: an uncooperative process can still race filesystem reads.
+
 Tests are required for developer, debugger, database and unassigned tasks
 unless `require_tests` is false or the task says otherwise.
 
@@ -433,6 +479,29 @@ Only AgentNexus creates executed evidence: it resolves the executable, runs the
 argument list without a shell, with a timeout, outside the task lock, in the
 task's workspace (or the project directory), and then records the result
 inside a transaction (re-checking the task state).
+
+Verification output is streamed, with one reader per pipe and a shared raw-byte
+quota of 128 MiB. Readers incrementally decode UTF-8/universal newlines, mask
+private-key blocks before framing, and redact bounded lines before selecting
+the tail and failure IDs. A one-entry per-stream line cache includes pending
+secret state; it cannot grow with output history. Per-stream buffers hold at
+most one 16,384-character line, 20 bounded tail lines and 50 IDs of at most
+512 characters. Larger lines/IDs are omitted and `output_limited` is recorded;
+`output_bytes` counts the raw bytes read. Failure IDs retain stdout-then-stderr
+order. Ambiguous secrets crossing that boundary cause stderr evidence to be
+omitted. A quota, timeout or reader error kills the process tree and returns no
+executed evidence. Cleanup waits without calling `communicate()` or allocating
+the remaining output. This bounds test-output allocation; Git diff generation
+and learning-journal replay have separate memory costs.
+
+Learning notes check task activity, scope and quota inside the learning
+transaction and its stable project lock, so task/state writers cannot interleave
+between the check and append. Rule approval uses an optimistic digest of the
+displayed rule, affected conflict partners and current basis. It releases all
+write locks while waiting for input, then compares the digest under the learning
+transaction before approval. Changed context is rejected without an approval
+event; unrelated rules do not invalidate the decision. Direct Book API callers
+can omit the expected digest when there is no earlier interactive view to bind.
 
 ### Approval verification
 
@@ -448,6 +517,30 @@ the transcript's `agentType` becomes `issuer_agent_type`. Nothing is inferred
 when no such message exists. User approvals are only created by `task approve`,
 which requires a TTY, refuses when `CLAUDECODE`/`CLAUDE_CODE_SESSION_ID` is
 set, and makes the user type the task id.
+
+Independent reviewer/security decisions use a separate proof. `task packet`
+includes one response marker for each verdict: `AGENTNEXUS_REVIEW` followed by
+JSON containing `project_id`, `task_id`, `epoch`, `fingerprint` and `verdict`.
+The named read-only agent returns exactly one matching marker after its findings,
+with `VERDICT: <v>` as the first line of its final response. Verification checks
+subagent metadata, model presence, session ID, owning project and the same
+15-minute window (5-second clock tolerance). An intermediate tool call, quoted
+input, contradictory final verdict or another role's answer is not proof.
+One final report ID can bind only one review record within the task transaction.
+`review_agent_type`, `review_report_id`, `verified_review`, `review_session` and
+`verification_source: claude-code-review-transcript` distinguish this proof from
+the still-reported summary and the separate `issuer_agent_type` of a relay.
+`task gates` verifies in memory; `verify-approval` and completion persist it.
+Existing unverified records need a fresh packet/response or interactive user
+approval. Reviewer/security tools remain Read/Grep/Glob; no model call is added.
+
+Project containment uses the nearest initialized AgentNexus root after canonical
+task-worktree resolution. A nested initialized project is independent, even if
+its path starts with the outer project's path. CLI guards require explicit
+`--project-dir` to name the canonical root and prohibit agent `--session`
+overrides; implicit subdirectories still work. Write/Edit, approval transcripts
+and metric imports enforce the same ownership boundary. Transcript command
+matching checks literal project/session overrides and preceding `cd` segments.
 
 ### Self-healing
 
@@ -737,6 +830,26 @@ stays `null`. Already-imported agent ids are skipped. Only `nexus-*` agents are
 imported unless `--all-agents` is given. This format is an internal Claude Code
 detail, so the importer is tolerant and the limitation is documented.
 
+## Learning journal views (unreleased)
+
+The learning engine remains an append-only event layer separate from gates.
+Journal format 2 supports full initial rules, rule deltas and checkpoints.
+`LearningStore.load()` streams the active chain into current facts and exposes
+history lazily; it does not cache a view independently of the journal. Version 1
+records still replay. New writers do not repeat a growing evidence list at every
+update. A checkpoint links to the previous segment's SHA/sequence, retains its
+archive, and atomically replaces the active file without a missing-file window.
+
+The record/byte rotation policy amortizes snapshot cost against appended bytes.
+Packet selection checks the active chain and immediate anchor; full `learn
+doctor` replay also checks archive chains and checkpoint state equivalence.
+Inspect streams only one rule's metadata, rollback streams its previous distinct
+state, and repair copies damaged tails in chunks. Working memory scales with
+current facts and the active segment; explicit full history materialization and
+retained disk history still grow. Backup/relocation include all referenced and
+recovery segments. See [LEARNING.md](LEARNING.md) for format compatibility:
+older writers must not share a format 2 store.
+
 ## Security model
 
 The full list of boundaries, their strength and their known gaps is in
@@ -774,10 +887,10 @@ The full list of boundaries, their strength and their known gaps is in
 - Under Claude Code's sandbox the state directory must be writable for the
   `agentnexus` command and is therefore writable for agents too. A state store
   that sandboxed agents cannot write is designed but not implemented.
-- Review and finding records are *reported* by whoever calls the CLI; the
-  transcript check only rejects a review written by the implementing agent, and
-  only when the transcript is available. Only test runs are executed by
-  AgentNexus.
+- Finding records and review summaries remain *reported* by the CLI caller.
+  Required reviewer/security verdicts now need independent final-response proof;
+  missing identity evidence fails closed. AgentNexus executes tests and verifies
+  transcript structure; it does not prove the semantic quality of a review.
 - The reproduction gate shows that *a* test failed before the fix, not that it
   tested the reported bug.
 - The interactive user approval can be forged by a process that detaches

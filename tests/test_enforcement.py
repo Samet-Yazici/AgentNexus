@@ -67,6 +67,8 @@ def test_critical_task_without_guards_fails_closed(proj, capsys, isolated_home):
     """Doğrulanmış Fable onayı olsa bile: koruma çalışmadıysa kritik görev kullanıcı onayı ister."""
     start(proj, "critical")
     run("task", "review", "T-0001", "--reviewer", "reviewer", "--verdict", "approve", "--project-dir", proj)
+    from test_approvals import write_review_report
+    write_review_report(isolated_home, proj)
     run("task", "review", "T-0001", "--reviewer", "orchestrator", "--verdict", "approve", "--project-dir", proj)
     write_transcript(isolated_home, proj)
     assert gate(capsys, proj, "approval")["status"] == "pass"

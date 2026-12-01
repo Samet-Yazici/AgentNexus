@@ -1,8 +1,104 @@
 # Changelog
 
-## Unreleased — Project-based learning (branch `feature/learning-engine`)
+## 0.4.0rc1 — 2026-12-01 — Project-based learning and audit fixes
 
-Not part of 0.3.0. Details: [docs/LEARNING.md](docs/LEARNING.md).
+GitHub pre-release `v0.4.0-rc.1`; not on PyPI. Includes the learning engine and
+the privacy, evidence, isolation, concurrency and storage fixes below.
+Details: [docs/LEARNING.md](docs/LEARNING.md).
+
+### Distribution
+
+- Versioned wheel, source archive and Windows pilot ZIP with SHA-256 checksums.
+- The Windows pilot includes an offline check using a temporary home, Git
+  repository and Python environment. It never calls a model or edits real
+  Claude settings. Build it with `scripts/build_windows_pilot.py`.
+- Live Claude agent behaviour on Windows/Linux remains unverified. See
+  [platform evidence](docs/PLATFORMS.md) for executed checks.
+
+### Fixed — installation races and learning journal growth (2026-12-01)
+
+- Per-target install/uninstall locks include conservative case/Unicode aliases;
+  stale manifests require a new plan. Fully staged files are published without
+  replacing an existing destination. Updates/removals retain the detached inode
+  for recovery, including edits made through an open handle. Manifest writes
+  use the same guarded publication. Interrupted creates record inode identity
+  as well as intent, so an identical racing user file is not adopted.
+- Recovery is kept under the user state directory; different-volume recovery
+  stays beside the original file. Recovery data is never automatically deleted.
+  Filesystems without the required hard-link operation fail closed.
+- Learning journal format 2 stores rule deltas and archive-linked checkpoints;
+  format 1 history remains readable. Normal loads keep current facts, not all
+  historical copies. History/rollback are lazy, doctor streams and verifies the
+  archive chain and checkpoint state, and backup/move retain every segment.
+- Rotation amortizes checkpoints against new data (256 records or 8 MiB, with
+  at least a checkpoint's worth of new bytes). Old history is archived, not
+  erased. Journal tail lookup grows its window gradually; repair streams tails.
+- Format 2 needs the updated learning runtime; older writers must not share
+  its store. Unknown future formats fail closed. No new runtime dependency.
+
+### Fixed — bounded test output and learning races (2026-12-01)
+
+- Verification drains stdout/stderr concurrently into bounded buffers instead
+  of collecting the whole output. UTF-8 and CRLF decoding are incremental;
+  private-key and multiline credential masking precedes tail truncation.
+  Repeated-line processing uses a one-entry cache that includes secret context.
+- Combined raw output over 128 MiB terminates the process tree and raises a
+  verification error; it never creates passing evidence. Lines over 16,384
+  decoded characters are omitted, parsed test IDs over 512 characters are
+  skipped, and at most 50 IDs / 20 tail lines / 3,000 tail characters are kept.
+  Evidence records `output_bytes` and `output_limited`; ambiguous secrets
+  continuing from stdout into stderr cause stderr evidence to be omitted.
+- Agent-note quota, active task state and scope are checked inside the same
+  learning transaction and stable project lock as the write. Twenty competing
+  requests cannot bypass the existing three-note limit.
+- Interactive rule approval checks the displayed rule, its conflict partners
+  and dependency/file-presence basis again under the write lock. Changed
+  context aborts approval; unrelated rules do not invalidate it.
+
+### Fixed — independent review identity and project isolation (2026-11-30)
+
+- Required reviewer/security approval now fails closed without the named
+  read-only agent's final transcript decision. The packet's response marker
+  binds the decision to project, task, round, content fingerprint and verdict;
+  the transcript also binds it to the recorded session. A relay command alone
+  is insufficient. One report verifies one record; unverified approvals cannot
+  clear an earlier objection. Interactive user approval remains available.
+- CLI guards and Write/Edit reject nested independent projects, even within
+  a broad task scope. Genuine subdirectories and task worktrees remain valid.
+  Agents cannot override `--session` or `CLAUDE_CODE_SESSION_ID`.
+- Approval and metric transcript imports enforce the same project boundary;
+  approval matching also checks explicit project/session options and `cd`.
+- Existing unverified reviews need a fresh packet and independent response,
+  or interactive user approval. No existing evidence is silently upgraded.
+
+### Fixed — Unicode scopes and learning state lifecycle (2026-11-30)
+
+- NFC/NFD-equivalent paths now conflict in task scheduling. Write guards and
+  scope gates accept a differently spelled prefix only when the filesystem
+  confirms it is the same object; case folding alone grants no permission.
+- State backups include learning journals, rule/decision history and damaged
+  tails, including projects with learning but no tasks. Lock files are excluded.
+- State relocation stages data before publishing its new location, preserves
+  the source, archives stale destination data and keeps lock files in place.
+  Task and learning writers share a stable project lock and resolve the active
+  directory after acquiring it. Existing LearningStore objects follow moves.
+- Relocation refuses active tasks and state-location environment overrides.
+  Copy/publication failures keep the previous location authoritative.
+
+### Fixed — privacy and verification evidence (2026-11-30)
+
+- Oversized learning input is discarded without storing its text or digest;
+  user decision reasons are screened before being saved.
+- Failing test identifiers are redacted before entering task state or memory.
+  Multiline secrets are redacted before the output tail is truncated.
+- Shared-directory verification compares content before and after the run.
+  Results cannot be recorded into a changed round, owner, claim, scope or
+  workspace. Shared completion checks content again under the task lock.
+- Missing content fingerprints block required evidence instead of silently
+  bypassing freshness checks. Shared scopes containing symlinks or Windows
+  reparse points cannot be certified; narrow the scope to regular task files.
+- Learning red-green evidence requires an executed failure of the same command
+  before a current passing run; changed-during-test results do not qualify.
 
 ### Added
 

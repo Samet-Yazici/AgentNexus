@@ -155,8 +155,8 @@ def add_task_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--verdict", choices=("approve", "changes-requested"), default="approve")
     p.add_argument("--summary", default="")
 
-    p = common(tsub.add_parser("verify-approval", help="verify the runtime model of orchestrator approvals "
-                                                       "from the Claude Code session transcript"))
+    p = common(tsub.add_parser("verify-approval", help="verify independent review decisions and orchestrator "
+                                                       "approvals from the Claude Code session transcript"))
     p.add_argument("task_id")
 
     p = common(tsub.add_parser("scope", help="widen a task's declared file scope (conflict-checked)"))
@@ -340,6 +340,11 @@ def _changed(project_dir: Path, task: Task) -> list[dict] | None:
     return changed(Path(project_dir), task)
 
 
+def _scope_root(project_dir: Path, task: Task) -> Path:
+    from agentnexus.cli_flow import work_dir
+    return work_dir(Path(project_dir), task)
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     args.project_dir = resolve_project_dir(args.project_dir)
     store = TaskStore(args.project_dir)
@@ -377,8 +382,13 @@ def _dispatch(args: argparse.Namespace) -> int:
         if True:
             task = store.load().get(args.task_id)
             rows = [e for e in task.evidence if e.get("kind") == "review" and e.get("reviewer") == "orchestrator"]
-            _emit(args, {"verified_now": verified, "approvals": rows},
-                  "\n".join([f"{args.task_id}: {verified} approval(s) verified now"] + [
+            reviews = [e for e in task.evidence if e.get("kind") == "review" and e.get("reviewer") in ("reviewer", "security")]
+            _emit(args, {"verified_now": verified, "approvals": rows, "reviews": reviews},
+                  "\n".join([f"{args.task_id}: {verified} review/approval record(s) verified now"] + [
+                      f"  {e['id']} {e['reviewer']} {e['verdict']}: "
+                      f"decision={e.get('review_agent_type') or 'UNVERIFIED'} "
+                      f"source={e.get('verification_source') or '-'}"
+                      for e in reviews] + [
                       f"  {e['id']} {e['verdict']}: configured={e.get('configured_model')} "
                       f"runtime={e.get('verified_runtime_model') or 'UNVERIFIED'} "
                       f"issuer={e.get('issuer_agent_type') or '-'} source={e.get('verification_source') or '-'}"
@@ -607,7 +617,8 @@ def _read_only(cmd, args, board: Board, store: TaskStore, session, now) -> int:
         t = board.get(args.task_id)
         _verify_in_memory(args, t)  # salt-okunur komut: doğrulama yalnız bellekte
         results = gates.evaluate(t, load_settings(args.project_dir), _fingerprint(args.project_dir, t),
-                                 _guards_observed(args.project_dir, t), _changed(args.project_dir, t))
+                                 _guards_observed(args.project_dir, t), _changed(args.project_dir, t),
+                                 scope_root=_scope_root(args.project_dir, t))
         _emit(args, {"passed": gates.passed(results), "gates": [r.to_dict() for r in results]},
               "\n".join(f"  [{r.status.upper():4}] {r.gate}: {r.detail}" for r in results))
         return EXIT_OK if gates.passed(results) else EXIT_GATE
@@ -679,14 +690,15 @@ def _verify_in_memory(args: argparse.Namespace, task: Task) -> int:
 
 
 def _verify_approvals(args: argparse.Namespace, store: TaskStore, save: bool) -> int:
-    """Görevin bekleyen orkestratör onaylarını transcript'ten doğrular ve kaydeder."""
+    """Bekleyen bağımsız kararları ve orkestratör onaylarını transcript'ten doğrular."""
     return _verify_approvals_for(Path(args.project_dir), store, args.task_id)
 
 
 def _verify_approvals_for(project_dir: Path, store: TaskStore, task_id: str) -> int:
     try:
         pending = any(e.get("kind") == "review" and e.get("reviewer") != "user" and e.get("session")
-                      and not e.get("issuer_tool_use_id") for e in store.load().get(task_id).evidence)
+                      and (not e.get("issuer_tool_use_id") or (e.get("reviewer") in ("reviewer", "security")
+                           and not e.get("review_report_id"))) for e in store.load().get(task_id).evidence)
     except TaskError:
         return 0
     if not pending:
@@ -764,7 +776,8 @@ def _approve(args: argparse.Namespace, store: TaskStore) -> int:  # noqa: C901
     for f in task.findings:
         print(f"  {f['id']} [{f['severity']}] {f['status']}: {f['summary']}")
     for r in gates.evaluate(task, settings, _fingerprint(args.project_dir, task),
-                            _guards_observed(args.project_dir, task), _changed(args.project_dir, task)):
+                            _guards_observed(args.project_dir, task), _changed(args.project_dir, task),
+                            scope_root=_scope_root(args.project_dir, task)):
         print(f"  [{r.status.upper():4}] {r.gate}: {r.detail}")
     shown = _state_digest(task)
     answer = input(f"Type the task id ({task.id}) to record '{args.verdict}', anything else cancels: ")

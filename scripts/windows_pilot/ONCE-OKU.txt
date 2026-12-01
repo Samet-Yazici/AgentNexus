@@ -1,0 +1,81 @@
+AgentNexus - Windows pilot paketi
+Sürüm: {version}
+Tarih: 1 Aralık 2026
+
+Bu paket GitHub v0.4.0-rc.1 ön sürümüne aittir. Kararlı sürüm değildir.
+Kaynak kimliği: {source_revision}
+AgentNexus yalnız Claude Code içindir. Depo erişim izinleri değişmez.
+
+DOĞRULAMA DURUMU
+Kaynak kod: macOS / Python 3.13.9 üzerinde 990 başarılı test, 27 atlanan
+canlı test. Platform kanıtı GitHub sürüm notlarında ve docs/PLATFORMS.md dosyasındadır.
+Buradaki çevrimdışı kontrol Windows doğrulamasını sizin bilgisayarınızda yapar.
+Bu kontrol, gerçek Claude ajanlarının davranışını ve model erişimini ölçmez.
+
+ÖN KOŞULLAR
+- Python 3.10 veya üzeri; Komut İstemi'nde py -3 --version çalışmalı.
+- Git; git --version çalışmalı.
+- Asıl kullanım için kurulu ve giriş yapılmış Claude Code gerekir.
+  Projenin önceki Claude Code referansı 2.1.332'dir; Windows'ta bu paketle
+  canlı model çalıştırması doğrulanmadı. Claude kullanımı hesap kotası harcar.
+- ZIP dosyasını yerel NTFS diskte kısa bir klasöre tamamen çıkartın.
+  Dosyaları ZIP önizlemesinin içinden çalıştırmayın.
+
+1. ÖNCE ÇEVRİMDIŞI KONTROL
+WINDOWS-KONTROL.cmd dosyasını çalıştırın.
+Kontrol yalnız geçici bir Python ortamı, sahte kullanıcı dizini ve deneme
+Git deposu kullanır. İnternetten paket indirmez, Claude'u/modeli çağırmaz,
+gerçek Claude ayarlarını değiştirmez. Geçici deneme ortamını sonunda siler.
+Kurulum, güncelleme, kurtarma kopyası, dokuz ajan/Fable, görev çalışma alanı,
+gerçek yerel test, bütünleştirme, öğrenme arşivi, geri alma ve kaldırmayı sınar.
+
+BAŞARILI yazmalı ve KONTROL-SONUCU.json içinde "ok": true bulunmalı.
+Bu raporu Samet'e iletebilirsiniz; ham çıktılar ve kişisel dizinler içermez.
+Başarısızsa asıl kuruluma geçmeyin; başarısız adım raporda gösterilir.
+Python başlatılamazsa rapor üretilemez; görünen hata mesajını paylaşın.
+
+2. ASIL KURULUM (YALNIZ KONTROL BAŞARILIYSA)
+Paket klasöründe Komut İstemi (cmd.exe) açın. Aşağıdakileri sırayla çalıştırın:
+
+py -3 -m venv .agentnexus-venv
+.agentnexus-venv\Scripts\python.exe -m pip install --no-index --no-deps ".\{wheel}"
+.agentnexus-venv\Scripts\activate.bat
+agentnexus --version
+agentnexus install --scope user
+agentnexus doctor --no-detect
+
+Kurulum kendi nexus-* ajan/skill dosyalarını kullanıcı Claude dizinine ekler;
+settings.json ve izinleri değiştirmez. Mevcut dosya çakışması bildirilirse
+kullanıcı dosyalarını silmeyin; çıktıyı Samet ile değerlendirin.
+CLAUDE_CONFIG_DIR özel olarak ayarlıysa hedef o dizindir; hedefi kontrol edin.
+Global Python'a kurulum yapılmaz. Paket klasörünü taşımayın/silmeyin.
+
+3. İLK KULLANIM
+İlk denemeyi yeni bir deneme klasöründe yapın. Aynı etkin terminalde:
+
+mkdir "%USERPROFILE%\agentnexus-deneme"
+cd /d "%USERPROFILE%\agentnexus-deneme"
+claude
+
+Claude Code içinde:
+/nexus testleri olan küçük bir yapılacaklar uygulaması oluştur
+
+Bu son adım Claude kullanım kotası harcar; çevrimdışı kontrol otomatik başlatmaz.
+Fable hesabınızda kullanılamıyorsa bunu Samet'e bildirin; modelin çalıştığı
+varsayılmaz. Yeni terminal açıldığında önce paket klasöründeki
+.agentnexus-venv\Scripts\activate.bat dosyasını tam yoluyla çalıştırın;
+ardından proje klasörüne geçip claude başlatın. agentnexus komutu Claude'un
+başlatıldığı terminalde PATH üzerinde olmalıdır.
+
+KALDIRMA VE HAFIZA
+Aynı etkin terminalde: agentnexus uninstall --scope user
+Bu komut proje hafızasını silmez ve değiştirdiğiniz dosyaları korur.
+Öğrenme günlük biçimi 2'dir. Eski ve yeni sürümleri aynı proje hafızasına
+birlikte yazdırmayın. Yedekleme/taşımada aktif öğrenme günlüğünü ve bütün
+learning-*.jsonl arşivlerini birlikte koruyun.
+
+PAKET BÜTÜNLÜĞÜ
+PAKET.json dosya SHA-256 özetlerini ve kaynağın kimliğini içerir.
+Özetler dijital imza değildir; paketi Samet'ten aldığınızdan emin olun.
+Python/Git/Claude Code bu pakete dahil değildir; yeni çalışma zamanı
+bağımlılığı eklenmemiştir. Bu yayında canlı model testi çalıştırılmamıştır.

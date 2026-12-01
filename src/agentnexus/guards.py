@@ -79,7 +79,7 @@ _USER_ONLY_CLI = re.compile(r"\bagentnexus(?:\.exe)?\b.*\b(?:task\s+approve|appr
                             r"learn\s+(?:approve|reject|disable|rollback|add|export)|"
                             r"learn\s+note\b.*--source[=\s]+['\"]?user)")
 # Ajan kimliği hook girdisinden gelir; bir ajanın bu değişkenleri kendisi vermesi kimlik taklididir.
-_IDENTITY_ENV = re.compile(r"AGENTNEXUS_(?:AGENT_ID|AGENT_TYPE|SESSION|STATE|STATE_DIR|USER_DIR|MAIN_SESSION)\b")
+_IDENTITY_ENV = re.compile(r"(?:AGENTNEXUS_(?:AGENT_ID|AGENT_TYPE|SESSION|STATE|STATE_DIR|USER_DIR|MAIN_SESSION)|CLAUDE_CODE_SESSION_ID)\b")
 _BRANCH_SWITCH = re.compile(r"^git\s+(?:-C\s+\S+\s+)?(?:switch\b|worktree\b|checkout\s+(?!--)(?:-[bB]\s+)?[A-Za-z0-9_./-]+\s*$)")
 _GIT_INTERNALS = re.compile(r"(?:^|[\s/\\'\"=])\.git[/\\](?:hooks|config|info)\b", re.I)
 _PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python[0-9.]*)\b")
@@ -369,15 +369,20 @@ def _check_cd_stays(command: str, cwd: Path | None, project_root: Path | None) -
     if cwd is None or project_root is None:
         return
     root = Path(project_root).resolve()
+    from agentnexus.detect import belongs_to_project
+    current = Path(cwd)
+    if not belongs_to_project(current, root):
+        raise Denied("an agent works in one project only; the current directory belongs to another project")
     for segment in _segments_of(command):
         if segment and segment[0] == "cd" and len(segment) > 1:
             target = segment[1]
             if any(ch in target for ch in "$`~"):
                 raise Denied("with an agentnexus command, 'cd' must name a literal path inside this project")
-            resolved = (Path(target) if Path(target).is_absolute() else Path(cwd) / target).resolve()
-            if resolved != root and root not in resolved.parents:
+            resolved = (Path(target) if Path(target).is_absolute() else current / target).resolve()
+            if not belongs_to_project(resolved, root):
                 raise Denied(f"an agent works in one project only ({root}); do not run agentnexus from "
                              "another directory")
+            current = resolved
 
 
 def _check_same_project(args: list[str], cwd: Path | None, project_root: Path | None) -> None:
@@ -391,9 +396,10 @@ def _check_same_project(args: list[str], cwd: Path | None, project_root: Path | 
             return
         if any(ch in target for ch in "$`~"):
             raise Denied("--project-dir must be written literally")
-        resolved = (Path(target) if Path(target).is_absolute() else Path(cwd) / target).resolve()
-        root = Path(project_root).resolve()
-        if resolved != root and root not in resolved.parents:
+        from agentnexus.state import canonical_root
+        resolved = canonical_root(Path(target) if Path(target).is_absolute() else Path(cwd) / target)
+        root = canonical_root(project_root)
+        if resolved != root:
             raise Denied(f"--project-dir must be this project ({root}); an agent works in one project only")
 
 
@@ -478,6 +484,15 @@ def check_session_bash(command: str) -> None:
 
 def check_bash(role: str, command: str, cwd: Path | None = None, project_root: Path | None = None,
                in_workspace: bool = False) -> None:
+    calls = _agentnexus_calls(command)
+    for args in calls:
+        if any(a.partition("=")[0] == "--session" for a in args):
+            raise Denied("--session is not an agent identity source; use the session supplied by the hook")
+    if calls:
+        _check_cd_stays(command, cwd, project_root)
+    if role == "session" and calls:
+        for args in calls:
+            _check_same_project(args, cwd, project_root)
     if role == "orchestrator":
         check_orchestrator_bash(command, cwd, project_root)
     elif role == "session":
@@ -544,6 +559,10 @@ def check_write(file_path: str, cwd: Path, project_root: Path | None, active_sco
     """
     raw = Path(file_path)
     target = (raw if raw.is_absolute() else Path(cwd) / raw).resolve()
+    if project_root is not None:
+        from agentnexus.detect import belongs_to_project
+        if _inside(target, project_root.resolve()) and not belongs_to_project(target, project_root):
+            raise Denied("the target belongs to another initialized project; a task scope cannot grant access")
     if workspace_root is not None and _inside(target, workspace_root.resolve()):
         project_root = workspace_root
         keys = [_key(p) for p in target.relative_to(workspace_root.resolve()).parts]
@@ -559,7 +578,18 @@ def check_write(file_path: str, cwd: Path, project_root: Path | None, active_sco
         if reason:
             raise Denied(reason)
         if _K_MEMORY_DIR in keys:
-            return  # .agentnexus/memory/*.md notu: görev kapsamından bağımsız olarak yazılabilir
+            # Korunan adları muhafazakâr tanımak izin vermek için yeterli değildir:
+            # Linux'ta .AGENTNEXUS başka bir dizin olabilir.
+            from agentnexus.fsutil import scope_contains
+            if project_root is None:
+                return
+            try:
+                memory_rel = target.relative_to(project_root.resolve()).as_posix()
+            except ValueError:
+                memory_rel = None
+            if memory_rel is not None and scope_contains(memory_rel, f"{MEMORY_DIRNAME}/memory",
+                                                        project_root.resolve()):
+                return
     if project_root is None:
         return  # AgentNexus projesi değil: kapsam zorlanacak bir şey yok
     root = project_root.resolve()
@@ -580,8 +610,9 @@ def check_write(file_path: str, cwd: Path, project_root: Path | None, active_sco
     if folded == "claude.md" and "claude.md" not in scope_keys:
         raise Denied("CLAUDE.md holds the user's instructions; it may only be edited by a task that lists "
                      "CLAUDE.md explicitly in --files")
-    for s in scope_keys:
-        if s == "" or folded == s or folded.startswith(s + "/"):
+    from agentnexus.fsutil import scope_contains
+    for s in active_scopes:
+        if scope_contains(rel, s, root):
             return
     shown = ", ".join(s or "(whole project)" for s in active_scopes)
     raise Denied(f"{rel} is outside the declared file scope of the running task(s) [{shown}]. Stop and report "

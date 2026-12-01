@@ -63,6 +63,8 @@ CONTEXT: <task ids and states so far>
 
 The entry point asks the user and invokes you again; your state is persisted.
 
+Require the reviewer's final `AGENTNEXUS_REVIEW` marker; never forge it.
+
 ## Operating rules
 
 - Project state belongs to the given project root. Never read or write another project's memory or carry details between projects.

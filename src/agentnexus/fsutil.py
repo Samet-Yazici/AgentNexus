@@ -9,6 +9,31 @@ from typing import Iterator
 from pathlib import Path
 
 
+def scope_conflict_key(path: str) -> str:
+    """Çakışmada muhafazakâr anahtar; bu eşitlik yazma izni VERMEZ."""
+    import unicodedata
+    return "/".join(unicodedata.normalize("NFC", p).casefold().rstrip(" .") for p in path.split("/"))
+
+
+def scope_contains(path: str, scope: str, root: Path | None = None) -> bool:
+    """Kapsam öneki ya birebirdir ya da dosya sisteminde doğrulanmış bir alias'tır.
+
+    NFC/NFD veya harf farkı tek başına yetki sağlamaz: Linux'ta ve harf
+    duyarlı macOS disklerinde bu adlar farklı dosyalar olabilir.
+    """
+    if scope == "" or path == scope or path.startswith(scope + "/"):
+        return True
+    if root is None:
+        return False
+    prefix = "/".join(path.split("/")[:len(scope.split("/"))])
+    if scope_conflict_key(prefix) != scope_conflict_key(scope):
+        return False
+    try:
+        return (root / prefix).samefile(root / scope)
+    except (OSError, ValueError):
+        return False
+
+
 class UnsafePathError(ValueError):
     """Hedef dizinin dışına çıkan ya da sembolik bağ üzerinden geçen yol."""
 

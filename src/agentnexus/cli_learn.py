@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 EXIT_OK, EXIT_ERROR = 0, 1
@@ -180,14 +181,15 @@ def cmd_learn(args: argparse.Namespace) -> int:  # noqa: C901
         if cmd in ("show", "inspect"):
             book = store.load()
             rule = book.get(args.rule_id)
+            history = list(book.iter_history(rule["id"], metadata=True)) if cmd == "inspect" else []
             if as_json:
                 data = dict(rule)
                 if cmd == "inspect":
                     data["history"] = [{k: s[k] for k in ("seq", "at", "op", "actor")}
-                                       | {"status": s["rule"].get("status")} for s in book.snapshots[rule["id"]]]
+                                       | {"status": s["rule"].get("status")} for s in history]
                 print(json.dumps(data, indent=2, ensure_ascii=False))
             else:
-                print(_show(rule, cmd == "inspect", book.snapshots.get(rule["id"], [])))
+                print(_show(rule, cmd == "inspect", history))
             return EXIT_OK
         if cmd == "export":
             book = store.load()
@@ -243,22 +245,24 @@ def cmd_learn(args: argparse.Namespace) -> int:  # noqa: C901
                     return EXIT_ERROR
                 files = args.files
             else:
-                # Ajan notu: çalışmakta olan bir göreve aittir ve yalnız o görevin dosyalarını kapsar.
-                from agentnexus.tasks import ACTIVE, TaskStore
                 if not args.task:
                     raise learning.LearningError("an agent note needs --task <ID> (the task it was learned in)")
-                task = TaskStore(project).load().get(args.task)
-                if task.state not in ACTIVE:
-                    raise learning.LearningError(f"{task.id} is {task.state}; a note is recorded while its task "
-                                                 "is being worked on")
-                task_id, files = task.id, list(task.files)
-                noted = sum(1 for r in store.load().rules.values() if any(
-                    e.get("kind") == "agent-note" and e.get("task") == task.id for e in r["evidence"]))
-                if noted >= learning.MAX_NOTES_PER_TASK:
-                    raise learning.LearningError(f"{task.id} already has {noted} notes; a task records at most "
-                                                 f"{learning.MAX_NOTES_PER_TASK}")
             kind = "user-correction" if args.source == "user" else "agent-note"
             with store.transaction() as book:
+                if args.source != "user":
+                    # transaction konumdan bağımsız proje kilidini de tutar;
+                    # görev yazıcıları durum/kapsamı kontrol ile kayıt arasında değiştiremez.
+                    from agentnexus.tasks import ACTIVE, TaskStore
+                    task = TaskStore(project).load().get(args.task)
+                    if task.state not in ACTIVE:
+                        raise learning.LearningError(f"{task.id} is {task.state}; a note is recorded while its "
+                                                     "task is being worked on")
+                    task_id, files = task.id, list(task.files)
+                    noted = sum(1 for r in book.rules.values() if any(
+                        e.get("kind") == "agent-note" and e.get("task") == task.id for e in r["evidence"]))
+                    if noted >= learning.MAX_NOTES_PER_TASK:
+                        raise learning.LearningError(f"{task.id} already has {noted} notes; a task records at "
+                                                     f"most {learning.MAX_NOTES_PER_TASK}")
                 result = book.propose(
                     text=args.text, kind="convention" if args.source == "user" and args.kind == "pitfall"
                     else args.kind, source=args.source, files=files,
@@ -280,7 +284,9 @@ def cmd_learn(args: argparse.Namespace) -> int:  # noqa: C901
                                       evidence={"kind": "user-terminal", "ref": "add"}, root=store.root)
             return _report_proposal(result)
         if cmd == "approve":
-            rule = store.load().get(args.rule_id)
+            shown_book = store.load()
+            rule = shown_book.get(args.rule_id)
+            expected = shown_book.approval_digest(args.rule_id, store.root)
             if rule.get("harmful"):
                 raise learning.LearningError(
                     f"{rule['id']} cannot be activated: {rule['harmful']}. Learned rules are advice and may "
@@ -292,7 +298,7 @@ def cmd_learn(args: argparse.Namespace) -> int:  # noqa: C901
                 print("cancelled; nothing changed")
                 return EXIT_ERROR
             with store.transaction() as book:
-                rule = book.approve(args.rule_id, store.root)
+                rule = book.approve(args.rule_id, store.root, expected_digest=expected)
             print(f"{rule['id']} is now {rule['status']}")
             return EXIT_OK
         with store.transaction() as book:
@@ -309,11 +315,14 @@ def cmd_learn(args: argparse.Namespace) -> int:  # noqa: C901
         return EXIT_ERROR
 
 
+@contextmanager
 def file_lock_for(store):
     from agentnexus import learning
     from agentnexus.fsutil import file_lock
-    store.dir.mkdir(parents=True, exist_ok=True)
-    return file_lock(store.dir / learning.LOCK_NAME)
+    with learning.state.project_lock(store.project_dir):
+        store.dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(store.dir / learning.LOCK_NAME):
+            yield
 
 
 def _report_proposal(result: dict) -> int:

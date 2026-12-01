@@ -174,11 +174,8 @@ def parse_transcript(path: Path) -> dict:
 
 
 def _inside(path: str, root: Path) -> bool:
-    try:
-        Path(path).resolve().relative_to(Path(root).resolve())
-        return True
-    except (ValueError, OSError):
-        return False
+    from agentnexus.detect import belongs_to_project
+    return belongs_to_project(Path(path), root)
 
 
 def import_transcript(

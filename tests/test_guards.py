@@ -193,8 +193,13 @@ def test_writes_outside_the_project_are_denied(project, tmp_path):
 
 def test_scope_of_running_tasks_is_enforced(project):
     scopes = ["src/api", "docs/readme.md"]
+    (project / "src/api").mkdir(parents=True)
     check_write("src/api/users.py", project, project, scopes)
-    check_write("SRC/API/Users.py", project, project, scopes)   # büyük/küçük harf duyarsız dosya sistemi
+    if (project / "SRC/API").exists() and (project / "SRC/API").samefile(project / "src/api"):
+        check_write("SRC/API/Users.py", project, project, scopes)
+    else:
+        with pytest.raises(Denied):
+            check_write("SRC/API/Users.py", project, project, scopes)
     check_write("docs/readme.md", project, project, scopes)
     for rel in ("src/models/user.py", "src/apiv2/x.py", "docs/other.md", "setup.py"):
         with pytest.raises(Denied, match="outside the declared file scope"):

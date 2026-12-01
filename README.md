@@ -7,10 +7,33 @@ It installs a team of **specialist agents**, a set of **workflow skills**, a
 **per-project memory**, and a **deterministic task runtime** that turns a
 request into planned, isolated, tested and integrated work.
 
-> **Status: v0.3.0 — beta, private pre-release.** Claude Code is the only
-> provider. Verified against Claude Code 2.1.332. Installed from a checkout;
-> not on PyPI. See [docs/PLATFORMS.md](docs/PLATFORMS.md) for what has actually
-> been executed on which platform.
+> **Status: v0.4.0-rc.1 — pre-release.** Claude Code is the only provider.
+> Download the wheel or Windows pilot ZIP from the
+> [GitHub release](https://github.com/Samet-Yazici/AgentNexus/releases/tag/v0.4.0-rc.1),
+> or install from its checkout. Not on PyPI. Historical Claude Code reference:
+> 2.1.332; this release has no new live-model verification. See
+> [docs/PLATFORMS.md](docs/PLATFORMS.md) for executed platform checks.
+
+Privacy and evidence fixes reject oversized learning text, redact
+failing test IDs and block missing or stale content evidence. See the
+[changelog](CHANGELOG.md) for scope and compatibility details.
+
+Scope/state fixes prevent Unicode aliases from running as parallel
+writers and preserve learning history through state backups and location moves.
+
+Review/isolation fixes require the named read-only reviewer's
+transcript decision bound to the packet's project, round and fingerprint.
+Nested independent projects are excluded from agent commands and transcript imports.
+Existing unverified reviews need a fresh packet/response or your terminal approval.
+
+Output/learning fixes bound test-output memory and stop verification
+above 128 MiB of combined output. Learning-note quotas are checked under the
+write lock; rule approval refuses context that changed during your confirmation.
+
+Installation/storage fixes serialize installers and retain replaced
+files for recovery. Learning uses incremental records and archived checkpoints
+instead of loading every historical copy. Format 2 stores require the updated
+runtime; see [learning storage](docs/LEARNING.md) for compatibility and retention.
 
 **Install once, use everywhere:**
 
@@ -154,7 +177,7 @@ automatically: `agentnexus config set integration.apply auto`.
 | `models check [--live]` | Validate configured models; `--live` probes the account. |
 | `metrics summary\|import-session` | Model calls, input / output / cache-read / cache-write tokens and agent time per agent, read from Claude Code session data; nothing is estimated, cost and quota are reported as unknown. |
 | `approval …`, `task approve` | Your own approval, in your own terminal. |
-| `learn status\|list\|show\|inspect\|approve\|reject\|disable\|rollback\|add\|export\|doctor` | *(unreleased)* What the project learned from its own tasks and your corrections, and your decisions about it — see [docs/LEARNING.md](docs/LEARNING.md). |
+| `learn status\|list\|show\|inspect\|approve\|reject\|disable\|rollback\|add\|export\|doctor` | What the project learned from its own tasks and your corrections, and your decisions about it — see [docs/LEARNING.md](docs/LEARNING.md). |
 | `sandbox-settings` | Print (never write) a Claude Code sandbox profile that works with AgentNexus. |
 | `detect`, `agents-json`, `hook …` | Directory classification; agent definitions for `claude --agents`; hook handlers. |
 

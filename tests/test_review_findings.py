@@ -25,7 +25,7 @@ from agentnexus.tasks import (
     FAILED, PENDING, AttemptBudgetError, Board, GateError, OwnershipError, TaskError,
 )
 
-from test_approvals import SESSION, write_transcript
+from test_approvals import SESSION, write_transcript, write_review_report
 
 PY = sys.executable
 T0 = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
@@ -71,12 +71,13 @@ def passing(when):
 
 # === A1 (kritik): kanıt kod durumuna bağlı değildi ==============================
 
-def test_a1_evidence_is_void_when_files_change_afterwards(proj, capsys):
+def test_a1_evidence_is_void_when_files_change_afterwards(proj, capsys, isolated_home):
     p = str(proj)
     run("task", "add", "feature", "--agent", "developer", "--files", "src", "--priority", "high", "--project-dir", p)
     run("task", "start", "T-0001", "--project-dir", p)
     assert run("task", "verify", "T-0001", "--project-dir", p, "--", *PASS_CMD) == 0
     run("task", "review", "T-0001", "--reviewer", "nexus-reviewer", "--verdict", "approve", "--project-dir", p)
+    write_review_report(isolated_home, proj)
     (proj / "src" / "app.py").write_text("VALUE = 2  # changed after the test and the review\n", encoding="utf-8")
     assert run("task", "complete", "T-0001", "--project-dir", p) == 3
     assert "changed after the last passing test run" in gate(capsys, proj, "tests")["detail"]
@@ -84,6 +85,7 @@ def test_a1_evidence_is_void_when_files_change_afterwards(proj, capsys):
     # Yeniden test + yeniden inceleme → geçer.
     assert run("task", "verify", "T-0001", "--project-dir", p, "--", *PASS_CMD) == 0
     run("task", "review", "T-0001", "--reviewer", "nexus-reviewer", "--verdict", "approve", "--project-dir", p)
+    write_review_report(isolated_home, proj)
     assert run("task", "complete", "T-0001", "--project-dir", p) == 0
 
 
@@ -282,7 +284,7 @@ def test_a5_review_before_the_work_starts_is_rejected():
         b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=at(1))
 
 
-def test_a5_an_objection_is_not_cancelled_by_another_reviewers_approval():
+def test_a5_an_objection_is_not_cancelled_by_another_reviewers_approval(tmp_path, isolated_home):
     b = Board()
     b.add("x", now=at(), priority="high", requires_tests=False)
     b.start("T-0001", session="s", now=at())
@@ -290,8 +292,11 @@ def test_a5_an_objection_is_not_cancelled_by_another_reviewers_approval():
     b.record_review("T-0001", reviewer="security", verdict="approve", summary="", now=at(2))
     result = next(r for r in gates.evaluate(b.get("T-0001"), DEFAULT) if r.gate == "review")
     assert result.status == gates.FAIL and "changes requested by reviewer" in result.detail
-    b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=at(3))
-    assert next(r for r in gates.evaluate(b.get("T-0001"), DEFAULT) if r.gate == "review").status == gates.PASS
+    b.record_review("T-0001", reviewer="reviewer", verdict="approve", summary="", now=at(3),
+                    fingerprint="fixture-content")
+    write_review_report(isolated_home, tmp_path, b.get("T-0001"), authenticate=True)
+    assert next(r for r in gates.evaluate(b.get("T-0001"), DEFAULT, "fixture-content")
+                if r.gate == "review").status == gates.PASS
 
 
 def test_a5_review_record_written_by_the_implementer_is_rejected(proj, capsys, isolated_home):
