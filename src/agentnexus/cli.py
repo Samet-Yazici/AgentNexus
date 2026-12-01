@@ -21,6 +21,7 @@ from agentnexus.cli_runtime import (
     cmd_config,
     cmd_memory,
     cmd_detect,
+    cmd_extensions,
     cmd_hook,
     cmd_models,
     cmd_orchestrator,
@@ -491,6 +492,7 @@ def cmd_metrics(args: argparse.Namespace) -> int:
 
 
 _COMMANDS = {
+    "extensions": cmd_extensions,
     "init": cmd_init,
     "install": cmd_install,
     "uninstall": cmd_uninstall,

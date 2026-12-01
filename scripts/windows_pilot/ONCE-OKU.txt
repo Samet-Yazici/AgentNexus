@@ -2,13 +2,13 @@ AgentNexus - Windows pilot paketi
 Sürüm: {version}
 Tarih: 1 Aralık 2026
 
-Bu paket GitHub v0.4.0-rc.1 ön sürümüne aittir. Kararlı sürüm değildir.
+Bu paket GitHub v0.4.0-rc.2 ön sürümüne aittir. Kararlı sürüm değildir.
 Kaynak kimliği: {source_revision}
 AgentNexus yalnız Claude Code içindir. Kaynak ve sürüm dosyaları GitHub
 üzerinden herkese açıktır.
 
 DOĞRULAMA DURUMU
-Kaynak kod: macOS / Python 3.13.9 üzerinde 997 başarılı test, 27 atlanan
+Kaynak kod: macOS / Python 3.13.9 üzerinde 1070 başarılı test, 27 atlanan
 canlı test. Platform kanıtı GitHub sürüm notlarında ve docs/PLATFORMS.md dosyasındadır.
 Buradaki çevrimdışı kontrol Windows doğrulamasını sizin bilgisayarınızda yapar.
 Bu kontrol, gerçek Claude ajanlarının davranışını ve model erişimini ölçmez.
@@ -28,7 +28,9 @@ Kontrol yalnız geçici bir Python ortamı, sahte kullanıcı dizini ve deneme
 Git deposu kullanır. İnternetten paket indirmez, Claude'u/modeli çağırmaz,
 gerçek Claude ayarlarını değiştirmez. Geçici deneme ortamını sonunda siler.
 Kurulum, güncelleme, kurtarma kopyası, dokuz ajan/Fable, görev çalışma alanı,
-gerçek yerel test, bütünleştirme, öğrenme arşivi, geri alma ve kaldırmayı sınar.
+gerçek yerel test, bütünleştirme, öğrenme arşivi, geri alma ve kaldırmayı sınar. Ayrıca özel checkpoint
+becerisini korumayı, transcript bağlı hafızayı, proje ve ajan kapsamını,
+etkin plugin keşfini ve göreve bağlı beceri kontrolünü doğrular (31 adım).
 
 BAŞARILI yazmalı ve KONTROL-SONUCU.json içinde "ok": true bulunmalı.
 Bu raporu Samet'e iletebilirsiniz; ham çıktılar ve kişisel dizinler içermez.

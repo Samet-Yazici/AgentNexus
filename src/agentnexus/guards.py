@@ -34,6 +34,7 @@ _READ_COMMANDS = frozenset({"ls", "pwd", "cat", "head", "tail", "wc", "grep", "w
 # başka dizinleri değiştirenler (install, uninstall, init, orchestrator use…,
 # metrics import-session, hook) kullanıcıya / giriş skill'ine aittir.
 _ORCH_AGENTNEXUS = {
+    "extensions": frozenset({"list"}),
     "task": None,  # alt komut ayrıca denetlenir
     "memory": frozenset({"append"}),
     "status": None, "doctor": None, "detect": None, "agents-json": None, "--version": None,
@@ -540,6 +541,80 @@ def _protected_reason(keys: list[str]) -> str | None:
                 return (f".agentnexus/{'/'.join(rest)} is managed by the 'agentnexus' command; use it instead "
                         "of editing the file (only .agentnexus/memory/*.md notes may be edited)")
     return None
+
+
+def _session_data_path(raw: Path, target: Path, container: Path, directory: Path) -> bool:
+    """Yalnız adlandırılmış veri alt ağacı; link/junction ile yapılandırmaya gidilmez."""
+    import stat
+    try:
+        rel = raw.relative_to(directory)
+        parts = directory.relative_to(container).parts + rel.parts
+        if not rel.parts or ".." in parts:
+            return False
+        current = container
+        for part in parts:
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                return False
+        target.relative_to(directory.resolve())
+        reason = _protected_reason([_key(p) for p in rel.parts])
+        if reason:
+            raise Denied(reason)
+        return True
+    except ValueError:
+        return False
+
+
+def check_session_write(file_path: str, cwd: Path, project_root: Path | None, claude_dir: Path,
+                        transcript_path=None, session_id=None) -> None:
+    """Ana oturum: kullanıcı becerileri görev sahipliği veya kapsamı devralmaz.
+
+    Nexus verileri, git ve Claude yapılandırması korunur. Claude'un bu oturuma
+    ait hafıza alanı ve projenin .claude/memory|checkpoints verileri ayrıdır.
+    Normal Claude izinleri devam eder; hook hiçbir aracı otomatik onaylamaz.
+    """
+    raw = Path(file_path)
+    raw = raw if raw.is_absolute() else cwd / raw
+    target = raw.resolve()
+    from agentnexus.detect import find_project_root
+    owner = find_project_root(target)
+    if owner is not None and (project_root is None or owner != project_root.resolve()):
+        raise Denied("the target belongs to another initialized project")
+    if project_root is not None:
+        from agentnexus.detect import belongs_to_project
+        root = project_root.resolve()
+        if _inside(target, root) and not belongs_to_project(target, root):
+            raise Denied("the target belongs to another initialized project")
+        for name in ("memory", "checkpoints"):
+            if _session_data_path(raw, target, root, root / ".claude" / name):
+                return
+    # Hook girdisindeki mevcut ana transcript dizini, başka projenin hafızasına
+    # izin vermeden Claude'un gerçek proje kodlamasını korur; onu tahmin etmeyiz.
+    if isinstance(transcript_path, str) and isinstance(session_id, str) \
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
+        transcript = Path(transcript_path)
+        try:
+            relative = transcript.relative_to(claude_dir)
+        except ValueError:
+            relative = None
+        if relative is not None and len(relative.parts) == 3 and relative.parts[0] == "projects" \
+                and transcript.name == session_id + ".jsonl" and ".." not in relative.parts:
+            for name in ("memory", "checkpoints"):
+                if _session_data_path(raw, target, claude_dir, transcript.parent / name):
+                    from agentnexus.detect import find_project_root
+                    owner = find_project_root(target)
+                    if owner is not None and (project_root is None or owner != project_root.resolve()):
+                        raise Denied("the target belongs to another initialized project")
+                    return
+    if _inside(target, claude_dir.resolve()):
+        raise Denied("Claude Code configuration must not be modified by an AgentNexus session hook")
+    # Kapsam ajanlara aittir; kullanıcı ana oturumunda kendi proje dosyalarını
+    # düzenleyebilir. Ortak korunan adlar ve proje dışı sınırlar değişmez.
+    check_write(file_path, cwd, project_root, None)
 
 
 def check_write(file_path: str, cwd: Path, project_root: Path | None, active_scopes: list[str] | None,
