@@ -1,3 +1,7 @@
+<p align="center"><img src="docs/assets/agentnexus-banner.svg" alt="AgentNexus" width="960"></p>
+
+<p align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.3.0--beta-6366f1"> <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"> <img alt="License" src="https://img.shields.io/badge/license-MIT-green"> <img alt="Agents" src="https://img.shields.io/badge/agents-9-4338ca"> <img alt="Tests" src="https://img.shields.io/badge/validated%20tests-674-green"></p>
+
 # AgentNexus
 
 [English](README.md)
@@ -58,6 +62,38 @@ plan ──► begin ──► uzman çalışır ──► finish
                                       └─ tamamla; dalınızı ileri sar
                                          (commit edilmemiş değişikliklerin üzerine asla)
 ```
+
+## Bir bakışta AgentNexus
+
+![Dengeli profil ajan mimarisi](docs/assets/agentnexus-architecture.svg)
+
+### Geliştirme akışı
+
+```mermaid
+flowchart TD
+ A[İstek / nexus] --> B[Plan ve görev grafiği]
+ B --> C[Uzman ajanlar ve görev çalışma alanları]
+ C --> D[Test ve kalite kapıları]
+ D -->|Başarısız| E[Sınırlı düzeltme]
+ E --> D
+ D -->|Başarılı| F[Bütünleştirme]
+ F --> G[Proje belleği ve rapor]
+```
+
+### Ölçülen performans
+
+![Performans karşılaştırması](docs/assets/agentnexus-benchmarks.svg)
+
+Sekiz senaryo, her biri tek koşu; bazı ölçümler son düzeltmelerden öncedir. API eşdeğeri maliyet 5,42 USD → 2,88 USD; süre 878 → 429 saniye. Son doğrulama: 674 otomatik test ve 23/23 CI işi (7d32c00). 25 canlı test farklı kod revizyonlarında geçti.
+
+| Platform | CI | Canlı Claude Code |
+|---|---|---|
+| macOS Apple Silicon | Geçti | Doğrulandı |
+| macOS Intel | Geçti | Doğrulanmadı |
+| Windows / Linux | Geçti | Doğrulanmadı |
+| macOS Desktop | — | Kısmen doğrulandı; düzeltmeler yeniden denenmedi |
+
+[Platform ayrıntıları](docs/PLATFORMS.md) · [Güvenlik sınırları](SECURITY.md)
 
 ## Neyi kod zorlar, neyi istem yönlendirir
 
