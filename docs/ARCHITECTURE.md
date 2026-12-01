@@ -716,6 +716,22 @@ guarded tool call.
 The orchestrator guard fails closed on unparseable input. The writer guards
 fail open on internal errors but still apply the state-file, `.claude/`,
 `.git/` and outside-project rules when the task store is unreadable.
+
+The v0.4.0-rc.2 extension compatibility update adds a main-session `guard-write session`
+route, keeping the original task-agent route intact. Main custom project notes
+do not receive agent task scopes; protected namespaces and transcript-bound
+Claude memory exceptions are checked separately. Subagent metadata forces the
+inherited hook back through the task-agent path. Session notes neither claim a
+task nor count as an observed agent guard.
+
+`extensions.py` provides an ephemeral, bounded metadata catalogue. It reads
+project/user skills, legacy commands and installed/enabled plugin records;
+neither skill bodies nor MCP secrets enter the catalogue. Fable can query a
+small topic list and place an exact ID in a task packet's description. Writing
+specialists have Skill plus `guard-skill`, which checks current metadata and
+active task identity before invocation. Skill tools, forked contexts and MCP
+access do not expand reviewer/Fable permissions or replace existing gates.
+See [supported layouts and limits](EXTENSIONS.md).
 `agentnexus agents-json` emits the same definitions (tools, effort, hooks) for
 `claude --agents`.
 

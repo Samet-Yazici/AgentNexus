@@ -87,10 +87,10 @@ def main():
             env["PATH"] = str(python.parent) + os.pathsep + env.get("PATH", "")
             env["VIRTUAL_ENV"] = str(env_dir)
 
-            def run(label, command, *, expected=0, cwd=project):
+            def run(label, command, *, expected=0, cwd=project, input=None):
                 nonlocal current_step
                 current_step = label
-                result = subprocess.run([str(a) for a in command], cwd=cwd, env=env, capture_output=True,
+                result = subprocess.run([str(a) for a in command], cwd=cwd, env=env, input=input, capture_output=True,
                                         text=True, encoding="utf-8", errors="replace", timeout=120)
                 require(result.returncode == expected,
                         f"{label} (kod {result.returncode}): {(result.stderr or result.stdout)[-1800:]}")
@@ -101,6 +101,10 @@ def main():
             def cli(label, *args, expected=0):
                 return run(label, [python, "-I", "-B", "-X", "utf8", "-m", "agentnexus", *args,
                                    "--project-dir", project], expected=expected)
+
+            def hook(label, command, payload, *, expected=0):
+                return run(label, [python, "-I", "-B", "-X", "utf8", "-m", "agentnexus", "hook", *command],
+                           input=json.dumps(payload), expected=expected)
 
             run("Çevrimdışı wheel kurulumu", [python, "-I", "-B", "-X", "utf8", "-m", "pip", "install",
                                                "--no-index", "--no-deps", "--no-cache-dir", wheel])
@@ -121,7 +125,20 @@ def main():
             user_file = claude_dir / "agents/kendi-ajanim.md"
             user_file.write_text("pilot user fixture\n", encoding="utf-8")
             settings = claude_dir / "settings.json"
-            settings.write_text('{"pilot_fixture":true}\n', encoding="utf-8")
+            settings_text = json.dumps({"pilot_fixture": True, "enabledPlugins": {"pilot@fixture": True}}) + "\n"
+            settings.write_text(settings_text, encoding="utf-8")
+            custom_skill = claude_dir / "skills/checkpoint/SKILL.md"
+            custom_skill.parent.mkdir(parents=True)
+            custom_text = "---\nname: checkpoint\ndescription: Save a checkpoint\ndisable-model-invocation: true\n---\nPRIVATE PILOT BODY\n"
+            custom_skill.write_text(custom_text, encoding="utf-8")
+            plugin = claude_dir / "plugins/cache/fixture/pilot/1.0"
+            (plugin / ".claude-plugin").mkdir(parents=True)
+            (plugin / ".claude-plugin/plugin.json").write_text('{"name":"pilot"}\n', encoding="utf-8")
+            (plugin / "skills/design-3d").mkdir(parents=True)
+            (plugin / "skills/design-3d/SKILL.md").write_text(
+                "---\nname: design-3d\ndescription: Create a 3D design\n---\nPRIVATE PILOT BODY\n", encoding="utf-8")
+            (claude_dir / "plugins/installed_plugins.json").write_text(json.dumps({"version": 2, "plugins": {
+                "pilot@fixture": [{"scope": "user", "installPath": str(plugin), "version": "1.0"}]}}), encoding="utf-8")
             cli("Sahte kullanıcıya kurulum", "install", "--scope", "user", "--profile", "economy")
             cli("Dosya güncelleme ve kurtarma kopyası", "install", "--scope", "user", "--profile", "balanced")
             require(any((home / ".agentnexus/install-recovery").rglob("*.md")), "Kurtarma kopyası yok")
@@ -129,11 +146,42 @@ def main():
             cli("Çevrimdışı ortam denetimi", "doctor", "--scope", "user", "--no-detect")
             agents = json.loads(cli("Dokuz ajan ve Fable", "agents-json"))
             require(len(agents) == 9 and agents["nexus-orchestrator"]["model"] == "fable", "Ajan profili değişmiş")
+            require("Skill" in agents["nexus-developer"]["tools"] and "Skill" not in agents["nexus-orchestrator"]["tools"],
+                    "Beceri araç sınırı değişmiş")
+            require("guard-skill" in (claude_dir / "agents/nexus-developer.md").read_text(encoding="utf-8"),
+                    "Ajan beceri kontrolü eksik")
+            require("guard-write session" in (claude_dir / "skills/nexus/SKILL.md").read_text(encoding="utf-8"),
+                    "Ana oturum yazma kontrolü eksik")
+            listing = cli("Özel checkpoint becerisi kataloğu", "extensions", "list", "--query", "checkpoint", "--json")
+            require("PRIVATE PILOT BODY" not in listing, "Beceri gövdesi kataloğa sızdı")
+            require(any(i["id"] == "checkpoint" and not i["model_invocable"] for i in json.loads(listing)["items"]),
+                    "Kullanıcıya özel checkpoint bulunamadı")
+            listing = json.loads(cli("Etkin plugin becerisi", "extensions", "list", "--query", "pilot:design-3d", "--json"))
+            require(any(i["id"] == "pilot:design-3d" for i in listing["items"]), "Etkin plugin bulunamadı")
+            payload = {"cwd": str(project), "session_id": "pilot-offline", "tool_name": "Write",
+                       "tool_input": {"file_path": str(project / ".claude/checkpoints/session.md")}}
+            hook("Ana oturum özel checkpoint", ["guard-write", "session"], payload)
+            payload["tool_input"]["file_path"] = str(project / ".agentnexus/tasks.json")
+            hook("Yönetilen hafıza koruması", ["guard-write", "session"], payload, expected=2)
+            bucket = claude_dir / "projects/pilot"
+            payload["transcript_path"] = str(bucket / "pilot-offline.jsonl")
+            payload["tool_input"]["file_path"] = str(bucket / "memory/MEMORY.md")
+            hook("Transcript bağlı otomatik hafıza", ["guard-write", "session"], payload)
+            payload["tool_input"]["file_path"] = str(claude_dir / "projects/other/memory/MEMORY.md")
+            hook("Başka proje hafızası koruması", ["guard-write", "session"], payload, expected=2)
             cli("Model adlarının yerel kontrolü", "models", "check", "--json")
             cli("Görev oluşturma", "task", "add", "pilot feature", "--agent", "developer", "--files", "feature.txt")
             cli("Ayrı görev çalışma alanı", "task", "begin", "T-0001")
             worktree = project / ".agentnexus/worktrees/T-0001"
             require(worktree.is_dir(), "Ayrı Git çalışma alanı oluşmadı")
+            actor = {"cwd": str(worktree), "session_id": "pilot-offline", "agent_id": "pilot-developer",
+                     "agent_type": "nexus-developer", "tool_name": "Write",
+                     "tool_input": {"file_path": str(worktree / "checkpoints/session.md")}}
+            hook("Alt ajan kapsamı koruması", ["guard-write", "session"], actor, expected=2)
+            actor.update(tool_name="Skill", tool_input={"skill": "pilot:design-3d"})
+            hook("Göreve bağlı plugin becerisi", ["guard-skill"], actor)
+            actor["tool_input"] = {"skill": "checkpoint"}
+            hook("Kullanıcıya özel beceri koruması", ["guard-skill"], actor, expected=2)
             (worktree / "feature.txt").write_text("pilot\n", encoding="utf-8")
             cli("Gerçek yerel test ve görev bitirme", "task", "finish", "T-0001")
             task = json.loads(cli("Tamamlanan görev kanıtı", "task", "show", "T-0001", "--json"))
@@ -145,7 +193,8 @@ def main():
             cli("Öğrenme günlüğü denetimi", "learn", "doctor", "--json")
             cli("Sahte kullanıcıdan kaldırma", "uninstall", "--scope", "user")
             require(user_file.read_text() == "pilot user fixture\n", "Kullanıcı dosyası değişti")
-            require(settings.read_text() == '{"pilot_fixture":true}\n', "Claude ayarı değişti")
+            require(settings.read_text(encoding="utf-8") == settings_text, "Claude ayarı değişti")
+            require(custom_skill.read_text(encoding="utf-8") == custom_text, "Özel checkpoint becerisi değişti")
             require(not (claude_dir / "agents/nexus-developer.md").exists(), "Kaldırma eksik")
             report["checks"].append("Sahte kullanıcı dosyaları ve ayarları korundu")
         report["ok"] = True

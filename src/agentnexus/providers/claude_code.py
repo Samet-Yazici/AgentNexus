@@ -35,6 +35,16 @@ class AgentSpec:
 
 _READ = ("Read", "Grep", "Glob")
 
+_EXTENSION_RULES = (
+    "\n\n## Optional user skills\n\n"
+    "Use a configured inline Skill when it fits this task; prefer the exact extension ID in your packet. "
+    "Discover metadata with `agentnexus extensions list --query <topic> --limit 5 --json` if Bash is available; "
+    "otherwise ask the orchestrator. The Skill guard rechecks availability and task identity. "
+    "Return user-only, hooked, forked or unavailable skills and MCP-only tools to the main session. "
+    "Keep the same workspace, file scope, tests and reviews; never install, enable, change providers, "
+    "start a second orchestrator or bypass a denied call. Ask before paid or external side effects.\n"
+)
+
 AGENTS: tuple[AgentSpec, ...] = (
     AgentSpec(
         ORCHESTRATOR,
@@ -55,22 +65,22 @@ AGENTS: tuple[AgentSpec, ...] = (
         "AgentNexus software architect. Use for system design, module boundaries, "
         "technology trade-offs and turning goals into an ordered implementation plan. "
         "Records architecture and decisions in .agentnexus/memory.",
-        _READ + ("Write", "Edit"),
-        ("write", "read"),
+        _READ + ("Write", "Edit", "Skill"),
+        ("write", "read", "skill"),
     ),
     AgentSpec(
         "developer",
         "AgentNexus implementation engineer. Use to implement a planned task with small, "
         "tested changes that follow the project's existing conventions.",
-        _READ + ("Write", "Edit", "Bash"),
-        ("bash:writer", "write", "read"),
+        _READ + ("Write", "Edit", "Bash", "Skill"),
+        ("bash:writer", "write", "read", "skill"),
     ),
     AgentSpec(
         "debugger",
         "AgentNexus debugger. Use when a test fails, an error appears or behaviour diverges "
         "from expectations; reproduces, isolates the root cause, then applies a minimal fix.",
-        _READ + ("Write", "Edit", "Bash"),
-        ("bash:writer", "write", "read"),
+        _READ + ("Write", "Edit", "Bash", "Skill"),
+        ("bash:writer", "write", "read", "skill"),
     ),
     AgentSpec(
         "reviewer",
@@ -100,15 +110,15 @@ AGENTS: tuple[AgentSpec, ...] = (
         "database",
         "AgentNexus database specialist. Use for schema design, migrations, query performance "
         "and data integrity questions.",
-        _READ + ("Write", "Edit", "Bash"),
-        ("bash:writer", "write", "read"),
+        _READ + ("Write", "Edit", "Bash", "Skill"),
+        ("bash:writer", "write", "read", "skill"),
     ),
     AgentSpec(
         "documentation",
         "AgentNexus technical writer. Use to write or update READMEs, guides, docstrings and "
         "changelogs so they match the actual code.",
-        _READ + ("Write", "Edit"),
-        ("write", "read"),
+        _READ + ("Write", "Edit", "Skill"),
+        ("write", "read", "skill"),
         "low",
     ),
 )
@@ -153,7 +163,8 @@ STOP_FAILURE_CATEGORIES = ("rate_limit", "model_not_found", "server_error", "bil
                            "authentication_failed")
 
 # Ana oturum becerileri için dar koruyucu: durum dosyalarına doğrudan yazmayı, kullanıcı
-# onayı komutlarını ve kimlik değişkeni taklidini engeller; kapsam denetimini uygular.
+# onayı komutlarını ve kimlik değişkeni taklidini engeller. Ana oturumun kendi
+# becerilerine ajan görev kapsamı uygulanmaz; alt ajanlar sıkı denetimde kalır.
 # 2.1.332'de canlı doğrulandı: beceri ön bilgisindeki PreToolUse hook'u ana oturumda
 # çalışır ve çağrıyı engelleyebilir (proje kapsamı beceride ve `-p` kipinde de).
 _SESSION_GUARDS = (
@@ -166,7 +177,7 @@ _SESSION_GUARDS = (
     '    - matcher: "Write|Edit|MultiEdit|NotebookEdit"\n'
     "      hooks:\n"
     "        - type: command\n"
-    '          command: "agentnexus hook guard-write"\n'
+    '          command: "agentnexus hook guard-write session"\n'
     "          timeout: 15\n"
 )
 
@@ -248,6 +259,9 @@ def guard_hooks(spec: AgentSpec) -> list[dict]:
         elif guard == "read":
             out.append({"matcher": _READ_MATCHER, "hooks": [{
                 "type": "command", "command": "agentnexus hook guard-read", "timeout": 15}]})
+        elif guard == "skill":
+            out.append({"matcher": "Skill", "hooks": [{
+                "type": "command", "command": "agentnexus hook guard-skill", "timeout": 15}]})
     return out
 
 
@@ -339,6 +353,8 @@ class ClaudeCodeAdapter(ProviderAdapter):
                 + "---\n\n"
             )
             body = _template("agents", f"{spec.role}.md")
+            if "Skill" in spec.tools:
+                body += _EXTENSION_RULES
             if spec.role == ORCHESTRATOR:
                 title, _, rest = body.partition("\n\n")
                 body = title + "\n\n" + _ORCHESTRATOR_MODES[orchestrator_mode(model)] + rest

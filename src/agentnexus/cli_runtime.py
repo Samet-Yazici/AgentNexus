@@ -45,6 +45,13 @@ MEMORY_LOCK_RELPATH = ".agentnexus/memory.lock"
 
 
 def add_runtime_parsers(sub: argparse._SubParsersAction) -> None:
+    p = sub.add_parser("extensions", help="read-only catalogue of configured Claude Code skills and plugins")
+    ext = p.add_subparsers(dest="extensions_command", required=True)
+    p = ext.add_parser("list", help="list small metadata summaries; never install or invoke anything")
+    p.add_argument("--project-dir", type=Path, default=None)
+    p.add_argument("--query", default="")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("detect", help="classify the current directory (empty/new/existing/initialized); read-only")
     p.add_argument("--project-dir", type=Path, default=Path.cwd())
     p.add_argument("--json", action="store_true")
@@ -96,7 +103,9 @@ def add_runtime_parsers(sub: argparse._SubParsersAction) -> None:
     hsub.add_parser("subagent-stop", help="SubagentStop handler for user-configured hooks; always exits 0")
     p = hsub.add_parser("guard-bash", help="PreToolUse(Bash) guard; exits 2 to block the command")
     p.add_argument("role", choices=("orchestrator", "writer", "session"))
-    hsub.add_parser("guard-write", help="PreToolUse(Write|Edit) guard; exits 2 to block the write")
+    p = hsub.add_parser("guard-write", help="PreToolUse(Write|Edit) guard; exits 2 to block the write")
+    p.add_argument("role", nargs="?", choices=("writer", "session"), default="writer")
+    hsub.add_parser("guard-skill", help="PreToolUse(Skill): check current extension metadata and task identity")
     hsub.add_parser("guard-read", help="PreToolUse(Read|Grep|Glob): point a writer agent's reads at its task "
                                        "workspace; never blocks")
     p = hsub.add_parser("stop-failure", help="StopFailure handler: record an API failure category; always exits 0")
@@ -104,6 +113,29 @@ def add_runtime_parsers(sub: argparse._SubParsersAction) -> None:
 
 
 # --- detect -----------------------------------------------------------------
+
+def cmd_extensions(args: argparse.Namespace) -> int:
+    from agentnexus.cli_tasks import resolve_project_dir
+    from agentnexus.extensions import inventory
+    try:
+        data = inventory(resolve_project_dir(args.project_dir), claude_home(), query=args.query, limit=args.limit)
+    except ValueError as exc:
+        print(f"agentnexus: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if args.json:
+        print(json.dumps(data, ensure_ascii=True, indent=2))
+    else:
+        for item in data["items"]:
+            flags = "user-only" if not item["model_invocable"] else item["context"]
+            print(f"{item['id']}  [{item['source']}/{item['kind']}; {flags}]  {item['description']}")
+        if not data["items"]:
+            print("No matching configured extensions found.")
+        if data["truncated"]:
+            print("Catalogue truncated; narrow --query.")
+        for warning in data["warnings"]:
+            print(f"warning: {warning}")
+        print("Metadata only; Claude Code verifies availability and permissions at invocation.")
+    return EXIT_OK
 
 def cmd_detect(args: argparse.Namespace) -> int:
     info = detect(args.project_dir)

@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/agentnexus-banner.svg" alt="AgentNexus" width="960"></p>
 
-<p align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.4.0--rc.1-6366f1"> <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"> <img alt="License" src="https://img.shields.io/badge/license-MIT-green"> <img alt="Agents" src="https://img.shields.io/badge/agents-9-4338ca"> <img alt="Tests" src="https://img.shields.io/badge/validated%20tests-997-green"></p>
+<p align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.4.0--rc.2-6366f1"> <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"> <img alt="License" src="https://img.shields.io/badge/license-MIT-green"> <img alt="Agents" src="https://img.shields.io/badge/agents-9-4338ca"> <img alt="Tests" src="https://img.shields.io/badge/validated%20tests-1070-green"></p>
 
 # AgentNexus
 
@@ -11,12 +11,19 @@ Bir **uzman ajan** ekibi, bir dizi **iş akışı skill'i**, **proje başına
 bellek** ve bir isteği planlanmış, yalıtılmış, test edilmiş ve bütünleştirilmiş
 işe dönüştüren **deterministik bir görev çalışma zamanı** kurar.
 
-> **Durum: v0.4.0-rc.1 - ön sürüm.** Claude Code tek sağlayıcıdır.
+> **Durum: v0.4.0-rc.2 - ön sürüm.** Claude Code tek sağlayıcıdır.
 > Wheel veya Windows pilot ZIP dosyasını
-> [GitHub sürümünden](https://github.com/Samet-Yazici/AgentNexus/releases/tag/v0.4.0-rc.1)
+> [GitHub sürümünden](https://github.com/Samet-Yazici/AgentNexus/releases/tag/v0.4.0-rc.2)
 > indirin ya da sürümün depo kopyasından kurun. PyPI'da değildir. Önceki Claude
 > Code referansı 2.1.332'dir; bu sürümde yeni canlı model doğrulaması yoktur.
 > Çalıştırılmış platform kontrolleri: [docs/PLATFORMS.md](docs/PLATFORMS.md).
+
+**rc.2 yenilikleri:** özel hafıza/checkpoint becerileri için ana oturum
+kontrolü ayrıldı. `agentnexus extensions list --query design --limit 5 --json`
+Claude Code becerilerini ve etkin plugin metadata'sını küçük bir katalogda
+gösterir. Yazan uzmanlar uygun inline becerileri görev/kimlik kontrolüyle
+çağırabilir; Fable ve inceleyicilerin araç sınırları korunur. MCP kaydı bağlantı
+doğrulaması değildir. Ayrıntılar: [beceri uyumluluğu](docs/EXTENSIONS.md).
 
 Bu sürümün gizlilik ve kanıt düzeltmeleri uzun öğrenme metnini saklamadan
 reddeder, başarısız test kimliklerini maskeler ve eksik veya bayat içerik
@@ -84,7 +91,7 @@ flowchart TD
 
 ![Performans karşılaştırması](docs/assets/agentnexus-benchmarks.svg)
 
-Sekiz senaryo, her biri tek koşu; bazı ölçümler son düzeltmelerden öncedir. API eşdeğeri maliyet 5,42 USD → 2,88 USD; süre 878 → 429 saniye. Geçmiş v0.3.0 tabanı: 674 otomatik test ve 23/23 CI işi (7d32c00). Güncel sürüm macOS üzerinde 997 deterministik testi geçti; güncel CI sonuçları platform belgesindedir. Geçmişteki 25 canlı test farklı kod revizyonlarında geçti.
+Sekiz senaryo, her biri tek koşu; bazı ölçümler son düzeltmelerden öncedir. API eşdeğeri maliyet 5,42 USD → 2,88 USD; süre 878 → 429 saniye. Geçmiş v0.3.0 tabanı: 674 otomatik test ve 23/23 CI işi (7d32c00). Güncel sürüm macOS üzerinde 1070 deterministik testi geçti; güncel CI sonuçları platform belgesindedir. Geçmişteki 25 canlı test farklı kod revizyonlarında geçti.
 
 | Platform | Geçmiş v0.3.0 CI | Geçmiş canlı Claude Code |
 |---|---|---|

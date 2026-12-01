@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/agentnexus-banner.svg" alt="AgentNexus" width="960"></p>
 
-<p align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.4.0--rc.1-6366f1"> <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"> <img alt="License" src="https://img.shields.io/badge/license-MIT-green"> <img alt="Agents" src="https://img.shields.io/badge/agents-9-4338ca"> <img alt="Tests" src="https://img.shields.io/badge/validated%20tests-997-green"></p>
+<p align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.4.0--rc.2-6366f1"> <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"> <img alt="License" src="https://img.shields.io/badge/license-MIT-green"> <img alt="Agents" src="https://img.shields.io/badge/agents-9-4338ca"> <img alt="Tests" src="https://img.shields.io/badge/validated%20tests-1070-green"></p>
 
 # AgentNexus
 
@@ -11,12 +11,19 @@ It installs a team of **specialist agents**, a set of **workflow skills**, a
 **per-project memory**, and a **deterministic task runtime** that turns a
 request into planned, isolated, tested and integrated work.
 
-> **Status: v0.4.0-rc.1 — pre-release.** Claude Code is the only provider.
+> **Status: v0.4.0-rc.2 — pre-release.** Claude Code is the only provider.
 > Download the wheel or Windows pilot ZIP from the
-> [GitHub release](https://github.com/Samet-Yazici/AgentNexus/releases/tag/v0.4.0-rc.1),
+> [GitHub release](https://github.com/Samet-Yazici/AgentNexus/releases/tag/v0.4.0-rc.2),
 > or install from its checkout. Not on PyPI. Historical Claude Code reference:
 > 2.1.332; this release has no new live-model verification. See
 > [docs/PLATFORMS.md](docs/PLATFORMS.md) for executed platform checks.
+
+**New in rc.2:** custom memory/checkpoint skills have separate
+main-session handling. `agentnexus extensions list --query design --limit 5 --json`
+discovers configured Claude Code skills and enabled plugins as small metadata.
+Writing specialists can invoke suitable inline skills under a task/identity
+guard; Fable and reviewers keep their existing tool restrictions. MCP entries
+show configuration, not verified connectivity. See [extension compatibility](docs/EXTENSIONS.md).
 
 Privacy and evidence fixes reject oversized learning text, redact
 failing test IDs and block missing or stale content evidence. See the
@@ -84,7 +91,7 @@ flowchart TD
 
 ![Benchmark comparison](docs/assets/agentnexus-benchmarks.svg)
 
-Eight scenarios, one run each; some measurements predate the final fixes. API-equivalent cost: USD 5.42 → 2.88; duration: 878 → 429 seconds. Historical v0.3.0 baseline: 674 automated tests and 23/23 CI jobs (7d32c00). The current release passed 997 deterministic tests locally on macOS; current CI results are recorded in the platform document. The historical 25 live tests passed across different code revisions.
+Eight scenarios, one run each; some measurements predate the final fixes. API-equivalent cost: USD 5.42 → 2.88; duration: 878 → 429 seconds. Historical v0.3.0 baseline: 674 automated tests and 23/23 CI jobs (7d32c00). The current release passed 1070 deterministic tests locally on macOS; current CI results are recorded in the platform document. The historical 25 live tests passed across different code revisions.
 
 | Platform | Historical v0.3.0 CI | Historical live Claude Code |
 |---|---|---|

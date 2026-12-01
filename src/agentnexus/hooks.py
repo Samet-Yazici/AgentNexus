@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 EXIT_OK = 0
-HOOK_COMMANDS = ("post-agent", "subagent-stop", "guard-bash", "guard-write", "guard-read", "stop-failure")
+HOOK_COMMANDS = ("post-agent", "subagent-stop", "guard-bash", "guard-write", "guard-read", "guard-skill", "stop-failure")
 GUARD_ROLES = ("orchestrator", "writer", "session")
 
 
@@ -22,7 +22,7 @@ class _Lazy:
     """İlk kullanımda içe aktarılan adlar (hook süreci yalnız kullandığını yükler)."""
 
     def __getattr__(self, name: str):
-        if name in ("Denied", "check_bash", "check_write"):
+        if name in ("Denied", "check_bash", "check_write", "check_session_write"):
             from agentnexus import guards
             value = getattr(guards, name)
         elif name in ("TaskStore", "TaskError"):
@@ -60,6 +60,13 @@ def run(argv: list[str]) -> int:
             print("agentnexus hook guard-bash: expected a role: " + ", ".join(GUARD_ROLES), file=sys.stderr)
             return 2
         return _hook_guard_bash(argv[1])
+    if cmd == "guard-write":
+        if len(argv) > 2 or (len(argv) == 2 and argv[1] not in ("writer", "session")):
+            print("agentnexus hook guard-write: expected writer or session", file=sys.stderr)
+            return EXIT_BLOCK
+        return _hook_guard_write(argv[1] if len(argv) == 2 else "writer")
+    if cmd == "guard-skill" and len(argv) != 1:
+        return EXIT_BLOCK
     if cmd == "stop-failure" and len(argv) != 2:
         print("agentnexus hook stop-failure: expected a category", file=sys.stderr)
         return 2
@@ -86,10 +93,14 @@ def cmd_hook(args) -> int:
     cmd = args.hook_command
     if cmd == "guard-bash":
         return _hook_guard_bash(args.role)
+    if cmd == "guard-write":
+        return _hook_guard_write(getattr(args, "role", "writer"))
     return _dispatch(cmd, getattr(args, "category", None))
 
 
 def _dispatch(cmd: str, category: str | None) -> int:
+    if cmd == "guard-skill":
+        return _hook_guard_skill()
     if cmd == "guard-write":
         return _hook_guard_write()
     if cmd == "guard-read":
@@ -405,7 +416,7 @@ def _hook_guard_bash(role: str) -> int:
     return EXIT_OK
 
 
-def _hook_guard_write() -> int:
+def _hook_guard_write(mode: str = "writer") -> int:
     try:
         data = _read_hook_input()
         tool_input = data.get("tool_input") or {}
@@ -418,6 +429,13 @@ def _hook_guard_write() -> int:
         raw_target = Path(file_path)
         target = raw_target if raw_target.is_absolute() else Path(cwd) / raw_target
         root = _L.find_project_root(Path(cwd)) or _L.find_project_root(target.parent)
+        # Oturum becerisinin hook'u alt ajanlarda da çalışabilir. Ajan metadata'sı
+        # varsa, boş/bozuk olsa bile ana oturum iznine düşürme.
+        if mode == "session" and all(data.get(key) is None for key in ("agent_id", "agent_type")):
+            mark_guard(root, data.get("session_id"), "write-session")
+            _L.check_session_write(file_path, Path(cwd), root, claude_home(),
+                                   data.get("transcript_path"), data.get("session_id"))
+            return EXIT_OK
         scopes: list[str] | None = None
         workspace_root: Path | None = None
         redirect: str | None = None
@@ -472,7 +490,37 @@ def _hook_guard_write() -> int:
         return EXIT_BLOCK
     except Exception as exc:  # noqa: BLE001
         print(f"agentnexus hook: {exc}", file=sys.stderr)
+        if mode == "session":
+            return EXIT_BLOCK
     return EXIT_OK
+
+
+def _hook_guard_skill() -> int:
+    """Yeni Skill aracı yalnız mevcut göreve ve güncel, doğrudan beceriye erişir."""
+    try:
+        data = _read_hook_input()
+        name = (data.get("tool_input") or {}).get("skill")
+        cwd = data.get("cwd")
+        if not isinstance(name, str) or not isinstance(cwd, str) \
+                or not isinstance(data.get("agent_id"), str) or not data["agent_id"]:
+            raise _L.Denied("a skill invocation needs the current task agent identity")
+        root = _L.find_project_root(Path(cwd))
+        if root is None:
+            raise _L.Denied("a skill invocation needs an initialized task project")
+        from agentnexus.extensions import inventory, MAX_ITEMS
+        listing = inventory(root, claude_home(), query=name, limit=MAX_ITEMS)
+        item = next((i for i in listing["items"] if i["id"] == name and i["kind"] == "skill"), None)
+        if item is None or not item["model_invocable"] or item["has_hooks"] or item["context"] != "inline":
+            raise _L.Denied("extension unavailable, user-only, hooked or forked; return it to the main session")
+        task = _agent_task(root, data)
+        if task is None:
+            raise _L.Denied("a skill invocation needs this agent's active task")
+        # Beceri çağrısı tek başına yazma/Bash koruması çalıştı kanıtı değildir.
+        mark_guard(root, data.get("session_id"), "skill")
+        return EXIT_OK
+    except Exception as exc:
+        print(f"AgentNexus guard (skill): {exc}", file=sys.stderr)
+        return EXIT_BLOCK
 
 
 def _hook_guard_read() -> int:

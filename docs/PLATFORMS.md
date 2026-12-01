@@ -4,18 +4,24 @@
 suite actually executed there. Everything else is *designed for* (code reviewed
 for that platform, CI job defined) or *not verified*.
 
-## Current release: v0.4.0-rc.1
+## Current release: v0.4.0-rc.2
 
-The release includes the 997-test deterministic suite and an offline pilot
-check with 22 steps. `scripts/build_windows_pilot.py` builds the Windows ZIP
-from a wheel; `WINDOWS-KONTROL.cmd` runs the check on the recipient's machine.
-The check isolates HOME, USERPROFILE, state, Git configuration and Python
-installation. It never calls Claude or changes real Claude settings.
+Local acceptance on macOS ARM64 / Python 3.13.9: 1070 deterministic tests passed;
+27 live tests skipped. The Windows pilot now has 31 offline checks, including
+custom checkpoint preservation, transcript-bound memory, isolation and guarded
+plugin-skill invocation. `scripts/build_windows_pilot.py` builds the ZIP from
+a wheel. The check isolates HOME, USERPROFILE, state, Git configuration and
+Python installation; it never calls Claude or changes real Claude settings.
 
-The release CI also runs the packaged pilot on Python 3.12 across its platform
-matrix. A configured job is not evidence that it passed; the exact run and
-results must be checked before a platform is called verified. No new live
-Claude agent verification is included. See [release scope](RELEASE_0.4.0rc1.md).
+Release CI runs the full suite across 23 jobs and the packaged pilot on Python
+3.12 across its platform matrix. Consult the exact source revision, job results
+and artifact hashes in the release's `VERIFICATION.json` before calling a
+platform verified. A configured or pending job is not evidence of success.
+No new live Claude agent verification is included. See
+[release scope](RELEASE_0.4.0rc2.md).
+
+The prior rc.1 release contained 997 deterministic tests and a 22-step pilot.
+Historical platform evidence below does not substitute for the rc.2 CI run.
 
 ## Historical verification matrix (v0.3.0)
 

@@ -93,7 +93,31 @@ in their task workspace and then follow your normal permission settings.
 (`agentnexus approval set-passphrase`), and even then it is only as strong as
 the protection of your home directory.
 
-## Learned rules (unreleased learning engine)
+## User skills and plugins (v0.4.0-rc.2 compatibility update)
+
+Main-session skills use a separate `guard-write session`. User project files
+do not inherit a task-agent scope; managed Nexus state, git/configuration and
+other initialized projects remain protected. Claude memory exceptions are
+limited to project data directories and the current main transcript's bucket,
+with session binding and link/reparse checks. Agent metadata always returns an
+inherited session hook to strict task handling. Legacy `guard-write` stays strict.
+
+`extensions list` is bounded, read-only advisory metadata. It never installs,
+enables, invokes, downloads or persists an extension. Skill bodies and MCP
+commands/env values are not included in the catalogue. Runtime availability
+and permissions still belong to Claude Code; cached registry formats are not
+a stable public API or an authorization source.
+
+Only writing specialists gain Skill, guarded by current task identity and a
+fresh metadata check. User-only, hooked, forked, missing or unsupported skills
+fail closed for those agents. Fable and read-only specialists gain no Skill or
+blanket MCP access. Existing scope, ownership, verification and approval gates
+remain in force. Installed third-party code still runs with the user's OS
+privileges; metadata checks do not make a malicious extension safe. Paid or
+external side effects require user authorization. No live invocation is claimed.
+See [compatibility details](docs/EXTENSIONS.md).
+
+## Learned rules
 
 - Learned rules are **advice in a task packet**. No gate, approval or guard
   reads them.

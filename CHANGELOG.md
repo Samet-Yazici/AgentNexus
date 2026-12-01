@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0rc2 — 2026-12-01 — User skill/plugin compatibility
+
+- Separate main-session Write/Edit handling from task-agent scopes. Custom
+  project notes/checkpoints and transcript-bound Claude auto memory coexist
+  with Nexus. Managed state, git/configuration and other projects stay protected;
+  inherited subagent hooks retain task scope and claim checks.
+- Add a bounded, read-only `extensions list` catalogue for local/user skills,
+  legacy commands and installed, explicitly enabled plugin metadata. No eager skill-body
+  loading, persistent index, installer, network or model call in the catalogue.
+- Writing specialists gain Skill with a fail-closed invocation guard: current
+  actor/task, current metadata, inline/model-invocable skill, no new skill hooks.
+  Fable and read-only reviewers keep their tool boundaries. Forked/user-only
+  skills and MCP-only capabilities require main-session handling.
+- Runtime prompts reuse selected capability IDs without copying every plugin
+  body or starting another orchestrator. Paid/external side effects still need
+  user authorization. Existing installs need regenerated managed assets from
+  the updated runtime (`agentnexus install --scope user`).
+- Updated Windows pilot: 31 offline checks include custom checkpoint preservation,
+  transcript-bound memory, project/state isolation, enabled plugin discovery and
+  task-bound Skill invocation. Live Claude/model calls remain disabled.
+- Local acceptance: 1070 deterministic tests passed; 27 live tests skipped.
+
 ## 0.4.0rc1 — 2026-12-01 — Project-based learning and audit fixes
 
 GitHub pre-release `v0.4.0-rc.1`; not on PyPI. Includes the learning engine and
