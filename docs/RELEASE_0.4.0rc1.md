@@ -2,7 +2,7 @@
 
 Tarih: 1 Aralık 2026. Bu sürüm, proje bazlı öğrenme motorunu ve devir teslim
 denetiminin ardından onaylanan beş düzeltme grubunu birlikte sürümler.
-GitHub ön sürümüdür; depo görünürlüğü değişmez. PyPI yayını yapılmaz.
+GitHub ön sürümüdür; depo herkese açıktır. PyPI yayını yapılmaz.
 
 ## Değişiklikler
 

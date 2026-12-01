@@ -4,7 +4,8 @@ Tarih: 1 Aralık 2026
 
 Bu paket GitHub v0.4.0-rc.1 ön sürümüne aittir. Kararlı sürüm değildir.
 Kaynak kimliği: {source_revision}
-AgentNexus yalnız Claude Code içindir. Depo erişim izinleri değişmez.
+AgentNexus yalnız Claude Code içindir. Kaynak ve sürüm dosyaları GitHub
+üzerinden herkese açıktır.
 
 DOĞRULAMA DURUMU
 Kaynak kod: macOS / Python 3.13.9 üzerinde 990 başarılı test, 27 atlanan
