@@ -15,6 +15,17 @@ Details: [docs/LEARNING.md](docs/LEARNING.md).
 - Live Claude agent behaviour on Windows/Linux remains unverified. See
   [platform evidence](docs/PLATFORMS.md) for executed checks.
 
+### Fixed — release platform checks
+
+- The oversized private-key regression generates its full payload in a child
+  script, preserving the secrecy assertions without exceeding Windows'
+  environment-variable limit.
+- Consecutive identical complete output lines are processed as a group after
+  secret context stabilizes. Tail, failure-ID limits and secret masking retain
+  their incremental behaviour; memory and timeout thresholds are unchanged.
+- Seven additional regression cases cover repeated-line work and equivalence
+  for pending credentials, blank lines, oversized lines, PEM and failure limits.
+
 ### Fixed — installation races and learning journal growth (2026-12-01)
 
 - Per-target install/uninstall locks include conservative case/Unicode aliases;

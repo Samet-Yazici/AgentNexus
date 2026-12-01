@@ -6,7 +6,7 @@ for that platform, CI job defined) or *not verified*.
 
 ## Current release: v0.4.0-rc.1
 
-The release includes the 990-test deterministic suite and an offline pilot
+The release includes the 997-test deterministic suite and an offline pilot
 check with 22 steps. `scripts/build_windows_pilot.py` builds the Windows ZIP
 from a wheel; `WINDOWS-KONTROL.cmd` runs the check on the recipient's machine.
 The check isolates HOME, USERPROFILE, state, Git configuration and Python

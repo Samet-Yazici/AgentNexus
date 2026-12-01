@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/agentnexus-banner.svg" alt="AgentNexus" width="960"></p>
 
-<p align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.4.0--rc.1-6366f1"> <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"> <img alt="License" src="https://img.shields.io/badge/license-MIT-green"> <img alt="Agents" src="https://img.shields.io/badge/agents-9-4338ca"> <img alt="Tests" src="https://img.shields.io/badge/validated%20tests-990-green"></p>
+<p align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.4.0--rc.1-6366f1"> <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"> <img alt="License" src="https://img.shields.io/badge/license-MIT-green"> <img alt="Agents" src="https://img.shields.io/badge/agents-9-4338ca"> <img alt="Tests" src="https://img.shields.io/badge/validated%20tests-997-green"></p>
 
 # AgentNexus
 
@@ -84,7 +84,7 @@ flowchart TD
 
 ![Benchmark comparison](docs/assets/agentnexus-benchmarks.svg)
 
-Eight scenarios, one run each; some measurements predate the final fixes. API-equivalent cost: USD 5.42 → 2.88; duration: 878 → 429 seconds. Historical v0.3.0 baseline: 674 automated tests and 23/23 CI jobs (7d32c00). The current release passed 990 deterministic tests locally on macOS; current CI results are recorded in the platform document. The historical 25 live tests passed across different code revisions.
+Eight scenarios, one run each; some measurements predate the final fixes. API-equivalent cost: USD 5.42 → 2.88; duration: 878 → 429 seconds. Historical v0.3.0 baseline: 674 automated tests and 23/23 CI jobs (7d32c00). The current release passed 997 deterministic tests locally on macOS; current CI results are recorded in the platform document. The historical 25 live tests passed across different code revisions.
 
 | Platform | Historical v0.3.0 CI | Historical live Claude Code |
 |---|---|---|

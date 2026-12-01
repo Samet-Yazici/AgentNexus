@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/agentnexus-banner.svg" alt="AgentNexus" width="960"></p>
 
-<p align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.4.0--rc.1-6366f1"> <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"> <img alt="License" src="https://img.shields.io/badge/license-MIT-green"> <img alt="Agents" src="https://img.shields.io/badge/agents-9-4338ca"> <img alt="Tests" src="https://img.shields.io/badge/validated%20tests-990-green"></p>
+<p align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.4.0--rc.1-6366f1"> <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"> <img alt="License" src="https://img.shields.io/badge/license-MIT-green"> <img alt="Agents" src="https://img.shields.io/badge/agents-9-4338ca"> <img alt="Tests" src="https://img.shields.io/badge/validated%20tests-997-green"></p>
 
 # AgentNexus
 
@@ -84,7 +84,7 @@ flowchart TD
 
 ![Performans karşılaştırması](docs/assets/agentnexus-benchmarks.svg)
 
-Sekiz senaryo, her biri tek koşu; bazı ölçümler son düzeltmelerden öncedir. API eşdeğeri maliyet 5,42 USD → 2,88 USD; süre 878 → 429 saniye. Geçmiş v0.3.0 tabanı: 674 otomatik test ve 23/23 CI işi (7d32c00). Güncel sürüm macOS üzerinde 990 deterministik testi geçti; güncel CI sonuçları platform belgesindedir. Geçmişteki 25 canlı test farklı kod revizyonlarında geçti.
+Sekiz senaryo, her biri tek koşu; bazı ölçümler son düzeltmelerden öncedir. API eşdeğeri maliyet 5,42 USD → 2,88 USD; süre 878 → 429 saniye. Geçmiş v0.3.0 tabanı: 674 otomatik test ve 23/23 CI işi (7d32c00). Güncel sürüm macOS üzerinde 997 deterministik testi geçti; güncel CI sonuçları platform belgesindedir. Geçmişteki 25 canlı test farklı kod revizyonlarında geçti.
 
 | Platform | Geçmiş v0.3.0 CI | Geçmiş canlı Claude Code |
 |---|---|---|

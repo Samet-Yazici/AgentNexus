@@ -217,13 +217,50 @@ def test_both_pipes_drain_without_deadlock_and_keep_failure_order(project):
     assert len(evidence["tail"]) <= verify.TAIL_CHARS
 
 
-def test_giant_key_line_does_not_leave_body_after_the_line_limit(project, monkeypatch):
-    monkeypatch.setenv("OUTPUT_FIXTURE", "x" * 32768 + "-----BEGIN PRIVATE KEY-----\n" +
-                       ("SENSITIVE_BODY\n" * 2000) + "-----END PRIVATE KEY-----\nFAILED tests/valid.py::one\n")
-    evidence = verify.run_verification([PY, "-c", "import os; os.write(1,os.environ['OUTPUT_FIXTURE'].encode())"],
-                                       project, 10)
+def test_giant_key_line_does_not_leave_body_after_the_line_limit(project):
+    # Aynı büyük veriyi çocuk süreçte üret; Windows ortam değişkeni sınırına takılmasın.
+    script = project / "output_fixture.py"
+    script.write_text("import os; os.write(1,b'x'*32768+"
+        "b'-----BEGIN PRIVATE KEY-----\\n'+b'SENSITIVE_BODY\\n'*2000+"
+        "b'-----END PRIVATE KEY-----\\nFAILED tests/valid.py::one\\n')", encoding="utf-8")
+    evidence = verify.run_verification([PY, str(script)], project, 10)
     assert "SENSITIVE_BODY" not in json.dumps(evidence)
     assert evidence["failing"] == ["tests/valid.py::one"]
+
+
+def test_repeated_lines_use_constant_redaction_work(monkeypatch):
+    capture = verify._OutputCapture()
+    original = capture._redact_line
+    calls = []
+    def counted(raw):
+        calls.append(raw)
+        return original(raw)
+    monkeypatch.setattr(capture, "_redact_line", counted)
+    capture.feed("same output\n" * 10000 + "FAILED tests/final.py::one\n", final=True)
+    assert len(calls) <= 6
+    assert capture.failing == ["tests/final.py::one"]
+    assert capture.tail() == "\n".join(["same output"] * 19 + ["FAILED tests/final.py::one"])
+
+
+@pytest.mark.parametrize("text", [
+    "same output\n" * 1000 + "FAILED tests/end.py::one\n",
+    "api_token\n" + "\n" * 30 + "=\n=\nprivate_value\nprivate_value\n",
+    "api_token=\n" + "\n" * 30 + "hidden_value\n" * 30,
+    "x" * 20000 + "\n" + ("y" * 20000 + "\n") * 3,
+    "-----BEGIN PRIVATE KEY-----\n" + "PRIVATE_BODY\n" * 50 + "-----END PRIVATE KEY-----\n",
+    "".join(f"FAILED tests/a.py::case_{i}\n" for i in range(50)) + "FAILED tests/a.py::case_49\n" * 30,
+], ids=["repeated", "separator-context", "pending-value", "oversized", "pem", "failure-limit"])
+def test_repeated_line_batch_matches_incremental_secret_context(text):
+    batch, incremental = verify._OutputCapture(), verify._OutputCapture()
+    batch.feed(text, final=True)
+    for line in text.splitlines(keepends=True):
+        incremental.feed(line)
+    incremental.feed("", final=True)
+    assert batch.tail() == incremental.tail()
+    assert batch.failing == incremental.failing
+    assert batch.pending_secret == incremental.pending_secret
+    assert batch.limited == incremental.limited
+    assert batch.leading_separator == incremental.leading_separator
 
 
 def test_many_failure_ids_remain_bounded_and_unique(project):

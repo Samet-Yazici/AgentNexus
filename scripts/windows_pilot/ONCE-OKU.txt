@@ -8,7 +8,7 @@ AgentNexus yalnız Claude Code içindir. Kaynak ve sürüm dosyaları GitHub
 üzerinden herkese açıktır.
 
 DOĞRULAMA DURUMU
-Kaynak kod: macOS / Python 3.13.9 üzerinde 990 başarılı test, 27 atlanan
+Kaynak kod: macOS / Python 3.13.9 üzerinde 997 başarılı test, 27 atlanan
 canlı test. Platform kanıtı GitHub sürüm notlarında ve docs/PLATFORMS.md dosyasındadır.
 Buradaki çevrimdışı kontrol Windows doğrulamasını sizin bilgisayarınızda yapar.
 Bu kontrol, gerçek Claude ajanlarının davranışını ve model erişimini ölçmez.

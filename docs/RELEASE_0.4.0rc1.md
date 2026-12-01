@@ -21,6 +21,21 @@ GitHub ön sürümüdür; depo herkese açıktır. PyPI yayını yapılmaz.
 Fable, dokuz ajan, on bir skill, proje hafızası ve görev mimarisi korunur.
 Yeni model sağlayıcısı veya çalışma zamanı bağımlılığı eklenmez.
 
+## Yayına hazırlıkta bulunan platform farkları
+
+İlk GitHub CI koşusunda 23 işin 16'sı geçti. Altı Windows işi, büyük test
+verisinin 32.767 karakterlik ortam değişkeni sınırını aşması nedeniyle aynı
+regresyonda başarısız oldu. Veri aynı boyut ve içerikle çocuk süreçteki bir
+betikte üretilerek taşınabilir hale getirildi; gizlilik assertion'ları korundu.
+
+Intel macOS işinde 16 MiB kısa satır çıktısı, bellek izleme açıkken 30 saniyelik
+ölçütü aştı. Aynı bitişik satırlar, gizli değer bağlamı sabitlenince toplu
+işleniyor. Süre ve bellek sınırları yükseltilmedi. Yedi yeni vaka ve önceki
+uygulamayla 300 deterministik rastgele karşılaştırma eşdeğerliği doğruladı.
+Yerel macOS ARM64 / Python 3.13.9 ölçümünde 16.773.120 karakter tekrarlı çıktı
+12,298 saniyeden 0,992 saniyeye indi; izlenen tepe Python tahsisi 116.550 bayttı.
+Bu sentetik tekrar ölçümüdür; bütün test çıktıları için hızlanma iddiası değildir.
+
 ## Ölçülebilir kabul kriterleri
 
 1. Tam çevrimdışı test paketi geçmeli; canlı testler atlanmalı ve mevcut

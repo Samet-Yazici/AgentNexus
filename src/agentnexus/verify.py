@@ -18,6 +18,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
 
 TAIL_LINES = 20
@@ -183,18 +184,25 @@ class _OutputCapture:
 
     def feed(self, text: str, final: bool = False) -> None:
         parts = self.pem.feed(text, final).split("\n")
-        for index, part in enumerate(parts):
-            self.line_end = (self.line_end + part)[-1024:]
-            if not self.oversized:
-                if len(self.line) + len(part) <= MAX_LINE_CHARS:
-                    self.line += part
-                else:
-                    self.line = ""
-                    self.oversized = self.limited = True
-            if index < len(parts) - 1:
-                self._finish_line()
+        self._append_part(parts[0])
+        if len(parts) > 1:
+            self._finish_line()
+            # Yalnız tam ve bitişik eş satırları grupla. Boru okuma boyutu sabittir.
+            for part, run in groupby(parts[1:-1]):
+                self._append_part(part)
+                self._finish_line(len(list(run)))
+            self._append_part(parts[-1])
         if final and (self.line or self.oversized):
             self._finish_line()
+
+    def _append_part(self, part: str) -> None:
+        self.line_end = (self.line_end + part)[-1024:]
+        if not self.oversized:
+            if len(self.line) + len(part) <= MAX_LINE_CHARS:
+                self.line += part
+            else:
+                self.line = ""
+                self.oversized = self.limited = True
 
     def _redact_line(self, raw: str) -> tuple[str, str | None, list[str]]:
         key = (raw, self.pending_secret, self.oversized)
@@ -224,22 +232,33 @@ class _OutputCapture:
         self.cached_line = (safe, pending, [] if self.oversized else parse_failures(safe))
         return self.cached_line
 
-    def _finish_line(self) -> None:
+    def _finish_line(self, repetitions: int = 1) -> None:
         raw = self.line_end if self.oversized else self.line
         if self.leading_separator is None and raw.strip():
             self.leading_separator = re.match(r"^\s*[=:]", raw) is not None
-        safe, self.pending_secret, names = self._redact_line(raw)
-        for name in names:
-            if len(name) > MAX_FAILING_CHARS or len(self.failing) >= MAX_FAILING:
-                self.limited = True
-            elif name not in self.failing:
-                self.failing.append(name)
-        if safe.strip():
-            self.lines.extend([""] * min(self.blank_lines, TAIL_LINES))
-            self.lines.append(safe[-TAIL_CHARS:])
-            self.blank_lines = 0
-        else:
-            self.blank_lines = min(self.blank_lines + 1, TAIL_LINES)
+        while repetitions:
+            safe, self.pending_secret, names = self._redact_line(raw)
+            for name in names:
+                if len(name) > MAX_FAILING_CHARS or len(self.failing) >= MAX_FAILING:
+                    self.limited = True
+                elif name not in self.failing:
+                    self.failing.append(name)
+            if safe.strip():
+                self.lines.extend([""] * min(self.blank_lines, TAIL_LINES))
+                self.lines.append(safe[-TAIL_CHARS:])
+                self.blank_lines = 0
+            else:
+                self.blank_lines = min(self.blank_lines + 1, TAIL_LINES)
+            repetitions -= 1
+            # Gizli değer bağlamı da aynı kaldıysa kalan tekrarlar yeni bilgi taşımaz.
+            if repetitions and self.cached_key == (raw, self.pending_secret, self.oversized):
+                if names and len(self.failing) >= MAX_FAILING:
+                    self.limited = True
+                if safe.strip():
+                    self.lines.extend([safe[-TAIL_CHARS:]] * min(repetitions, TAIL_LINES))
+                else:
+                    self.blank_lines = min(self.blank_lines + repetitions, TAIL_LINES)
+                break
         self.line = self.line_end = ""
         self.oversized = False
 
